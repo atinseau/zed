@@ -1,4 +1,4 @@
-use super::{Entry, MAX, Operation, Reply, decode, leaf, parent, sorted, valid};
+use super::{Entry, MAX, Operation, Reply, decode, leaf, parent};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -120,7 +120,7 @@ impl Directory {
         ensure!(!stream.is_null(), "Lecture du dossier impossible");
         // fdopendir takes ownership only on success.
         let _descriptor = self.0.into_raw_fd();
-        let mut entries = Vec::new();
+        let mut entries = super::Listing::default();
         loop {
             let item = unsafe {
                 *__error() = 0;
@@ -132,7 +132,7 @@ impl Directory {
                 if error.raw_os_error() != Some(0) {
                     return Err(error.into());
                 }
-                return Ok(sorted(entries));
+                return Ok(entries.finish());
             }
             // Darwin dirent records are variable-length and valid until the next call.
             let (kind, name) = unsafe {
@@ -141,14 +141,11 @@ impl Directory {
                     CStr::from_ptr((&raw const (*item).name).cast()),
                 )
             };
-            let Ok(name) = name.to_str() else { continue };
             const DT_DIR: u8 = 4;
             const DT_REG: u8 = 8;
-            if matches!(kind, DT_DIR | DT_REG) && valid(name) {
-                entries.push(Entry {
-                    name: name.to_owned(),
-                    folder: kind == DT_DIR,
-                });
+            if let Err(error) = entries.push(name.to_str().ok(), kind == DT_DIR, kind == DT_REG) {
+                check(unsafe { closedir(stream) })?;
+                return Err(error);
             }
         }
     }
@@ -265,7 +262,20 @@ impl Directory {
 
 #[cfg(any(target_env = "sim", test))]
 pub(super) fn check_isolation(root: &Path) -> Result<()> {
+    use super::valid;
     use std::{fs, os::unix::fs::symlink};
+    let large = root.join("large");
+    fs::create_dir(&large)?;
+    for index in 0..super::MAX_ENTRIES {
+        File::create_new(large.join(index.to_string()))?;
+    }
+    ensure!(Directory::open(&large)?.list()?.len() == super::MAX_ENTRIES);
+    File::create_new(large.join("extra"))?;
+    let error = Directory::open(&large)?
+        .list()
+        .err()
+        .context("unbounded listing")?;
+    ensure!(error.to_string().contains("Dossier trop volumineux"));
     let documents = Directory::open(root)?;
     documents.create_folder("project")?;
     documents.create_folder("outside")?;

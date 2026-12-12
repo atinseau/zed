@@ -1,4 +1,4 @@
-use crate::storage::{self, Entry, Operation, Remote, Reply};
+use crate::storage::{self, Operation, Remote, Reply};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use russh::{
@@ -9,7 +9,7 @@ use russh::{
     },
 };
 use russh_sftp::{
-    client::SftpSession,
+    client::{RawSftpSession, SftpSession, error::Error as SftpError},
     protocol::{FileAttributes, OpenFlags, SftpString},
 };
 use security_framework::passwords::{get_generic_password, set_generic_password};
@@ -142,7 +142,7 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
         }
     }
     let mut ssh = result.context("Connexion SSH impossible")?;
-    let session = timeout_at(deadline, async {
+    let stream = timeout_at(deadline, async {
         let key = PrivateKeyWithHashAlg::new(Arc::new(identity()?), None);
         ensure!(
             ssh.authenticate_publickey(server.user.clone(), key)
@@ -152,17 +152,31 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
         );
         let channel = ssh.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
-        SftpSession::new(channel.into_stream())
-            .await
-            .context("Service SFTP indisponible")
+        anyhow::Ok(channel.into_stream())
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = transfer_before(&session, server, rel, op, deadline).await;
-    finish(result, async move {
-        if let Err(e) = session.close().await {
-            eprintln!("SFTP close: {e}");
+    let result = if matches!(op, Operation::List) {
+        let session = RawSftpSession::new(stream);
+        let result = timeout_at(deadline, list(&session, server, rel))
+            .await
+            .context("Délai SSH dépassé")?;
+        if let Err(error) = session.close_session() {
+            eprintln!("SFTP close: {error}");
         }
+        result
+    } else {
+        let session = timeout_at(deadline, SftpSession::new(stream))
+            .await
+            .context("Délai SSH dépassé")?
+            .context("Service SFTP indisponible")?;
+        let result = transfer_before(&session, server, rel, op, deadline).await;
+        if let Err(error) = session.close().await {
+            eprintln!("SFTP close: {error}");
+        }
+        result
+    };
+    finish(result, async move {
         // A peer may close the transport on SFTP EOF. On a shared SSH
         // service only the channel closes. Bound the wait for either event.
         tokio::select! {
@@ -282,29 +296,69 @@ async fn transfer_before(
     }
 }
 
-async fn transfer(
-    session: &SftpSession,
+async fn list(session: &RawSftpSession, server: &Remote, relative: &str) -> Result<Reply> {
+    session.init().await.context("Service SFTP indisponible")?;
+    let path = resolve(server, relative, &Operation::List, async |path| {
+        let file = session
+            .realpath(path)
+            .await?
+            .files
+            .into_iter()
+            .next()
+            .context("Chemin distant absent")?;
+        protocol_path(file.filename)
+    })
+    .await?;
+    let handle = session.opendir(path).await?.handle;
+    let result = async {
+        let mut listing = storage::Listing::default();
+        loop {
+            let batch = match session.readdir(handle.clone()).await {
+                Ok(batch) => batch,
+                Err(SftpError::Status(status))
+                    if status.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(!batch.files.is_empty(), "Réponse SFTP vide");
+            for file in batch.files {
+                let name = protocol_path(file.filename).ok();
+                listing.push(
+                    name.as_deref(),
+                    file.attrs.is_dir(),
+                    file.attrs.is_regular(),
+                )?;
+            }
+        }
+        Ok(Reply::Entries(listing.finish()))
+    }
+    .await;
+    if let Err(error) = session.close(handle).await {
+        eprintln!("SFTP directory close: {error}");
+    }
+    result
+}
+
+async fn resolve(
     server: &Remote,
     rel: &str,
     op: &Operation,
-    pending: &mut PendingWrite,
-) -> Result<Reply> {
+    canonicalize: impl AsyncFn(&str) -> Result<String>,
+) -> Result<String> {
     protocol_path(rel.into())?;
     let configured = if server.root == "~" || server.root.starts_with("~/") {
-        let home = session
-            .canonicalize(".")
+        let home = canonicalize(".")
             .await
             .context("Dossier personnel distant introuvable")?;
-        home_relative(&protocol_path(home)?, &server.root)
+        home_relative(&home, &server.root)
     } else {
         server.root.clone()
     };
-    let root = protocol_path(
-        session
-            .canonicalize(configured)
-            .await
-            .context("Dossier distant introuvable")?,
-    )?;
+    let root = canonicalize(&configured)
+        .await
+        .context("Dossier distant introuvable")?;
     ensure!(
         server.canonical_root.get_or_init(|| root.clone()) == &root,
         "Le dossier distant a changé. Rouvrez explicitement le projet."
@@ -322,33 +376,27 @@ async fn transfer(
     } else {
         &path
     };
-    let real = protocol_path(
-        session
-            .canonicalize(if checked.is_empty() { "/" } else { checked })
-            .await?,
-    )?;
+    let real = canonicalize(if checked.is_empty() { "/" } else { checked }).await?;
     ensure!(
         real == root || real.starts_with(&format!("{}/", root.trim_end_matches('/'))),
         "Chemin en dehors du projet"
     );
+    Ok(path)
+}
+
+async fn transfer(
+    session: &SftpSession,
+    server: &Remote,
+    rel: &str,
+    op: &Operation,
+    pending: &mut PendingWrite,
+) -> Result<Reply> {
+    let path = resolve(server, rel, op, async |path| {
+        protocol_path(session.canonicalize(path).await?)
+    })
+    .await?;
     match op {
-        Operation::List => {
-            let entries = session
-                .read_dir(path)
-                .await?
-                .filter_map(|entry| {
-                    let name = protocol_path(entry.file_name()).ok()?;
-                    let attrs = entry.metadata();
-                    (storage::valid(&name) && (attrs.is_regular() || attrs.is_dir())).then(|| {
-                        Entry {
-                            name,
-                            folder: attrs.is_dir(),
-                        }
-                    })
-                })
-                .collect();
-            Ok(Reply::Entries(storage::sorted(entries)))
-        }
+        Operation::List => bail!("Listage SFTP indisponible"),
         Operation::Read => Ok(Reply::Document(read(session, &path).await?)),
         Operation::NewFile => {
             create(session, &path).await?.shutdown().await?;

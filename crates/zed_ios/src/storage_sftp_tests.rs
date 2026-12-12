@@ -16,6 +16,19 @@ impl russh_sftp::server::Handler for Files {
         StatusCode::OpUnsupported
     }
 
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
+        Ok(Handle {
+            id,
+            handle: path.as_bytes().into(),
+        })
+    }
+    async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        // Endless batches, even unsupported names must hit the bound.
+        Ok(Name {
+            id,
+            files: (0..64).map(|_| File::dummy(".DS_Store")).collect(),
+        })
+    }
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
         Ok(Name {
             id,
@@ -183,6 +196,13 @@ pub(crate) fn check() -> Result<()> {
             ensure!(home_relative("/home/user", "~/code/zed") == "/home/user/code/zed");
             ensure!(home_relative("/", "~") == "/");
             let remote:Remote = serde_json::from_value(serde_json::json!({"label":"import","host":"host","user":"test","port":22,"root":"~/code"}))?;
+            let (reader,writer)=tokio::io::duplex(65536);
+            let listing_task=tokio::spawn(russh_sftp::server::run(writer,Files::default()));
+            let listing = RawSftpSession::new(reader);
+            let error = timeout(Duration::from_secs(2),list(&listing,&remote,"")).await?.err().context("unbounded listing")?;
+            ensure!(error.to_string().contains("Dossier trop volumineux"));
+            listing.close_session()?;
+            listing_task.abort();
             let copy = Operation::Copy("contents".into());
             ensure!(transfer(&session, &remote, "file", &copy).await.is_err());
             ensure!(!session.try_exists("/project/code/file").await?);

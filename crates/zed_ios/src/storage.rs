@@ -12,6 +12,44 @@ use std::{
 };
 use uuid::Uuid;
 
+pub const MAX_ENTRIES: usize = 512;
+
+#[derive(Default)]
+pub(super) struct Listing {
+    count: usize,
+    dots: usize,
+    entries: Vec<Entry>,
+}
+
+impl Listing {
+    pub(super) fn push(&mut self, name: Option<&str>, folder: bool, regular: bool) -> Result<()> {
+        if matches!(name, Some("." | "..")) && self.dots < 2 {
+            self.dots += 1;
+            return Ok(());
+        }
+        // Count even unsupported entries so hidden files cannot defeat the limit.
+        self.count += 1;
+        ensure!(
+            self.count <= MAX_ENTRIES,
+            "Dossier trop volumineux (limite de {MAX_ENTRIES} entrées)"
+        );
+        if let Some(name) = name
+            && (folder || regular)
+            && valid(name)
+        {
+            self.entries.push(Entry {
+                name: name.to_owned(),
+                folder,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Vec<Entry> {
+        sorted(self.entries)
+    }
+}
+
 pub const MAX: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -103,6 +103,15 @@ impl Remote {
             canonical_root: Default::default(),
         })
     }
+    // The SSH panel identifies a profile before its session root is resolved.
+    // Project switches still compare the full Remote, including canonical_root.
+    pub fn same_profile(&self, other: &Self) -> bool {
+        self.paired == other.paired
+            && self.user == other.user
+            && self.root == other.root
+            && self.endpoint() == other.endpoint()
+    }
+
     pub fn endpoint(&self) -> String {
         endpoint(&self.host, self.port)
     }
@@ -371,6 +380,12 @@ pub(crate) fn check_regressions() -> Result<()> {
         .pins
         .insert("[Build.example]:22".into(), "known".into());
     let manual = Remote::parse("test@build.example")?;
+    let session = Remote::parse("test@build.example")?;
+    ensure!(session.canonical_root.set("/resolved".into()).is_ok());
+    ensure!(session != manual && session.same_profile(&manual));
+    ensure!(!session.same_profile(&Remote::parse("test@build.example/other")?));
+    ensure!(!session.same_profile(&Remote::parse("other@build.example")?));
+    ensure!(!session.same_profile(&Remote::parse("test@build.example:2222")?));
     ensure!(pin(&manual, &settings).as_deref() == Some("known"));
     ensure!(pin(&Remote::parse("test@build.example:2222")?, &settings).is_none());
     ensure!(endpoint("0:0:0:0:0:0:0:1", 22) == endpoint("::1", 22));

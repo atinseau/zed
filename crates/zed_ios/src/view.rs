@@ -248,7 +248,7 @@ impl Workspace {
             Panel::Servers => {
                 header = header.child(label("Serveurs SSH"));
                 for (index, (remote, local)) in self.profiles.rows.iter().cloned().enumerate() {
-                    let selected = self.project.as_ref() == Some(&Project::Server(remote.clone()));
+                    let selected = matches!(&self.project, Some(Project::Server(active)) if active.same_profile(&remote));
                     let detail = format!(
                         "{}@{}:{}{}",
                         remote.user,

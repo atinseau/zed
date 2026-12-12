@@ -676,6 +676,34 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        for operation in [
+            Operation::NewFile,
+            Operation::Read,
+            Operation::Copy("fn main() {}".into()),
+        ] {
+            let path = if matches!(operation, Operation::Copy(_)) {
+                "copy.rs"
+            } else {
+                "new.rs"
+            };
+            view.update_in(cx, |workspace, window, cx| {
+                workspace.execute(path.into(), operation, window, cx);
+            })?;
+            for _ in 0..200 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(10))
+                    .await;
+                if !view.read_with(cx, |workspace, _| workspace.busy)? {
+                    break;
+                }
+            }
+            view.update_in(cx, |workspace, window, cx| -> Result<()> {
+                ensure!(!workspace.busy && workspace.tabs.len() == 1);
+                ensure!(workspace.tabs[0].language_name().as_ref() == "Rust");
+                workspace.close(0, window, cx);
+                Ok(())
+            })??;
+        }
         view.update_in(cx, |workspace, window, cx| {
             for index in 0..12 {
                 workspace.open_document(

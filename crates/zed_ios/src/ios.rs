@@ -128,6 +128,17 @@ use workspace_settings::{Profiles, WorkspaceSettings};
 
 const MAX_RESTORED_TABS: usize = 12;
 
+fn prepare_document(path: &str, operation: &Operation) {
+    // The UI applies the current theme and surfaces any cached grammar error.
+    if matches!(
+        operation,
+        Operation::Read | Operation::NewFile | Operation::Copy(_)
+    ) && let Err(error) = languages::prepare(path)
+    {
+        eprintln!("Grammar: {error:#}");
+    }
+}
+
 struct Session {
     project: Project,
     directory: String,
@@ -170,10 +181,7 @@ impl Session {
         {
             match storage::perform(&project, &path, &Operation::Read, None) {
                 Ok(Reply::Document(text)) => {
-                    // Loading the cached result on the UI thread also reports grammar errors.
-                    if let Err(error) = languages::prepare(&path) {
-                        eprintln!("Grammar: {error:#}");
-                    }
+                    prepare_document(&path, &Operation::Read);
                     documents.push((path, text));
                 }
                 _ => skipped.push(path),
@@ -606,7 +614,11 @@ impl Workspace {
                 (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
                 _ => None,
             };
-            storage::perform(&request.0, &request.1, &request.2, pin)
+            let response = storage::perform(&request.0, &request.1, &request.2, pin);
+            if matches!(response, Ok(Reply::Document(_) | Reply::Created)) {
+                prepare_document(&request.1, &request.2);
+            }
+            response
         });
         cx.spawn_in(window, async move |this, cx| {
             let response = job.await;

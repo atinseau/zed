@@ -157,17 +157,111 @@ fn download(item: &ExtensionMetadata) -> Result<Package> {
     Ok(package)
 }
 const MAX_VARIANTS: usize = 128;
+const MAX_STYLE_ENTRIES: usize = 1024;
+const STYLE_BUDGET: usize = 2 * 1024 * 1024;
 
 // The lenient settings parser takes DeserializeOwned, so pass the per-package
 // budget to its sequence visitor on the synchronous parsing thread.
 thread_local! {
     static REMAINING_VARIANTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REMAINING_STYLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(serde::Deserialize)]
 struct FamilySize {
     #[serde(deserialize_with = "count_variants")]
     themes: usize,
+}
+
+struct ThemeBudget {
+    variants: usize,
+    style: usize,
+}
+
+impl ThemeBudget {
+    fn new() -> Self {
+        Self {
+            variants: MAX_VARIANTS,
+            style: STYLE_BUDGET,
+        }
+    }
+}
+
+// Walk the whole variant, including flattened style fields, without allocating
+// a Value tree. Charge keys and strings by byte and reserve space per entry
+// even for empty objects, which can become full player colors after refinement.
+struct StyleValue;
+
+impl StyleValue {
+    fn charge<E: serde::de::Error>(bytes: usize) -> Result<Self, E> {
+        let remaining = REMAINING_STYLE
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| E::custom("Données de thème trop volumineuses"))?;
+        REMAINING_STYLE.set(remaining);
+        Ok(Self)
+    }
+
+    fn entry<E: serde::de::Error>(count: usize) -> Result<(), E> {
+        if count > MAX_STYLE_ENTRIES {
+            return Err(E::custom("Trop d’éléments dans le style du thème"));
+        }
+        Self::charge(64)?;
+        Ok(())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StyleValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StyleValue {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("une valeur de thème")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut entries: A) -> Result<Self, A::Error> {
+        let mut count = 0;
+        while entries.next_element::<Self>()?.is_some() {
+            count += 1;
+            Self::entry::<A::Error>(count)?;
+        }
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self, A::Error> {
+        let mut count = 0;
+        while entries.next_key::<Self>()?.is_some() {
+            count += 1;
+            Self::entry::<A::Error>(count)?;
+            entries.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self, E> {
+        Self::charge(value.len())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
 }
 
 fn count_variants<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
@@ -185,7 +279,7 @@ fn count_variants<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u
         ) -> Result<usize, A::Error> {
             let remaining = REMAINING_VARIANTS.get();
             let mut count = 0;
-            while entries.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            while entries.next_element::<StyleValue>()?.is_some() {
                 if count == remaining {
                     return Err(serde::de::Error::custom("Plus de 128 thèmes"));
                 }
@@ -197,10 +291,15 @@ fn count_variants<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u
     deserializer.deserialize_seq(Variants)
 }
 
-fn read_family(bytes: &[u8], remaining: &mut usize) -> Result<theme_settings::ThemeFamilyContent> {
-    REMAINING_VARIANTS.set(*remaining);
+fn read_family(
+    bytes: &[u8],
+    remaining: &mut ThemeBudget,
+) -> Result<theme_settings::ThemeFamilyContent> {
+    REMAINING_VARIANTS.set(remaining.variants);
+    REMAINING_STYLE.set(remaining.style);
     let count: FamilySize = settings::parse_json_with_comments(std::str::from_utf8(bytes)?)?;
-    *remaining -= count.themes;
+    remaining.variants -= count.themes;
+    remaining.style = REMAINING_STYLE.get();
     theme_settings::deserialize_user_theme(bytes)
 }
 
@@ -212,12 +311,46 @@ fn check_variant_limit() -> Result<()> {
             vec![r#"{"name":"test","appearance":"dark","style":{}}"#; count].join(",")
         )
     };
-    let mut remaining = MAX_VARIANTS;
+    let mut remaining = ThemeBudget::new();
     ensure!(read_family(family(MAX_VARIANTS + 1).as_bytes(), &mut remaining).is_err());
     read_family(family(1).as_bytes(), &mut remaining)?;
     ensure!(read_family(family(MAX_VARIANTS).as_bytes(), &mut remaining).is_err());
     read_family(family(MAX_VARIANTS - 1).as_bytes(), &mut remaining)?;
-    ensure!(remaining == 0);
+    ensure!(remaining.variants == 0);
+    check_style_limit()?;
+    Ok(())
+}
+
+#[cfg(target_env = "sim")]
+fn check_style_limit() -> Result<()> {
+    let family = |style| {
+        format!(
+            r#"{{"name":"test","author":"Zed","themes":[{{"name":"test","appearance":"dark","style":{{{style}}}}}]}}"#
+        )
+    };
+    let count = MAX_STYLE_ENTRIES + 1;
+    let syntax = (0..count)
+        .map(|index| format!(r#""key{index}":{{}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    for style in [
+        format!(r#""players":[{}]"#, vec!["{}"; count].join(",")),
+        format!(r#""accents":[{}]"#, vec!["null"; count].join(",")),
+        format!(r#""syntax":{{{syntax}}}"#),
+    ] {
+        let error = read_family(family(style).as_bytes(), &mut ThemeBudget::new())
+            .err()
+            .context("collection accepted")?;
+        ensure!(error.to_string().contains("Trop d’éléments"));
+    }
+    let bytes = family(r#""players":[{}],"accents":[null],"syntax":{"keyword":{}}"#.to_owned());
+    let mut remaining = ThemeBudget::new();
+    read_family(bytes.as_bytes(), &mut remaining)?;
+    let cost = STYLE_BUDGET - remaining.style;
+    remaining.style = cost;
+    read_family(bytes.as_bytes(), &mut remaining)?;
+    ensure!(remaining.style == 0);
+    ensure!(read_family(bytes.as_bytes(), &mut remaining).is_err());
     Ok(())
 }
 
@@ -296,7 +429,7 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
         "Seuls les thèmes sans code sont acceptés"
     );
     let mut families = Vec::new();
-    let mut remaining = MAX_VARIANTS;
+    let mut remaining = ThemeBudget::new();
     for path in &manifest.themes {
         let data = files.remove(path.as_unix_str()).context("Thème absent")?;
         families.push(theme_settings::refine_theme_family(read_family(

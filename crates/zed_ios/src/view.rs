@@ -838,7 +838,7 @@ impl Render for Workspace {
                     "write",
                     if t.dirty { "download" } else { "check" },
                     if width >= px(540.) { "Enregistrer" } else { "" },
-                    if t.dirty { BLUE } else { MUTED },
+                    if t.dirty && !self.busy { BLUE } else { MUTED },
                     |s, w, c| s.save(w, c),
                 ));
         }

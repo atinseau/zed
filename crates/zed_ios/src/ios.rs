@@ -352,10 +352,12 @@ impl Workspace {
         }
         self.busy = true;
         self.message(
-            if matches!(project, Project::Server(_)) {
-                "SSH…"
+            if matches!(op, Operation::Save { .. }) {
+                format!("Enregistrement de {path}…")
+            } else if matches!(project, Project::Server(_)) {
+                "SSH…".to_owned()
             } else {
-                "Ouverture…"
+                "Ouverture…".to_owned()
             },
             false,
             cx,
@@ -423,12 +425,9 @@ impl Workspace {
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = op
                             && let Some(editor) = saving
-                            && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == editor)
                         {
-                            tab.base = text;
-                            tab.dirty = tab.contents(cx) != tab.base;
+                            this.saved(&editor, text, cx);
                         }
-                        this.message("Enregistré", false, cx);
                     }
                     Err(e) => this.message(format!("{e:#}"), true, cx),
                 }
@@ -465,8 +464,9 @@ impl Workspace {
         self.active = index;
         self.compact_panel = false;
         self.focus(w, cx);
-        self.notice.clear();
-        self.error = false;
+        if !self.busy && !self.error {
+            self.notice.clear();
+        }
         self.remember(cx);
         cx.notify();
     }
@@ -552,7 +552,6 @@ impl Workspace {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == *ed) {
                     tab.dirty = tab.contents(cx) != tab.base;
                 }
-                this.notice.clear();
                 if this
                     .tabs
                     .get(this.active)
@@ -577,7 +576,28 @@ impl Workspace {
         });
         self.activate(self.tabs.len() - 1, w, cx);
     }
+    fn saved(&mut self, editor: &Entity<Editor>, text: String, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.editor == *editor) {
+            tab.base = text;
+            tab.dirty = tab.contents(cx) != tab.base;
+            let notice = if tab.dirty {
+                format!("{} · Modifications récentes non enregistrées", tab.path)
+            } else {
+                format!("{} · Enregistré", tab.path)
+            };
+            let dirty = tab.dirty;
+            self.message(notice, dirty, cx);
+        }
+    }
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            self.message(
+                "Transfert en cours · Réessayez d’enregistrer ensuite",
+                true,
+                cx,
+            );
+            return;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             let path = tab.path.clone();
             let text = tab.contents(cx);
@@ -606,7 +626,9 @@ impl Workspace {
         if panel == Panel::Extensions && self.market.items.is_empty() && !same {
             self.refresh_extensions(String::new(), cx);
         }
-        self.notice.clear();
+        if !self.busy && !self.error {
+            self.notice.clear();
+        }
         w.dismiss_virtual_keyboard();
         cx.notify();
     }

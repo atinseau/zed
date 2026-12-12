@@ -33,5 +33,24 @@ fn check_documents(
     ensure!(
         workspace.tabs.len() == 1 && workspace.tabs[0].editor == first && workspace.tabs[0].dirty
     );
+    overlapping_save(workspace, window, cx)?;
+    Ok(())
+}
+
+fn overlapping_save(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let editor = workspace.tabs[0].editor.clone();
+    workspace.busy = true;
+    workspace.save(window, cx);
+    ensure!(workspace.busy && workspace.error && workspace.notice.contains("Réessayez"));
+    workspace.open_document("other.txt".into(), String::new(), window, cx);
+    workspace.busy = false;
+    workspace.saved(&editor, "earlier".into(), cx);
+    ensure!(workspace.tabs[0].dirty && workspace.tabs[0].base == "earlier");
+    ensure!(workspace.error && workspace.notice.contains("a.txt"));
+    ensure!(workspace.tabs[1].base.is_empty());
     Ok(())
 }

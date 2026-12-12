@@ -280,10 +280,12 @@ impl Workspace {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
-                let _ = view.update(cx, |this, c| {
+                if let Err(error) = view.update(cx, |this, cx| {
                     this.notice.clear();
-                    c.notify();
-                });
+                    cx.notify();
+                }) {
+                    eprintln!("Notice timer: {error}");
+                }
             })
         });
         cx.notify();

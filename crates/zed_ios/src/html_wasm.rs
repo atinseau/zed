@@ -9,10 +9,10 @@ const BRIDGE: &str = "zed-ios:html";
 
 fn read_string(memory: &[u8], address: usize) -> Result<&str> {
     let pair = memory.get(address..address + 8).context("HTML ABI")?;
-    let ptr = u32::from_le_bytes(pair[..4].try_into()?) as usize;
+    let pointer = u32::from_le_bytes(pair[..4].try_into()?) as usize;
     let size = u32::from_le_bytes(pair[4..].try_into()?) as usize;
     Ok(std::str::from_utf8(
-        memory.get(ptr..ptr + size).context("HTML UTF-8")?,
+        memory.get(pointer..pointer + size).context("HTML UTF-8")?,
     )?)
 }
 
@@ -42,12 +42,12 @@ pub(super) fn start(component: &[u8]) -> Result<bool> {
         .instances(1)
         .build();
     let mut store = Store::new(&engine, (limits, None::<i32>));
-    store.limiter(|s| &mut s.0);
+    store.limiter(|state| &mut state.0);
     store.set_fuel(6_000_000)?;
     let mut linker = Linker::new(&engine);
     for import in module.imports() {
         let key = format!("{}:{}", import.module(), import.name());
-        let ty = import
+        let function_type = import
             .ty()
             .func()
             .context("Import HTML non pris en charge")?
@@ -55,47 +55,56 @@ pub(super) fn start(component: &[u8]) -> Result<bool> {
         linker.func_new(
             import.module(),
             import.name(),
-            ty,
-            move |mut caller: Caller<'_, (wasmi::StoreLimits, Option<i32>)>, args, results| {
+            function_type,
+            move |mut caller: Caller<'_, (wasmi::StoreLimits, Option<i32>)>, arguments, results| {
                 let memory = caller
                     .get_export("memory")
-                    .and_then(|e| e.into_memory())
+                    .and_then(|export| export.into_memory())
                     .ok_or_else(|| Error::new("memory"))?;
-                let arg = |i: usize| {
-                    args.get(i)
+                let argument = |index: usize| {
+                    arguments
+                        .get(index)
                         .and_then(Val::i32)
-                        .map(|p| p as u32 as usize)
+                        .map(|address| address as u32 as usize)
                         .ok_or_else(|| Error::new("ABI"))
                 };
                 match key.as_str() {
                     "wasi_snapshot_preview1:environ_sizes_get" => {
-                        memory.write(&mut caller, arg(0)?, &1u32.to_le_bytes())?;
-                        memory.write(&mut caller, arg(1)?, &6u32.to_le_bytes())?;
+                        memory.write(&mut caller, argument(0)?, &1u32.to_le_bytes())?;
+                        memory.write(&mut caller, argument(1)?, &6u32.to_le_bytes())?;
                         results[0] = Val::I32(0);
                     }
                     "wasi_snapshot_preview1:environ_get" => {
-                        memory.write(&mut caller, arg(0)?, &(arg(1)? as u32).to_le_bytes())?;
-                        memory.write(&mut caller, arg(1)?, b"PWD=/\0")?;
+                        memory.write(
+                            &mut caller,
+                            argument(0)?,
+                            &(argument(1)? as u32).to_le_bytes(),
+                        )?;
+                        memory.write(&mut caller, argument(1)?, b"PWD=/\0")?;
                         results[0] = Val::I32(0);
                     }
                     "$root:[resource-drop]worktree" => {}
                     "$root:[method]worktree.which" => {
-                        let begin = arg(1)?;
-                        if memory.data(&caller).get(begin..begin + arg(2)?)
+                        let begin = argument(1)?;
+                        if memory.data(&caller).get(begin..begin + argument(2)?)
                             != Some(SERVER.as_bytes())
                         {
                             return Err(Error::new("Unknown service"));
                         }
                         // The guest owns the canonical string returned by which().
-                        let ptr = caller
+                        let pointer = caller
                             .data_mut()
                             .1
                             .take()
                             .ok_or_else(|| Error::new("Unallocated route"))?;
-                        let out = arg(3)?;
-                        memory.write(&mut caller, out, &[1])?;
-                        memory.write(&mut caller, out + 4, &ptr.to_le_bytes())?;
-                        memory.write(&mut caller, out + 8, &(BRIDGE.len() as u32).to_le_bytes())?;
+                        let output = argument(3)?;
+                        memory.write(&mut caller, output, &[1])?;
+                        memory.write(&mut caller, output + 4, &pointer.to_le_bytes())?;
+                        memory.write(
+                            &mut caller,
+                            output + 8,
+                            &(BRIDGE.len() as u32).to_le_bytes(),
+                        )?;
                     }
                     _ => return Err(Error::new(format!("Import indisponible : {key}"))),
                 }
@@ -119,19 +128,23 @@ pub(super) fn start(component: &[u8]) -> Result<bool> {
         "language-server-command",
         "language-server-initialization-options",
     ] {
-        let ptr = allocate.call(&mut store, (0, 0, 1, SERVER.len() as i32))?;
-        memory.write(&mut store, ptr as usize, SERVER.as_bytes())?;
+        let pointer = allocate.call(&mut store, (0, 0, 1, SERVER.len() as i32))?;
+        memory.write(&mut store, pointer as usize, SERVER.as_bytes())?;
         let guest = instance.get_typed_func::<(i32, i32, i32), i32>(&store, method)?;
-        let result = guest.call(&mut store, (ptr, SERVER.len() as i32, 1))?;
+        let result = guest.call(&mut store, (pointer, SERVER.len() as i32, 1))?;
         let data = memory.data(&store);
-        let at = result as u32 as usize;
-        if data.get(at) != Some(&0) {
+        let result_address = result as u32 as usize;
+        if data.get(result_address) != Some(&0) {
             bail!("HTML a refusé {method}")
         }
         if method == "language-server-command" {
-            ensure!(read_string(data, at + 4)? == BRIDGE, "Serveur HTML inconnu");
-        } else if data.get(at + 4) == Some(&1) {
-            let options: serde_json::Value = serde_json::from_str(read_string(data, at + 8)?)?;
+            ensure!(
+                read_string(data, result_address + 4)? == BRIDGE,
+                "Serveur HTML inconnu"
+            );
+        } else if data.get(result_address + 4) == Some(&1) {
+            let options: serde_json::Value =
+                serde_json::from_str(read_string(data, result_address + 8)?)?;
             formatter = options["provideFormatter"] == true;
         }
         instance

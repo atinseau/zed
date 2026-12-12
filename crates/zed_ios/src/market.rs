@@ -129,7 +129,7 @@ fn valid_id(id: &str) -> bool {
     storage::valid(id)
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 fn directory() -> PathBuf {
     storage::data().join("extensions")
@@ -244,12 +244,12 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
         let mut entries = async_tar::Archive::new(futures::io::Cursor::new(tar)).entries()?;
         while let Some(entry) = entries.next().await {
             let mut entry = entry?;
-            let ty = entry.header().entry_type();
-            if ty.is_dir() {
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_dir() {
                 continue;
             }
             ensure!(
-                ty.is_file() && files.len() < 64,
+                entry_type.is_file() && files.len() < 64,
                 "Entrée non prise en charge"
             );
             let path = entry.path()?;
@@ -517,7 +517,7 @@ fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     let mut entries = fs::read_dir(root)?;
     for entry in entries.by_ref().take(MAX_PACKAGES * 4) {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "tgz")
+        if path.extension().is_some_and(|extension| extension == "tgz")
             && let Some(id) = path
                 .file_stem()
                 .and_then(|name| name.to_str())
@@ -614,7 +614,7 @@ impl Workspace {
         let job = cx.background_spawn(async move { catalog(&query) });
         cx.spawn(async move |this, cx| {
             let response = job.await;
-            if let Err(e) = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 this.market.shown = 16;
                 match response {
                     Ok(Catalog {
@@ -635,11 +635,11 @@ impl Workspace {
                         };
                         this.market.items = items;
                     }
-                    Err(e) => this.market.status = format!("Catalogue indisponible · {e}"),
+                    Err(error) => this.market.status = format!("Catalogue indisponible · {error}"),
                 }
                 this.finish_market(cx);
             }) {
-                eprintln!("Extensions: {e}");
+                eprintln!("Extensions: {error}");
             }
         })
         .detach();
@@ -663,7 +663,7 @@ impl Workspace {
         });
         cx.spawn(async move |this, cx| {
             let response = job.await;
-            if let Err(e) = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 match response {
                     Ok(package) => {
                         this.activate_package(package, cx);
@@ -681,7 +681,7 @@ impl Workspace {
                 }
                 this.finish_market(cx);
             }) {
-                eprintln!("Extensions: {e}");
+                eprintln!("Extensions: {error}");
             }
         })
         .detach();
@@ -725,8 +725,8 @@ impl Workspace {
     fn activate_theme(&mut self, theme: std::sync::Arc<theme::Theme>, cx: &mut Context<Self>) {
         self.market.warnings.remove("theme");
         self.settings.editor_theme = Some(theme.name.to_string());
-        if let Some(h) = &self.market.html {
-            h.language.set_theme(theme.syntax());
+        if let Some(support) = &self.market.html {
+            support.language.set_theme(theme.syntax());
         }
         for tab in &self.tabs {
             if let Some(language) = &tab.language {

@@ -14,8 +14,11 @@ pub(super) struct Support {
 }
 
 pub(super) fn matches(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm" | "shtml")
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "html" | "htm" | "shtml"
+        )
     })
 }
 
@@ -71,11 +74,11 @@ pub(super) struct Response {
     error: Option<String>,
 }
 
-pub(super) fn request(op: &str, text: &str, cursor: usize) -> Result<Response> {
+pub(super) fn request(operation: &str, text: &str, cursor: usize) -> Result<Response> {
     ensure!(text.len() <= 512 * 1024, "Outils HTML limités à 512 Kio");
     let source = concat!(include_str!(concat!(env!("OUT_DIR"), "/html.js")), "\0");
     let input = CString::new(serde_json::to_string(
-        &serde_json::json!({"text":text,"cursor":cursor,"op":op}),
+        &serde_json::json!({"text":text,"cursor":cursor,"op": operation}),
     )?)?;
     // SAFETY: both strings live through the synchronous call. The bridge
     // returns a strdup-owned string or null. Copy before releasing it.
@@ -179,7 +182,7 @@ fn edit_html(
 }
 
 struct Request {
-    op: &'static str,
+    operation: &'static str,
     origin: Origin,
     snapshot: editor::MultiBufferSnapshot,
 }
@@ -197,13 +200,17 @@ impl Workspace {
     pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
         self.html_items.clear();
         self.html_generation += 1;
-        let language = self.market.html.as_ref().map(|h| h.language.clone());
-        if let Some(lang) = &language {
-            lang.set_theme(cx.theme().syntax());
+        let language = self
+            .market
+            .html
+            .as_ref()
+            .map(|support| support.language.clone());
+        if let Some(language) = &language {
+            language.set_theme(cx.theme().syntax());
         }
-        for tab in self.tabs.iter_mut().filter(|t| matches(&t.path)) {
+        for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
             if let Some(buffer) = tab.editor.read(cx).buffer().read(cx).as_singleton() {
-                buffer.update(cx, |buf, c| buf.set_language(language.clone(), c));
+                buffer.update(cx, |buffer, cx| buffer.set_language(language.clone(), cx));
                 tab.language = language.clone();
             }
         }
@@ -232,8 +239,8 @@ impl Workspace {
 
     pub(super) fn html_command(
         &mut self,
-        op: &'static str,
-        w: &mut Window,
+        operation: &'static str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tabs.get(self.active) else {
@@ -245,18 +252,18 @@ impl Workspace {
         let editor = tab.editor.clone();
         let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
         if snapshot.len().0 > 512 * 1024 {
-            if op != "auto" {
+            if operation != "auto" {
                 self.message("Outils HTML limités à 512 Kio", true, cx);
                 cx.notify();
             }
             return;
         }
-        if op == "auto" && (snapshot.len().0 > 64 * 1024 || self.form.is_some()) {
+        if operation == "auto" && (snapshot.len().0 > 64 * 1024 || self.form.is_some()) {
             return;
         }
-        let selection = matches!(op, "auto" | "complete")
+        let selection = matches!(operation, "auto" | "complete")
             .then(|| editor.update(cx, |editor, cx| Selection::read(editor, cx)));
-        if op == "auto"
+        if operation == "auto"
             && let Some(selection) = selection
         {
             let position = editor::MultiBufferOffsetUtf16::default() + selection.head;
@@ -288,16 +295,17 @@ impl Workspace {
             })
         });
         self.html_items.clear();
-        self.market.service.manual = (op != "auto").then_some((origin.generation, op));
+        self.market.service.manual =
+            (operation != "auto").then_some((origin.generation, operation));
         cx.notify();
         self.market.service.queued = Some(Request {
-            op,
+            operation,
             origin,
             snapshot,
         });
         self.market.service.debounce = None;
-        if op == "auto" {
-            self.market.service.debounce = Some(cx.spawn_in(w, async move |view, cx| {
+        if operation == "auto" {
+            self.market.service.debounce = Some(cx.spawn_in(window, async move |view, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await;
@@ -309,7 +317,7 @@ impl Workspace {
                 }
             }));
         } else {
-            self.run_html(w, cx);
+            self.run_html(window, cx);
         }
     }
 
@@ -319,7 +327,7 @@ impl Workspace {
             return;
         }
         let Some(Request {
-            op,
+            operation,
             origin,
             snapshot,
         }) = service.queued.take()
@@ -333,14 +341,14 @@ impl Workspace {
         let job = cx.background_spawn(async move {
             let text = snapshot.text();
             let cursor = origin.selection.map_or(0, |selection| selection.head);
-            let reply = request(op, &text, cursor);
+            let reply = request(operation, &text, cursor);
             (text, reply)
         });
         cx.spawn_in(window, async move |view, cx| {
             let (source, result) = job.await;
             if let Err(error) = view.update_in(cx, |workspace, window, cx| {
                 workspace.market.service.running = false;
-                workspace.publish_html(op, origin, source, result, window, cx);
+                workspace.publish_html(operation, origin, source, result, window, cx);
                 workspace.run_html(window, cx);
             }) {
                 eprintln!("HTML: {error}");
@@ -351,7 +359,7 @@ impl Workspace {
 
     fn publish_html(
         &mut self,
-        op: &str,
+        operation: &str,
         origin: Origin,
         source: String,
         result: Result<Response>,
@@ -394,9 +402,9 @@ impl Workspace {
                             self.message(error.to_string(), true, cx);
                         }
                     }
-                } else if reply.items.is_empty() && op != "auto" {
+                } else if reply.items.is_empty() && operation != "auto" {
                     self.message(
-                        if op == "check" {
+                        if operation == "check" {
                             "Aucun problème HTML détecté"
                         } else {
                             "Aucune suggestion"
@@ -411,15 +419,15 @@ impl Workspace {
                     self.html_items = reply.items;
                 }
             }
-            Err(e) => {
-                if op != "auto" {
-                    self.message(e.to_string(), true, cx);
+            Err(error) => {
+                if operation != "auto" {
+                    self.message(error.to_string(), true, cx);
                 }
             }
         }
         cx.notify();
     }
-    pub(super) fn apply_html(&mut self, item: &Item, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_html(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -427,13 +435,13 @@ impl Workspace {
         {
             return;
         }
-        self.focus(w, cx);
+        self.focus(window, cx);
         let result = tab.editor.update(cx, |editor, cx| {
             if let Some(text) = &item.insert {
                 let caret = item.caret.unwrap_or_else(|| text.encode_utf16().count());
-                edit_html(editor, item.start..item.end, text, Some(caret), w, cx)
+                edit_html(editor, item.start..item.end, text, Some(caret), window, cx)
             } else {
-                editor.set_selected_text_range(item.start..item.end, w, cx);
+                editor.set_selected_text_range(item.start..item.end, window, cx);
                 editor.request_autoscroll(Autoscroll::center(), cx);
                 Ok(())
             }
@@ -462,10 +470,11 @@ pub(super) fn check_selection(
     editor.update(cx, |editor, cx| {
         editor.set_selected_text_range(9..9, window, cx)
     });
+    let revision = editor.read(cx).buffer().read(cx).read(cx).edit_count();
     let origin = Origin {
         editor: editor.entity_id(),
         generation: workspace.html_generation,
-        revision: editor.read(cx).buffer().read(cx).read(cx).edit_count(),
+        revision,
         selection: Some(editor.update(cx, |editor, cx| Selection::read(editor, cx))),
     };
     workspace.market.service.running = true;
@@ -479,7 +488,7 @@ pub(super) fn check_selection(
         .queued
         .take()
         .context("missing request")?;
-    ensure!(queued.op == "check" && queued.origin.current(workspace, cx));
+    ensure!(queued.operation == "check" && queued.origin.current(workspace, cx));
     ensure!(!origin.current(workspace, cx));
     workspace.market.service.running = false;
     let origin = Origin {
@@ -633,7 +642,9 @@ impl Workspace {
                             .read(cx)
                             .as_singleton()
                             .context("missing buffer")?;
-                        if buffer.read(cx).is_parsing() {
+                        if *buffer.read(cx).parse_status().borrow()
+                            == language::ParseStatus::Parsing
+                        {
                             return Ok(false);
                         }
                         editor.update(cx, |editor, cx| {
@@ -663,14 +674,14 @@ impl Workspace {
     // arrives without needing to render the isolated workspace.
     fn fixture_command(
         &mut self,
-        op: &'static str,
+        operation: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.market.service.running = true;
-        self.html_command(op, window, cx);
+        self.html_command(operation, window, cx);
         ensure!(self.html_progress().is_some());
-        ensure!(self.html_format_pending() == (op == "format"));
+        ensure!(self.html_format_pending() == (operation == "format"));
         self.market.service.running = false;
         let job = self
             .market
@@ -680,8 +691,8 @@ impl Workspace {
             .context("missing HTML command")?;
         let text = job.snapshot.text();
         let cursor = job.origin.selection.map_or(0, |selection| selection.head);
-        let response = request(job.op, &text, cursor)?;
-        self.publish_html(job.op, job.origin, text, Ok(response), window, cx);
+        let response = request(job.operation, &text, cursor)?;
+        self.publish_html(job.operation, job.origin, text, Ok(response), window, cx);
         ensure!(self.html_progress().is_none());
         Ok(())
     }

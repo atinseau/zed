@@ -1,9 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import "./service.js"
+import {build} from "esbuild"
+import vm from "node:vm"
+import {fileURLToPath} from "node:url"
+
+const bundle = await build({
+    entryPoints: [fileURLToPath(new URL("./service.js", import.meta.url))],
+    bundle: true, write: false, target: "safari17",
+})
+const {htmlRequest} = vm.runInNewContext(bundle.outputFiles[0].text + ";globalThis")
+
 
 function request(op, text, cursor = text.length) {
-    return JSON.parse(globalThis.htmlRequest(JSON.stringify({op, text, cursor})))
+    return JSON.parse(htmlRequest(JSON.stringify({op, text, cursor})))
 }
 
 for (const [source, expected] of [
@@ -23,3 +32,17 @@ for (const [source, expected] of [
         assert.equal(start + caret, expected.indexOf("|"))
     })
 }
+
+test("reject excessive indentation before formatting", () => {
+    const nested = "<div>".repeat(1500) + "</div>".repeat(1500)
+    assert.match(request("format", nested).error, /complexe/)
+    const wide = "<div>".repeat(100) + "<br>".repeat(30000)
+    assert.match(request("format", wide).error, /complexe/)
+    const shallow = "<div><img/><br></div>".repeat(200)
+    assert.ok(request("format", shallow).formatted)
+})
+
+test("reject unsavable formatted output", () => {
+    const source = "<div>".repeat(90) + "<hr>".repeat(12500) + "</div>".repeat(90)
+    assert.match(request("format", source).error, /2 Mio/)
+})

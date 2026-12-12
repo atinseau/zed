@@ -67,6 +67,7 @@ pub(super) struct Response {
     #[serde(default)]
     pub items: Vec<Item>,
     pub formatted: Option<String>,
+    error: Option<String>,
 }
 
 pub(super) fn request(op: &str, text: &str, cursor: usize) -> Result<Response> {
@@ -84,7 +85,16 @@ pub(super) fn request(op: &str, text: &str, cursor: usize) -> Result<Response> {
         zed_html_free(output);
         bytes
     };
-    Ok(serde_json::from_slice(&bytes)?)
+    let response: Response = serde_json::from_slice(&bytes)?;
+    if let Some(error) = response.error {
+        anyhow::bail!("{error}");
+    }
+    Ok(response)
+}
+
+fn fits_on_disk(text: &str, crlf: bool) -> bool {
+    let extra = if crlf { text.matches('\n').count() } else { 0 };
+    text.len() + extra <= storage::MAX as usize && !text.contains('\0')
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Selection {
@@ -246,7 +256,17 @@ impl Workspace {
                 match result {
                     Ok(mut reply) => {
                         if let Some(formatted) = reply.formatted {
-                            if formatted != source {
+                            let crlf = s
+                                .tabs
+                                .get(s.active)
+                                .is_some_and(|tab| tab.base.contains("\r\n"));
+                            if !fits_on_disk(&formatted, crlf) {
+                                s.message(
+                                    "Résultat HTML impossible à enregistrer (2 Mio maximum)",
+                                    true,
+                                    c,
+                                );
+                            } else if formatted != source {
                                 if let Err(error) = editor.update(c, |editor, cx| {
                                     edit_html(
                                         editor,
@@ -367,6 +387,8 @@ pub(super) fn check_selection(
 
 #[cfg(target_env = "sim")]
 pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
+    let boundary = "a\n".repeat(storage::MAX as usize / 2);
+    ensure!(fits_on_disk(&boundary, false) && !fits_on_disk(&boundary, true));
     let source = "<div><div><pre> 🦀\n    a</pre></div></div>";
     let formatted = request("format", source, 0)?.formatted.context("format")?;
     ensure!(formatted == "<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>");

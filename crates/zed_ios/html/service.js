@@ -1,4 +1,4 @@
-import {getLanguageService} from 'vscode-html-languageservice'
+import {getLanguageService, TokenType} from 'vscode-html-languageservice'
 import {TextDocument} from 'vscode-languageserver-textdocument'
 import {parseFragment} from 'parse5'
 
@@ -16,15 +16,52 @@ function prefix(value) {
     return value.replace(/^\s*<?\/?/, "").toLowerCase()
 }
 
+const maxBytes = 2 * 1024 * 1024
+const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "))
+
+// The beautifier caches indentation strings and materializes all lines before joining.
+function withinFormatBudget(text) {
+    const scanner = service.createScanner(text)
+    const stack = []
+    let work = text.length
+    let startTag
+    for (let token = scanner.scan(); token !== TokenType.EOS; token = scanner.scan()) {
+        if (token === TokenType.StartTag) {
+            startTag = scanner.getTokenText().toLowerCase()
+            if (!voidTags.has(startTag)) stack.push(startTag)
+        } else if (token === TokenType.EndTag) {
+            const index = stack.lastIndexOf(scanner.getTokenText().toLowerCase())
+            if (index >= 0) stack.length = index
+        } else if (token === TokenType.StartTagSelfClose) {
+            if (stack.at(-1) === startTag) stack.pop()
+        }
+        work += 2 * stack.length + 1
+        if (stack.length > 128 || work > 4 * maxBytes) return false
+    }
+    return true
+}
+
+function fits(text, limit) {
+    if (text.length > limit) return false
+    for (const character of text) {
+        const code = character.codePointAt(0)
+        limit -= code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4
+        if (limit < 0) return false
+    }
+    return true
+}
+
 function run({op,text,cursor}){
     const doc=TextDocument.create("file:///index.html","html",1,text)
+    if (op === "format") {
+        if (!withinFormatBudget(text)) return {error: "Document trop complexe à formater"}
+        const formatted = TextDocument.applyEdits(doc,service.format(doc,undefined,{
+            tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true
+        }))
+        return fits(formatted, maxBytes) ? {formatted} : {error: "Résultat supérieur à 2 Mio"}
+    }
     const position=doc.positionAt(cursor)
     const html=service.parseHTMLDocument(doc)
-    if(op==="format"){
-        return {formatted:TextDocument.applyEdits(doc,service.format(doc,undefined,{
-            tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true
-        }))}
-    }
     if(op==="check"){
         const issues=[]
         function report(offset,label){
@@ -57,4 +94,7 @@ function run({op,text,cursor}){
     }
     return {items}
 }
-globalThis.htmlRequest=input=>JSON.stringify(run(JSON.parse(input)))
+globalThis.htmlRequest = input => {
+    const result = JSON.stringify(run(JSON.parse(input)))
+    return fits(result, 2 * maxBytes) ? result : JSON.stringify({error: "Réponse HTML trop volumineuse"})
+}

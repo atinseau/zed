@@ -38,18 +38,33 @@ pub(super) struct Installed {
     pub variants: Vec<SharedString>,
 }
 
+fn network_error(error: reqwest::Error) -> anyhow::Error {
+    if let Some(status) = error.status() {
+        anyhow::anyhow!("Erreur HTTP {}. Réessayez plus tard.", status.as_u16())
+    } else if error.is_timeout() {
+        anyhow::anyhow!("Délai dépassé. Vérifiez la connexion et réessayez.")
+    } else {
+        anyhow::anyhow!("Connexion impossible. Vérifiez le réseau et réessayez.")
+    }
+}
+
 fn get(url: url::Url) -> Result<Vec<u8>> {
     let response = reqwest::blocking::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(22))
         .redirect(reqwest::redirect::Policy::limited(4))
         .user_agent("Zed-iOS/1.0")
-        .build()?
+        .build()
+        .map_err(network_error)?
         .get(url)
-        .send()?
-        .error_for_status()?;
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(network_error)?;
     let mut bytes = Vec::new();
-    response.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    response
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Téléchargement interrompu. Réessayez."))?;
     ensure!(bytes.len() as u64 <= LIMIT, "Réponse trop volumineuse");
     Ok(bytes)
 }
@@ -868,6 +883,19 @@ pub(super) fn installed_html() -> Result<Package> {
 
 #[cfg(target_env = "sim")]
 pub(super) fn check_fixtures(cx: &App) -> Result<()> {
+    let signed = url::Url::parse("https://example.invalid/?signature=secret")?;
+    let error = reqwest::blocking::Client::new()
+        .get("://")
+        .build()
+        .err()
+        .context("missing URL error")?
+        .with_url(signed);
+    let message = format!("{:#}", network_error(error));
+    ensure!(
+        !message.contains("secret")
+            && !message.contains("example.invalid")
+            && message.contains("réessayez")
+    );
     check_capacity()?;
     check_variant_limit()?;
     check_pending_search()?;

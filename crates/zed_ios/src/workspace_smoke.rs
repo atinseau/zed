@@ -42,6 +42,7 @@ fn check_documents(
     line_endings(workspace, window, cx)?;
     unreadable_settings(workspace, window, cx)?;
     failed_profile_write(workspace, window, cx)?;
+    literal_find(workspace, window, cx)?;
     Ok(())
 }
 
@@ -146,5 +147,38 @@ fn failed_profile_write(
             .is_err()
     );
     ensure!(settings.servers == [remote] && settings.pins.len() == 1);
+    Ok(())
+}
+
+fn literal_find(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    for name in ["find-a", "find-b"] {
+        workspace.open_document(name.into(), "🦀x x  ".into(), window, cx);
+        for (query, expected) in [
+            ("x", 2..3),
+            ("x", 4..5),
+            (" x", 3..5),
+            ("  ", 5..7),
+            ("🦀", 0..2),
+            ("x", 2..3),
+        ] {
+            workspace.present(Form::Find, window, cx);
+            workspace
+                .input
+                .update(cx, |field, cx| field.set_text(query, window, cx));
+            workspace.apply(window, cx)?;
+            let editor = &workspace.tabs[workspace.active].editor;
+            ensure!(
+                editor
+                    .update(cx, |editor, cx| editor
+                        .selected_text_range(false, window, cx))
+                    .map(|selection| selection.range)
+                    == Some(expected)
+            );
+        }
+    }
     Ok(())
 }

@@ -200,7 +200,6 @@ struct Workspace {
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
     query: String,
-    next_match: usize,
 }
 
 fn take_return(text: &mut String) -> Result<bool> {
@@ -251,7 +250,6 @@ impl Workspace {
             input,
             input_events: None,
             query: String::new(),
-            next_match: 0,
         }
     }
     fn focus(&self, w: &mut Window, cx: &mut App) {
@@ -341,7 +339,11 @@ impl Workspace {
         };
         let input = self.input.read(cx).text(cx);
         ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
-        let text = input.trim().to_owned();
+        let text = if matches!(form, Form::Find) {
+            input
+        } else {
+            input.trim().to_owned()
+        };
         if self.busy {
             return Ok(());
         }
@@ -383,24 +385,33 @@ impl Workspace {
                 ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
                 let tab = self.tabs.get(self.active).context("Ouvrez un fichier")?;
                 let full = tab.editor.read(cx).text(cx);
-                let start = if text == self.query {
-                    self.next_match
-                } else {
-                    0
-                };
+                let editor = tab.editor.read(cx);
+                let selection = editor
+                    .selections
+                    .newest::<usize>(&editor.display_snapshot(cx))
+                    .range();
+                let start =
+                    if text == self.query && full.get(selection.clone()) == Some(text.as_str()) {
+                        selection.end
+                    } else {
+                        0
+                    };
                 let offset = full
                     .get(start..)
                     .and_then(|s| s.find(&text))
                     .map(|n| n + start)
                     .or_else(|| full.find(&text))
                     .context("Aucun résultat")?;
-                self.next_match = offset + text.len();
                 self.query = text;
-                let left = full[..offset].encode_utf16().count();
-                let right = left + self.query.encode_utf16().count();
-                tab.editor.update(cx, |ed, cx| {
-                    ed.set_selected_text_range(left..right, w, cx);
-                    ed.request_autoscroll(Autoscroll::center(), cx);
+                tab.editor.update(cx, |editor, cx| {
+                    editor.change_selections(
+                        editor::SelectionEffects::scroll(Autoscroll::center()),
+                        w,
+                        cx,
+                        |selections| {
+                            selections.select_ranges([offset..offset + self.query.len()]);
+                        },
+                    );
                 });
                 self.dismiss(w, cx);
             }

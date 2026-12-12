@@ -304,11 +304,17 @@ fn literal_find(
             ("🦀", 0..2),
             ("x", 2..3),
         ] {
+            workspace.compact_panel = true;
             workspace.present(Form::Find, window, cx);
+            ensure!(!workspace.compact_panel && workspace.header_title(false, false) == name);
             workspace
                 .input
                 .update(cx, |field, cx| field.set_text(query, window, cx));
             workspace.apply(window, cx)?;
+            ensure!(
+                matches!(workspace.form, Some(Form::Find))
+                    && workspace.input.focus_handle(cx).is_focused(window)
+            );
             let editor = &workspace.tabs[workspace.active].editor;
             ensure!(
                 editor
@@ -317,7 +323,13 @@ fn literal_find(
                     .map(|selection| selection.range)
                     == Some(expected)
             );
+            workspace.dismiss(window, cx);
         }
+    }
+    for form in [Form::Extensions, Form::Address] {
+        workspace.present(form, window, cx);
+        ensure!(workspace.header_title(false, false) != "Zed");
+        workspace.dismiss(window, cx);
     }
     Ok(())
 }
@@ -352,6 +364,7 @@ fn folded_targets(
                 .input
                 .update(cx, |field, cx| field.set_text("hidden", window, cx));
             workspace.apply(window, cx)?;
+            workspace.dismiss(window, cx);
         }
         ensure!(
             editor
@@ -365,6 +378,7 @@ fn folded_targets(
 thread_local! {
     static KEYBOARD_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMMAND_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIND_RENDERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EDITOR_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -438,8 +452,38 @@ pub(super) fn tap_command(row: gpui::Div) -> gpui::Div {
     })
 }
 
-pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>) -> gpui::Div {
+pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool) -> gpui::Div {
     field.on_children_prepainted(move |bounds, window, _| {
+        if finding && !FIND_RENDERED.replace(true) {
+            assert!(
+                bounds
+                    .first()
+                    .is_some_and(|field| field.size.height > px(0.))
+            );
+            let editor = editor.clone();
+            window.on_next_frame(move |window, cx| {
+                let workspace = window
+                    .root::<Workspace>()
+                    .flatten()
+                    .expect("smoke workspace");
+                let input = workspace.read(cx).input.clone();
+                assert!(input.focus_handle(cx).is_focused(window));
+                input.update(cx, |field, cx| {
+                    field.set_text("text", window, cx);
+                    field.set_selected_text_range(2..2, window, cx);
+                    field.replace_text_in_range(None, "\n", window, cx);
+                });
+                window.on_next_frame(move |window, cx| {
+                    assert!(workspace.read(cx).form.is_none());
+                    let selection = editor.update(cx, |editor, cx| {
+                        editor.selected_text_range(false, window, cx)
+                    });
+                    assert_eq!(selection.map(|selection| selection.range), Some(3..7));
+                    eprintln!("ZED_IOS_WORKSPACE_OK");
+                    eprintln!("ZED_IOS_WINDOW_OK");
+                });
+            });
+        }
         if let Some(field) = bounds.first()
             && !EDITOR_TAPPED.replace(true)
         {
@@ -460,23 +504,8 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>) -> gpui::Div 
                     .flatten()
                     .expect("smoke workspace");
                 window.on_next_frame(move |window, cx| {
-                    let input = workspace.update(cx, |workspace, cx| {
-                        workspace.present(Form::Find, window, cx);
-                        workspace.input.clone()
-                    });
-                    input.update(cx, |field, cx| {
-                        field.set_text("text", window, cx);
-                        field.set_selected_text_range(2..2, window, cx);
-                        field.replace_text_in_range(None, "\n", window, cx);
-                    });
-                    window.on_next_frame(move |window, cx| {
-                        assert!(workspace.read(cx).form.is_none());
-                        let selection = editor.update(cx, |editor, cx| {
-                            editor.selected_text_range(false, window, cx)
-                        });
-                        assert_eq!(selection.map(|selection| selection.range), Some(3..7));
-                        eprintln!("ZED_IOS_WORKSPACE_OK");
-                        eprintln!("ZED_IOS_WINDOW_OK");
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.present(Form::Find, window, cx)
                     });
                 });
             });

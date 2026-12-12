@@ -94,6 +94,21 @@ fn button(
 }
 impl Workspace {
     pub(super) fn header_title(&self, tiny: bool, file_visible: bool) -> String {
+        if let Some(form) = &self.form {
+            return match form {
+                Form::Address | Form::Trust(..) => "Serveur SSH".into(),
+                Form::Extensions => "Rechercher une extension".into(),
+                Form::Project => "Nouveau projet".into(),
+                Form::File => "Nouveau fichier".into(),
+                Form::Folder => "Nouveau dossier".into(),
+                Form::Copy => "Enregistrer sous…".into(),
+                Form::Find | Form::Close(..) => self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| leaf(&tab.path).to_owned())
+                    .unwrap_or_else(|| "Chercher".into()),
+            };
+        }
         if tiny
             && file_visible
             && let Some(tab) = self.tabs.get(self.active)
@@ -571,7 +586,7 @@ impl Workspace {
                     .child(progress),
             );
         }
-        if is_html && !self.html_items.is_empty() {
+        if self.form.is_none() && is_html && !self.html_items.is_empty() {
             let first =
                 window.use_keyed_state(("html-page", self.html_generation as usize), cx, |_, _| {
                     0usize
@@ -662,7 +677,11 @@ impl Workspace {
         let field = div();
         #[cfg(target_env = "sim")]
         let field = if self.touch_test {
-            workspace_smoke::tap_editor(field, active.editor.clone())
+            workspace_smoke::tap_editor(
+                field,
+                active.editor.clone(),
+                matches!(self.form, Some(Form::Find)),
+            )
         } else {
             field
         };
@@ -872,24 +891,18 @@ impl Workspace {
                     .child(self.input.clone()),
             );
         }
-        prompt.child(
-            bar.child(button(
-                cx,
-                "ok",
-                "check",
-                confirm,
-                BLUE,
-                |workspace, window, cx| workspace.submit(window, cx),
-            ))
-            .child(button(
-                cx,
-                "cancel",
-                "close",
-                "",
-                MUTED,
-                |workspace, window, cx| workspace.dismiss(window, cx),
-            )),
-        )
+        prompt.child(bar.child(button(
+            cx,
+            "ok",
+            if matches!(form, Form::Find) {
+                ""
+            } else {
+                "check"
+            },
+            confirm,
+            BLUE,
+            |workspace, window, cx| workspace.submit(window, cx),
+        )))
     }
     fn navigation(
         &self,
@@ -1020,7 +1033,7 @@ impl Render for Workspace {
                 },
             ));
         }
-        if !wide && show_panel && !self.tabs.is_empty() {
+        if self.form.is_none() && !wide && show_panel && !self.tabs.is_empty() {
             top = top.child(button(
                 cx,
                 "back-editor",
@@ -1042,7 +1055,9 @@ impl Render for Workspace {
                 .min_w_0()
                 .gap_2()
                 .child(icon(
-                    if matches!(self.project, Some(Project::Server(_))) {
+                    if matches!(self.form, Some(Form::Find)) {
+                        "magnifying_glass"
+                    } else if matches!(self.project, Some(Project::Server(_))) {
                         "server"
                     } else {
                         "folder_open"
@@ -1051,6 +1066,20 @@ impl Render for Workspace {
                 ))
                 .child(label(self.header_title(tiny, file_visible))),
         );
+        if self.form.is_some() && !closing {
+            top = top.child(button(
+                cx,
+                "cancel-form",
+                "",
+                if matches!(self.form, Some(Form::Find)) {
+                    "Fermer"
+                } else {
+                    "Annuler"
+                },
+                BLUE,
+                |workspace, window, cx| workspace.dismiss(window, cx),
+            ));
+        }
         if let Some(tab) = self.tabs.get(self.active)
             && file_visible
         {
@@ -1113,10 +1142,10 @@ impl Render for Workspace {
             );
         }
         let mut center = div().flex().flex_1().min_h_0();
-        if (self.form.is_none() || closing) && show_panel {
+        if show_panel {
             center = center.child(self.panel_view(wide, cx));
         }
-        if (self.form.is_none() || closing) && (wide || !show_panel) {
+        if wide || !show_panel {
             center = center.child(self.editor_view(
                 width
                     - if wide && show_panel {
@@ -1128,8 +1157,8 @@ impl Render for Workspace {
                     } else {
                         px(0.)
                     },
-                show_keys,
-                tiny,
+                show_keys && self.form.is_none(),
+                tiny || (self.form.is_some() && compact),
                 window,
                 cx,
             ));
@@ -1152,9 +1181,14 @@ impl Render for Workspace {
                     .child(self.notice.clone()),
             );
         }
-        if self.form.is_none() || closing {
-            surface = surface.child(center);
+        if self.form.is_some() && !closing {
+            // Keep the search target and source panel visible without allowing
+            // a background tap to change the destination of an open form.
+            center = center
+                .relative()
+                .child(div().absolute().inset_0().occlude());
         }
+        surface = surface.child(center);
 
         if top_nav {
             surface = div()
@@ -1221,7 +1255,7 @@ impl Render for Workspace {
                         match event.keystroke.key.as_str() {
                             "enter" => {
                                 cx.stop_propagation();
-                                workspace.submit(window, cx)
+                                workspace.submit_return(window, cx)
                             }
                             "escape" => {
                                 cx.stop_propagation();

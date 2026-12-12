@@ -323,7 +323,7 @@ impl Workspace {
                             Err(error) => return this.message(error.to_string(), true, cx),
                         }
                         editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
-                        this.submit(window, cx);
+                        this.submit_return(window, cx);
                     }
                 },
             ));
@@ -332,6 +332,9 @@ impl Workspace {
         }
         self.menu_open = false;
         self.file_menu_open = false;
+        if matches!(form, Form::Find) {
+            self.compact_panel = false;
+        }
         self.form = Some(form);
         cx.notify();
     }
@@ -343,6 +346,17 @@ impl Workspace {
         window.dismiss_virtual_keyboard();
         cx.notify();
     }
+    fn submit_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        match self.apply(window, cx) {
+            Ok(()) if matches!(self.form, Some(Form::Find)) => self.dismiss(window, cx),
+            Ok(()) => {}
+            Err(error) => self.message(format!("{error:#}"), true, cx),
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.apply(window, cx) {
             self.message(format!("{error:#}"), true, cx);
@@ -443,7 +457,8 @@ impl Workspace {
                         },
                     );
                 });
-                self.dismiss(window, cx);
+                self.notice.clear();
+                cx.notify();
             }
             Form::Address => {
                 self.settings.require_readable()?;

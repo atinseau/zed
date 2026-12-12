@@ -114,6 +114,71 @@ fn download(item: &ExtensionMetadata) -> Result<Package> {
     );
     Ok(package)
 }
+const MAX_VARIANTS: usize = 128;
+
+// The lenient settings parser takes DeserializeOwned, so pass the per-package
+// budget to its sequence visitor on the synchronous parsing thread.
+thread_local! {
+    static REMAINING_VARIANTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(serde::Deserialize)]
+struct FamilySize {
+    #[serde(deserialize_with = "count_variants")]
+    themes: usize,
+}
+
+fn count_variants<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    struct Variants;
+    impl<'de> serde::de::Visitor<'de> for Variants {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("une liste de thèmes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut entries: A,
+        ) -> Result<usize, A::Error> {
+            let remaining = REMAINING_VARIANTS.get();
+            let mut count = 0;
+            while entries.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                if count == remaining {
+                    return Err(serde::de::Error::custom("Plus de 128 thèmes"));
+                }
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    deserializer.deserialize_seq(Variants)
+}
+
+fn read_family(bytes: &[u8], remaining: &mut usize) -> Result<theme_settings::ThemeFamilyContent> {
+    REMAINING_VARIANTS.set(*remaining);
+    let count: FamilySize = settings::parse_json_with_comments(std::str::from_utf8(bytes)?)?;
+    *remaining -= count.themes;
+    theme_settings::deserialize_user_theme(bytes)
+}
+
+#[cfg(target_env = "sim")]
+fn check_variant_limit() -> Result<()> {
+    let family = |count| {
+        format!(
+            r#"{{"name":"test","author":"Zed","themes":[{}]}}"#,
+            vec![r#"{"name":"test","appearance":"dark","style":{}}"#; count].join(",")
+        )
+    };
+    let mut remaining = MAX_VARIANTS;
+    ensure!(read_family(family(MAX_VARIANTS + 1).as_bytes(), &mut remaining).is_err());
+    read_family(family(1).as_bytes(), &mut remaining)?;
+    ensure!(read_family(family(MAX_VARIANTS).as_bytes(), &mut remaining).is_err());
+    read_family(family(MAX_VARIANTS - 1).as_bytes(), &mut remaining)?;
+    ensure!(remaining == 0);
+    Ok(())
+}
+
 fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     ensure!(bytes.len() as u64 <= LIMIT, "Archive trop volumineuse");
     let is_html = id == "html";
@@ -189,9 +254,10 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
         "Seuls les thèmes sans code sont acceptés"
     );
     let mut families = Vec::new();
+    let mut remaining = MAX_VARIANTS;
     for path in &manifest.themes {
         let data = files.remove(path.as_unix_str()).context("Thème absent")?;
-        families.push(theme_settings::deserialize_user_theme(&data)?);
+        families.push(read_family(&data, &mut remaining)?);
     }
     Ok(Package {
         html: None,
@@ -216,7 +282,7 @@ impl Market {
             variants.push(SharedString::from(entry.name.clone()));
         }
         ensure!(
-            package.html.is_some() || (!variants.is_empty() && variants.len() <= 128),
+            package.html.is_some() || (!variants.is_empty() && variants.len() <= MAX_VARIANTS),
             "Nombre de thèmes invalide"
         );
         let families = package

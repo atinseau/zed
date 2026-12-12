@@ -54,6 +54,8 @@ unsafe extern "C" {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct Item {
+    #[serde(skip)]
+    origin: Option<Origin>,
     pub label: String,
     pub start: usize,
     pub end: usize,
@@ -84,6 +86,51 @@ pub(super) fn request(op: &str, text: &str, cursor: usize) -> Result<Response> {
     };
     Ok(serde_json::from_slice(&bytes)?)
 }
+#[derive(Clone, Copy, PartialEq)]
+struct Selection {
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl Selection {
+    fn read(editor: &Editor, cx: &mut App) -> Self {
+        let selection = editor
+            .selections
+            .newest::<editor::MultiBufferOffsetUtf16>(&editor.display_snapshot(cx));
+        Self {
+            head: selection.head().0.0,
+            tail: selection.tail().0.0,
+            count: editor.selections.count(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Origin {
+    editor: gpui::EntityId,
+    generation: u64,
+    revision: usize,
+    selection: Option<Selection>,
+}
+
+impl Origin {
+    fn current(&self, workspace: &Workspace, cx: &mut App) -> bool {
+        let Some(tab) = workspace.tabs.get(workspace.active) else {
+            return false;
+        };
+        let revision = tab.editor.read(cx).buffer().read(cx).read(cx).edit_count();
+        self.generation == workspace.html_generation
+            && self.editor == tab.editor.entity_id()
+            && self.revision == revision
+            && self.selection.is_none_or(|selection| {
+                tab.editor
+                    .update(cx, |editor, cx| Selection::read(editor, cx))
+                    == selection
+            })
+    }
+}
+
 impl Workspace {
     pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
         self.html_items.clear();
@@ -113,10 +160,9 @@ impl Workspace {
             return;
         }
         let editor = tab.editor.clone();
-        let cursor = editor.update(cx, |ed, c| {
-            ed.selected_text_range(false, w, c)
-                .map_or(0, |sel| sel.range.end)
-        });
+        let selection = matches!(op, "auto" | "complete")
+            .then(|| editor.update(cx, |editor, cx| Selection::read(editor, cx)));
+        let cursor = selection.map_or(0, |selection| selection.head);
         let text = editor.read(cx).text(cx);
         if op == "auto" {
             if text.len() > 64 * 1024 || self.form.is_some() {
@@ -132,7 +178,24 @@ impl Workspace {
             }
         }
         self.html_generation += 1;
-        let generation = self.html_generation;
+        let origin = Origin {
+            editor: editor.entity_id(),
+            generation: self.html_generation,
+            revision: editor.read(cx).buffer().read(cx).read(cx).edit_count(),
+            selection,
+        };
+        self.market.html_selection = selection.map(|_| {
+            cx.subscribe(&editor, move |workspace, _, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::SelectionsChanged { .. })
+                    && workspace.html_generation == origin.generation
+                    && !origin.current(workspace, cx)
+                {
+                    workspace.html_items.clear();
+                    workspace.html_generation += 1;
+                    cx.notify();
+                }
+            })
+        });
         self.html_items.clear();
         let job = cx.background_spawn(async move {
             let reply = request(op, &text, cursor);
@@ -141,14 +204,11 @@ impl Workspace {
         cx.spawn_in(w, async move |view, cx| {
             let (source, result) = job.await;
             if let Err(e) = view.update_in(cx, |s, w, c| {
-                if generation != s.html_generation
-                    || s.tabs.get(s.active).is_none_or(|t| t.editor != editor)
-                    || source != editor.read(c).text(c)
-                {
+                if !origin.current(s, c) {
                     return;
                 }
                 match result {
-                    Ok(reply) => {
+                    Ok(mut reply) => {
                         if let Some(formatted) = reply.formatted {
                             if formatted != source {
                                 editor.update(c, |ed, c| {
@@ -171,6 +231,9 @@ impl Workspace {
                                 c,
                             );
                         } else {
+                            for item in &mut reply.items {
+                                item.origin = Some(origin);
+                            }
                             s.html_items = reply.items;
                         }
                     }
@@ -191,6 +254,10 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        if !item.origin.is_some_and(|origin| origin.current(self, cx)) || self.html_items.is_empty()
+        {
+            return;
+        }
         self.focus(w, cx);
         tab.editor.update(cx, |ed, c| {
             if let Some(text) = &item.insert {
@@ -206,4 +273,51 @@ impl Workspace {
         self.html_items.clear();
         cx.notify();
     }
+}
+
+#[cfg(target_env = "sim")]
+pub(super) fn check_selection(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let editor = workspace
+        .tabs
+        .get(workspace.active)
+        .context("HTML fixture")?
+        .editor
+        .clone();
+    editor.update(cx, |editor, cx| {
+        editor.set_selected_text_range(9..9, window, cx)
+    });
+    let origin = Origin {
+        editor: editor.entity_id(),
+        generation: workspace.html_generation,
+        revision: editor.read(cx).buffer().read(cx).read(cx).edit_count(),
+        selection: Some(editor.update(cx, |editor, cx| Selection::read(editor, cx))),
+    };
+    let mut item = request("complete", "<section>", 9)?
+        .items
+        .into_iter()
+        .next()
+        .context("closing tag")?;
+    item.origin = Some(origin);
+    workspace.html_items = vec![item.clone()];
+    ensure!(origin.current(workspace, cx));
+    for range in [2..2, 1..8] {
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(range, window, cx)
+        });
+        ensure!(!origin.current(workspace, cx));
+        ensure!(
+            Origin {
+                selection: None,
+                ..origin
+            }
+            .current(workspace, cx)
+        );
+        workspace.apply_html(&item, window, cx);
+        ensure!(editor.read(cx).text(cx) == "<section>");
+    }
+    Ok(())
 }

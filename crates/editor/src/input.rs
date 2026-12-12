@@ -2871,6 +2871,21 @@ fn previous_grapheme_start(
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn clip_ios_selection(
+    buffer: &MultiBufferSnapshot,
+    range: Range<MultiBufferOffsetUtf16>,
+) -> Range<MultiBufferOffsetUtf16> {
+    let start = buffer.clip_offset_utf16(range.start, Bias::Left);
+    // Opposite biases would turn a caret inside a surrogate pair into a selection.
+    let end = if range.start == range.end {
+        start
+    } else {
+        buffer.clip_offset_utf16(range.end, Bias::Right)
+    };
+    start..end
+}
+
 impl EntityInputHandler for Editor {
     // UIKit needs a finite editable document range before it will accept keyboard input.
     #[cfg(target_os = "ios")]
@@ -2879,7 +2894,7 @@ impl EntityInputHandler for Editor {
         Some(snapshot.offset_to_offset_utf16(snapshot.len()).0.0)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", test))]
     fn set_selected_text_range(
         &mut self,
         range: Range<usize>,
@@ -2887,13 +2902,14 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.buffer.read(cx).read(cx);
-        let start = snapshot
-            .clip_offset_utf16(MultiBufferOffsetUtf16(OffsetUtf16(range.start)), Bias::Left);
-        let end =
-            snapshot.clip_offset_utf16(MultiBufferOffsetUtf16(OffsetUtf16(range.end)), Bias::Right);
+        let range = clip_ios_selection(
+            &snapshot,
+            MultiBufferOffsetUtf16(OffsetUtf16(range.start))
+                ..MultiBufferOffsetUtf16(OffsetUtf16(range.end)),
+        );
         drop(snapshot);
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([start..end]);
+            selections.select_ranges([range]);
         });
     }
 
@@ -3169,8 +3185,15 @@ impl EntityInputHandler for Editor {
                         let new_end = MultiBufferOffsetUtf16(OffsetUtf16(
                             insertion_start.0 + new_selected_range.end,
                         ));
-                        snapshot.clip_offset_utf16(new_start, Bias::Left)
-                            ..snapshot.clip_offset_utf16(new_end, Bias::Right)
+                        #[cfg(target_os = "ios")]
+                        {
+                            clip_ios_selection(&snapshot, new_start..new_end)
+                        }
+                        #[cfg(not(target_os = "ios"))]
+                        {
+                            snapshot.clip_offset_utf16(new_start, Bias::Left)
+                                ..snapshot.clip_offset_utf16(new_end, Bias::Right)
+                        }
                     })
                     .collect::<Vec<_>>();
 

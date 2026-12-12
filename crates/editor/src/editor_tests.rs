@@ -467,6 +467,30 @@ fn test_undo_redo_with_empty_history_selections_does_not_panic(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("🦀", cx);
+        let mut editor = build_editor(buffer, window, cx);
+        for (requested, expected) in [(2..2, 2..2), (1..2, 0..2), (0..1, 0..2), (1..1, 0..0)] {
+            editor.set_selected_text_range(requested, window, cx);
+            let selection = editor
+                .selected_text_range(false, window, cx)
+                .expect("enabled input");
+            assert_eq!(selection.range, expected);
+        }
+        editor.replace_text_in_range(None, "x", window, cx);
+        assert_eq!(editor.text(cx), "x🦀");
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), "🦀");
+        editor.redo(&Redo, window, cx);
+        assert_eq!(editor.text(cx), "x🦀");
+        editor
+    });
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

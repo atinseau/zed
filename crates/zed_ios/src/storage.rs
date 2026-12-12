@@ -63,8 +63,17 @@ impl Remote {
         })
     }
     pub fn endpoint(&self) -> String {
-        format!("[{}]:{}", self.host, self.port)
+        endpoint(&self.host, self.port)
     }
+}
+
+fn endpoint(host: &str, port: u16) -> String {
+    let host = host.trim_matches(['[', ']']);
+    let host = match host.parse::<std::net::IpAddr>() {
+        Ok(address) => address.to_canonical().to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    };
+    format!("[{host}]:{port}")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,7 +252,13 @@ pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>
             let pair = current_pairing(paired(), pin.as_deref())?;
             ssh::perform(&pair.server, rel, op, Some(pair.pin))
         }
-        Project::Server(server) => ssh::perform(server, rel, op, pin),
+        Project::Server(server) => {
+            ensure!(
+                pin.as_deref() != Some(CONFLICTING_PINS),
+                "Empreintes SSH contradictoires. Vérifiez les réglages."
+            );
+            ssh::perform(server, rel, op, pin)
+        }
         Project::Local(name) => {
             ensure!(valid(name), "Projet non valide");
             local::Directory::open(&projects())?.perform(name, rel, op)
@@ -271,6 +286,18 @@ pub(crate) fn check_regressions() -> Result<()> {
             ensure!(error.to_string() == "Fichier binaire");
         }
     }
+    let mut settings = Settings::default();
+    settings
+        .pins
+        .insert("[Build.example]:22".into(), "known".into());
+    let manual = Remote::parse("test@build.example")?;
+    ensure!(pin(&manual, &settings).as_deref() == Some("known"));
+    ensure!(pin(&Remote::parse("test@build.example:2222")?, &settings).is_none());
+    ensure!(endpoint("0:0:0:0:0:0:0:1", 22) == endpoint("::1", 22));
+    settings.pins.insert(manual.endpoint(), "other".into());
+    let conflict = pin(&manual, &settings);
+    ensure!(conflict.as_deref() == Some(CONFLICTING_PINS));
+    ensure!(perform(&Project::Server(manual), "", &Operation::List, conflict).is_err());
     check_pairing()?;
     ssh::regressions::check()?;
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -324,13 +351,26 @@ fn current_pairing(pair: Option<Pairing>, pin: Option<&str>) -> Result<Pairing> 
     Ok(pair)
 }
 
+// None starts first-use verification, so conflicting legacy pins must
+// have a distinct, non-authenticating value until the settings are repaired.
+const CONFLICTING_PINS: &str = "";
+
 pub fn pin(remote: &Remote, settings: &Settings) -> Option<String> {
     if remote.paired {
         // A new explicit Save or Save As may resume the same project after
         // mac-ssh.sh rotates its port and key. Never reuse an endpoint pin.
         return paired().map(|pair| pair.pin);
     }
-    settings.pins.get(&remote.endpoint()).cloned()
+    let target = remote.endpoint();
+    let mut matching = settings.pins.iter().filter_map(|(key, value)| {
+        let (host, port) = key.strip_prefix('[')?.rsplit_once("]:")?;
+        (endpoint(host, port.parse().ok()?) == target).then_some(value)
+    });
+    let first = matching.next()?;
+    if matching.any(|other| other != first) {
+        return Some(CONFLICTING_PINS.to_owned());
+    }
+    Some(first.clone())
 }
 pub fn imported() -> Vec<Remote> {
     fs::read(data().join("imported.json"))

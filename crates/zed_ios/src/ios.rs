@@ -203,6 +203,15 @@ struct Workspace {
     next_match: usize,
 }
 
+fn take_return(text: &mut String) -> Result<bool> {
+    let Some(offset) = text.find('\n') else {
+        return Ok(false);
+    };
+    text.remove(offset);
+    ensure!(!text.contains('\n'), "Saisissez une seule ligne");
+    Ok(true)
+}
+
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut notice = String::new();
@@ -293,11 +302,13 @@ impl Workspace {
             self.input_events =
                 Some(
                     cx.subscribe_in(&self.input, w, |this, ed, event: &EditorEvent, w, c| {
-                        if matches!(event, EditorEvent::BufferEdited)
-                            && ed == &this.input
-                            && ed.read(c).text(c).ends_with('\n')
-                        {
-                            let text = ed.read(c).text(c).trim_end().to_owned();
+                        if matches!(event, EditorEvent::BufferEdited) && ed == &this.input {
+                            let mut text = ed.read(c).text(c);
+                            match take_return(&mut text) {
+                                Ok(true) => {}
+                                Ok(false) => return,
+                                Err(error) => return this.message(error.to_string(), true, c),
+                            }
                             ed.update(c, |ed, c| ed.set_text(text, w, c));
                             this.submit(w, c);
                         }
@@ -328,7 +339,9 @@ impl Workspace {
         let Some(form) = self.form.clone() else {
             return Ok(());
         };
-        let text = self.input.read(cx).text(cx).trim().to_owned();
+        let input = self.input.read(cx).text(cx);
+        ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
+        let text = input.trim().to_owned();
         if self.busy {
             return Ok(());
         }

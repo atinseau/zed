@@ -1,6 +1,11 @@
 use super::*;
 
 pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
+    for input in ["\nmain.rs", "main\n.rs", "main.rs\n"] {
+        let mut text = input.to_owned();
+        ensure!(take_return(&mut text)? && text == "main.rs" && !take_return(&mut text)?);
+    }
+    ensure!(take_return(&mut "a\nb\nc".to_owned()).is_err());
     let fixture = cx.new(|cx| Workspace::new(window, cx));
     fixture.update(cx, |workspace, cx| check_documents(workspace, window, cx))
 }

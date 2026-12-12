@@ -79,6 +79,17 @@ fn check_documents(
         ensure!(height - notice.height >= px(46. + 43. + 44.));
         ensure!(notice.height >= px(40.));
     }
+    workspace.market.pending = true;
+    workspace.toggle(Panel::Extensions, window, cx);
+    ensure!(workspace.market.shown > 0);
+    workspace.refresh_extensions("html".into(), cx);
+    for pending in [true, false] {
+        workspace.market.pending = pending;
+        workspace.toggle(Panel::Files, window, cx);
+        workspace.toggle(Panel::Extensions, window, cx);
+        ensure!(workspace.market.query == "html" && workspace.market.pending == pending);
+    }
+    workspace.market = market::Market::default();
     ensure!(storage::valid(".zed-notes"));
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);

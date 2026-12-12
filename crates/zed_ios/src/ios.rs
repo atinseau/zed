@@ -971,7 +971,10 @@ impl Workspace {
         {
             self.refresh_profiles(cx);
         }
-        if panel == Panel::Extensions && self.market.items.is_empty() && !same {
+        // An empty result is still a completed search. Reserve the first page
+        // immediately, even when the initial request queues behind restoration.
+        if panel == Panel::Extensions && self.market.shown == 0 && self.market.query.is_empty() {
+            self.market.shown = 16;
             self.refresh_extensions(String::new(), cx);
         }
         if !self.busy && !self.error {

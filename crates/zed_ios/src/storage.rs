@@ -134,8 +134,8 @@ impl Project {
 
     pub fn name(&self) -> &str {
         match self {
-            Self::Local(n) => n,
-            Self::Server(r) => &r.label,
+            Self::Local(name) => name,
+            Self::Server(server) => &server.label,
         }
     }
 }
@@ -150,14 +150,32 @@ pub struct Settings {
     pub editor_theme: Option<String>,
 }
 
-pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("iOS application container"))
+fn container_path(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let path = PathBuf::from(value.context("Conteneur iOS introuvable")?);
+    ensure!(
+        path.is_absolute() && path.parent().is_some(),
+        "Conteneur iOS non valide"
+    );
+    Ok(path)
 }
+
+fn home() -> Result<PathBuf> {
+    container_path(std::env::var_os("HOME"))
+}
+
+fn container_directory(relative: &str) -> PathBuf {
+    // Older path-only callers still run after a startup error. A child of
+    // a non-directory fails closed instead of resolving against the cwd.
+    home()
+        .unwrap_or_else(|_| PathBuf::from("/dev/null"))
+        .join(relative)
+}
+
 pub fn data() -> PathBuf {
-    home().join("Library/Application Support/Zed")
+    container_directory("Library/Application Support/Zed")
 }
 pub fn projects() -> PathBuf {
-    home().join("Documents")
+    container_directory("Documents")
 }
 
 fn reserved(name: &str) -> bool {
@@ -187,42 +205,43 @@ pub fn validate(path: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
+pub fn join(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
         name.to_owned()
     } else {
-        format!("{dir}/{name}")
+        format!("{directory}/{name}")
     }
 }
 pub fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |p| p.0)
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 pub fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
 }
 
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("Dossier absent")?;
-    let tmp = dir.join(format!(".zed-{}", Uuid::new_v4()));
-    let mut file = fs::File::create_new(&tmp)?;
+    let directory = path.parent().context("Dossier absent")?;
+    let temporary = directory.join(format!(".zed-{}", Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temporary)?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         if path.exists() {
-            fs::set_permissions(&tmp, fs::metadata(path)?.permissions())?;
+            fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
         }
-        fs::rename(&tmp, path)?;
+        fs::rename(&temporary, path)?;
         Ok(())
     })();
     if result.is_err()
-        && let Err(e) = fs::remove_file(tmp)
+        && let Err(error) = fs::remove_file(temporary)
     {
-        eprintln!("Temporary file: {e}");
+        eprintln!("Temporary file: {error}");
     }
     result
 }
 impl Settings {
     pub fn load() -> Result<Self> {
+        home()?;
         fs::create_dir_all(data())?;
         fs::create_dir_all(projects())?;
         let path = data().join("settings.json");
@@ -232,6 +251,7 @@ impl Settings {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
     pub fn save(&self) -> Result<()> {
+        home()?;
         atomic(
             &data().join("settings.json"),
             &serde_json::to_vec_pretty(self)?,
@@ -245,15 +265,15 @@ pub struct Entry {
     pub folder: bool,
 }
 pub fn sorted(mut entries: Vec<Entry>) -> Vec<Entry> {
-    entries.sort_by_cached_key(|e| (!e.folder, e.name.to_lowercase()));
+    entries.sort_by_cached_key(|entry| (!entry.folder, entry.name.to_lowercase()));
     entries
 }
 pub fn local_projects() -> Result<Vec<String>> {
     Ok(local::Directory::open(&projects())?
         .list()?
         .into_iter()
-        .filter(|e| e.folder && !e.name.starts_with('.'))
-        .map(|e| e.name)
+        .filter(|entry| entry.folder && !entry.name.starts_with('.'))
+        .map(|entry| entry.name)
         .collect())
 }
 pub fn new_project(name: &str) -> Result<()> {
@@ -292,33 +312,42 @@ pub enum Reply {
     Trust(String),
 }
 
-pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
-    if let Operation::Save { text, .. } | Operation::Copy(text) = op {
+pub fn perform(
+    project: &Project,
+    relative_path: &str,
+    operation: &Operation,
+    pin: Option<String>,
+) -> Result<Reply> {
+    if let Operation::Save { text, .. } | Operation::Copy(text) = operation {
         validate_text(text.as_bytes())?;
     }
-    validate(rel)?;
+    validate(relative_path)?;
     match project {
         Project::Server(server) if server.paired => {
             let mut pair = current_pairing(paired(), pin.as_deref())?;
             pair.server.canonical_root = server.canonical_root.clone();
-            ssh::perform(&pair.server, rel, op, Some(pair.pin))
+            ssh::perform(&pair.server, relative_path, operation, Some(pair.pin))
         }
         Project::Server(server) => {
             ensure!(
                 pin.as_deref() != Some(CONFLICTING_PINS),
                 "Empreintes SSH contradictoires. Vérifiez les réglages."
             );
-            ssh::perform(server, rel, op, pin)
+            ssh::perform(server, relative_path, operation, pin)
         }
         Project::Local(name) => {
             ensure!(valid(name), "Projet non valide");
-            local::Directory::open(&projects())?.perform(name, rel, op)
+            local::Directory::open(&projects())?.perform(name, relative_path, operation)
         }
     }
 }
 
 #[cfg(any(target_env = "sim", test))]
 pub(crate) fn check_regressions() -> Result<()> {
+    ensure!(container_path(None).is_err());
+    ensure!(container_path(Some("relative".into())).is_err());
+    ensure!(container_path(Some("/".into())).is_err());
+    ensure!(container_path(Some("/container".into()))? == Path::new("/container"));
     let invalid = "a\0b".to_owned();
     for operation in [
         Operation::Copy(invalid.clone()),
@@ -426,7 +455,7 @@ pub fn pin(remote: &Remote, settings: &Settings) -> Option<String> {
 pub fn imported() -> Vec<Remote> {
     fs::read(data().join("imported.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 

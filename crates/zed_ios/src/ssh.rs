@@ -70,8 +70,13 @@ impl client::Handler for CheckHost {
     }
 }
 
-pub fn perform(server: &Remote, path: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
-    run_request(request(server, path, op, pin))
+pub fn perform(
+    server: &Remote,
+    path: &str,
+    operation: &Operation,
+    pin: Option<String>,
+) -> Result<Reply> {
+    run_request(request(server, path, operation, pin))
 }
 
 fn run_request<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
@@ -86,9 +91,9 @@ fn run_request<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 async fn read(session: &SftpSession, path: &str) -> Result<String> {
-    let attrs = session.symlink_metadata(path).await?;
+    let attributes = session.symlink_metadata(path).await?;
     ensure!(
-        attrs.is_regular() && attrs.len() <= storage::MAX,
+        attributes.is_regular() && attributes.len() <= storage::MAX,
         "Fichier non standard ou supérieur à 2 Mio"
     );
     let mut bytes = Vec::new();
@@ -102,18 +107,23 @@ async fn read(session: &SftpSession, path: &str) -> Result<String> {
 }
 
 async fn create(session: &SftpSession, path: &str) -> Result<russh_sftp::client::fs::File> {
-    let mut attrs = FileAttributes::empty();
-    attrs.permissions = Some(0o600);
+    let mut attributes = FileAttributes::empty();
+    attributes.permissions = Some(0o600);
     Ok(session
         .open_with_flags_and_attributes(
             path,
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-            attrs,
+            attributes,
         )
         .await?)
 }
 
-async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
+async fn request(
+    server: &Remote,
+    relative_path: &str,
+    operation: &Operation,
+    pin: Option<String>,
+) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let observed = Arc::new(OnceLock::new());
     let closed = Arc::new(tokio::sync::Notify::new());
@@ -132,10 +142,10 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
     )
     .await
     .context("Délai SSH dépassé")?;
-    if let Some(fp) = observed.get() {
+    if let Some(fingerprint) = observed.get() {
         match pin {
-            None => return Ok(Reply::Trust(fp.clone())),
-            Some(expected) if expected != *fp => {
+            None => return Ok(Reply::Trust(fingerprint.clone())),
+            Some(expected) if expected != *fingerprint => {
                 bail!("Clé du serveur modifiée. Connexion refusée.")
             }
             _ => {}
@@ -156,9 +166,9 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = if matches!(op, Operation::List) {
+    let result = if matches!(operation, Operation::List) {
         let session = RawSftpSession::new(stream);
-        let result = timeout_at(deadline, list(&session, server, rel))
+        let result = timeout_at(deadline, list(&session, server, relative_path))
             .await
             .context("Délai SSH dépassé")?;
         if let Err(error) = session.close_session() {
@@ -170,7 +180,7 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
             .await
             .context("Délai SSH dépassé")?
             .context("Service SFTP indisponible")?;
-        let result = transfer_before(&session, server, rel, op, deadline).await;
+        let result = transfer_before(&session, server, relative_path, operation, deadline).await;
         if let Err(error) = session.close().await {
             eprintln!("SFTP close: {error}");
         }
@@ -180,27 +190,27 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
         // A peer may close the transport on SFTP EOF. On a shared SSH
         // service only the channel closes. Bound the wait for either event.
         tokio::select! {
-            outcome=&mut ssh=>{
-                if let Err(error)=outcome && !matches!(error,russh::Error::Disconnect){
+            outcome = &mut ssh => {
+                if let Err(error) = outcome && !matches!(error, russh::Error::Disconnect) {
                     eprintln!("SSH end: {error}");
                 }
                 return
             }
-            _=closed.notified()=>{},
-            _=tokio::time::sleep(Duration::from_millis(80))=>{},
+            _ = closed.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {},
         }
         if !ssh.is_closed()
-            && let Err(e) = ssh
+            && let Err(error) = ssh
                 .disconnect(russh::Disconnect::ByApplication, "", "")
                 .await
         {
-            eprintln!("SSH close: {e}");
+            eprintln!("SSH close: {error}");
         }
         // disconnect() only enqueues the request. Let russh drain it before
         // this operation drops its current-thread Tokio runtime.
         match tokio::time::timeout(Duration::from_millis(500), ssh).await {
             Ok(Ok(()) | Err(russh::Error::Disconnect)) => {}
-            Ok(Err(e)) => eprintln!("SSH disconnect: {e}"),
+            Ok(Err(error)) => eprintln!("SSH disconnect: {error}"),
             Err(_) => eprintln!("SSH disconnect timed out"),
         }
     })
@@ -343,11 +353,11 @@ async fn list(session: &RawSftpSession, server: &Remote, relative: &str) -> Resu
 
 async fn resolve(
     server: &Remote,
-    rel: &str,
-    op: &Operation,
+    relative_path: &str,
+    operation: &Operation,
     canonicalize: impl AsyncFn(&str) -> Result<String>,
 ) -> Result<String> {
-    protocol_path(rel.into())?;
+    protocol_path(relative_path.into())?;
     let configured = if server.root == "~" || server.root.starts_with("~/") {
         let home = canonicalize(".")
             .await
@@ -363,13 +373,13 @@ async fn resolve(
         server.canonical_root.get_or_init(|| root.clone()) == &root,
         "Le dossier distant a changé. Rouvrez explicitement le projet."
     );
-    let path = if rel.is_empty() {
+    let path = if relative_path.is_empty() {
         root.clone()
     } else {
-        format!("{}/{rel}", root.trim_end_matches('/'))
+        format!("{}/{relative_path}", root.trim_end_matches('/'))
     };
     let checked = if matches!(
-        op,
+        operation,
         Operation::NewFile | Operation::NewFolder | Operation::Copy(_)
     ) {
         storage::parent(&path)
@@ -387,15 +397,15 @@ async fn resolve(
 async fn transfer(
     session: &SftpSession,
     server: &Remote,
-    rel: &str,
-    op: &Operation,
+    relative_path: &str,
+    operation: &Operation,
     pending: &mut PendingWrite,
 ) -> Result<Reply> {
-    let path = resolve(server, rel, op, async |path| {
+    let path = resolve(server, relative_path, operation, async |path| {
         protocol_path(session.canonicalize(path).await?)
     })
     .await?;
-    match op {
+    match operation {
         Operation::List => bail!("Listage SFTP indisponible"),
         Operation::Read => Ok(Reply::Document(read(session, &path).await?)),
         Operation::NewFile => {
@@ -407,7 +417,7 @@ async fn transfer(
             Ok(Reply::Created)
         }
         Operation::Copy(text) | Operation::Save { text, .. } => {
-            let mode = if let Operation::Save { base, .. } = op {
+            let mode = if let Operation::Save { base, .. } = operation {
                 ensure!(
                     &read(session, &path).await? == base,
                     "Conflit de versions. Enregistrez une copie."
@@ -416,22 +426,25 @@ async fn transfer(
             } else {
                 None
             };
-            let temp = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
-            let mut file = create(session, &temp).await?;
-            pending.staged = Some(temp.clone());
+            let temporary = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
+            let mut file = create(session, &temporary).await?;
+            pending.staged = Some(temporary.clone());
             file.write_all(text.as_bytes()).await?;
             file.flush().await?;
             if let Some(mode) = mode {
-                let mut attrs = FileAttributes::empty();
-                attrs.permissions = Some(mode & 0o777);
-                file.set_metadata(attrs).await?;
+                let mut attributes = FileAttributes::empty();
+                attributes.permissions = Some(mode & 0o777);
+                file.set_metadata(attributes).await?;
             }
             file.shutdown().await?;
-            ensure!(&read(session, &temp).await? == text, "Écriture incomplète");
-            let Operation::Save { base, .. } = op else {
+            ensure!(
+                &read(session, &temporary).await? == text,
+                "Écriture incomplète"
+            );
+            let Operation::Save { base, .. } = operation else {
                 // SFTP v3 RENAME must fail if the destination exists.
                 pending.destination = Some(path.clone());
-                session.rename(&temp, &path).await?;
+                session.rename(&temporary, &path).await?;
                 return Ok(Reply::Created);
             };
             ensure!(
@@ -440,7 +453,7 @@ async fn transfer(
             );
             pending.destination = Some(path.clone());
             ensure!(
-                session.posix_rename(&temp, &path).await?,
+                session.posix_rename(&temporary, &path).await?,
                 "Le serveur ne permet pas le remplacement atomique"
             );
             Ok(Reply::Saved)

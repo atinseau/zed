@@ -194,9 +194,14 @@ pub fn new_project(name: &str) -> Result<()> {
         .create_folder(name)
         .context("Projet existant ou dossier inaccessible")
 }
-pub fn decode(bytes: Vec<u8>) -> Result<String> {
+fn validate_text(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() as u64 <= MAX, "Limite de 2 Mio");
     ensure!(!bytes.contains(&0), "Fichier binaire");
+    Ok(())
+}
+
+pub fn decode(bytes: Vec<u8>) -> Result<String> {
+    validate_text(&bytes)?;
     String::from_utf8(bytes).context("Fichier non UTF-8")
 }
 #[derive(Clone)]
@@ -217,10 +222,10 @@ pub enum Reply {
 }
 
 pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
-    validate(rel)?;
     if let Operation::Save { text, .. } | Operation::Copy(text) = op {
-        ensure!(text.len() as u64 <= MAX, "Limite de 2 Mio");
+        validate_text(text.as_bytes())?;
     }
+    validate(rel)?;
     match project {
         Project::Server(server) if server.paired => {
             let pair = current_pairing(paired(), pin.as_deref())?;
@@ -236,6 +241,24 @@ pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>
 
 #[cfg(any(target_env = "sim", test))]
 pub(crate) fn check_regressions() -> Result<()> {
+    let invalid = "a\0b".to_owned();
+    for operation in [
+        Operation::Copy(invalid.clone()),
+        Operation::Save {
+            base: "original".into(),
+            text: invalid,
+        },
+    ] {
+        for project in [
+            Project::Local("..".into()),
+            Project::Server(Remote::parse("test@host")?),
+        ] {
+            let error = perform(&project, "../invalid", &operation, None)
+                .err()
+                .context("invalid write accepted")?;
+            ensure!(error.to_string() == "Fichier binaire");
+        }
+    }
     check_pairing()?;
     ssh::regressions::check()?;
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

@@ -50,7 +50,7 @@ unsafe extern "C" {
     fn __error() -> *mut c_int;
 }
 
-fn check(status: c_int) -> io::Result<()> {
+pub(super) fn check(status: c_int) -> io::Result<()> {
     if status < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -157,7 +157,13 @@ impl Directory {
         }
     }
 
-    fn save(&self, name: &CStr, base: &str, text: &str) -> Result<()> {
+    fn save(
+        &self,
+        name: &CStr,
+        base: &str,
+        text: &str,
+        staged: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             self.read(name)? == base,
             "Conflit de versions. Enregistrez une copie."
@@ -168,11 +174,30 @@ impl Directory {
         let result = (|| {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            file.set_permissions(self.document(name)?.metadata()?.permissions())?;
-            check(unsafe {
-                renameatx_np(descriptor, temporary.as_ptr(), descriptor, name.as_ptr(), 0)
-            })?;
-            Ok(())
+            staged()?;
+            super::coordinator::replace(&self.0, name, || {
+                let current = self.document(name)?;
+                let metadata = current.metadata()?;
+                let mut bytes = Vec::new();
+                current.take(MAX + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes == base.as_bytes(),
+                    "Conflit de versions. Enregistrez une copie."
+                );
+                file.set_permissions(metadata.permissions())?;
+                ensure!(
+                    self.document(&temporary)?.metadata()?.ino() == file.metadata()?.ino(),
+                    "Copie temporaire modifiée"
+                );
+                ensure!(
+                    self.document(name)?.metadata()?.ino() == metadata.ino(),
+                    "Fichier remplacé pendant l’enregistrement"
+                );
+                check(unsafe {
+                    renameatx_np(descriptor, temporary.as_ptr(), descriptor, name.as_ptr(), 0)
+                })?;
+                Ok(())
+            })
         })();
         if result.is_err()
             && let Err(error) = check(unsafe { unlinkat(descriptor, temporary.as_ptr(), 0) })
@@ -215,7 +240,7 @@ impl Directory {
                 Ok(Reply::Created)
             }
             Operation::Save { base, text } => {
-                directory.save(&name, base, text)?;
+                directory.save(&name, base, text, || Ok(()))?;
                 Ok(Reply::Saved)
             }
         }
@@ -261,5 +286,30 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
             .is_err()
     );
     ensure!(fs::read_to_string(outside)? == "original");
+    let file = root.join("project/document");
+    fs::write(&file, "base")?;
+    ensure!(
+        project
+            .save(c"document", "base", "edit", || {
+                let other = root.join("replacement");
+                fs::write(&other, "external")?;
+                fs::rename(other, &file)?;
+                Ok(())
+            })
+            .is_err()
+    );
+    ensure!(fs::read_to_string(&file)? == "external");
+    ensure!(
+        project
+            .save(c"document", "external", "edit", || {
+                fs::remove_file(&file)?;
+                Ok(())
+            })
+            .is_err()
+    );
+    ensure!(!file.try_exists()?);
+    fs::write(&file, "base")?;
+    project.save(c"document", "base", "edit", || Ok(()))?;
+    ensure!(fs::read_to_string(&file)? == "edit");
     Ok(())
 }

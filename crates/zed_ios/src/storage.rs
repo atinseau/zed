@@ -1,3 +1,5 @@
+#[path = "storage_coordinator.rs"]
+mod coordinator;
 #[path = "storage_local.rs"]
 mod local;
 use crate::ssh;

@@ -18,7 +18,7 @@ const API: &str = "https://api.zed.dev/extensions";
 #[derive(Default)]
 pub(super) struct Market {
     pub html: Option<html::Support>,
-    pub html_selection: Option<gpui::Subscription>,
+    pub service: html::Service,
     pub items: Vec<ExtensionMetadata>,
     pub installed: BTreeMap<String, Installed>,
     pub query: String,

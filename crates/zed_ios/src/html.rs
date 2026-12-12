@@ -177,6 +177,20 @@ fn edit_html(
     Ok(())
 }
 
+struct Request {
+    op: &'static str,
+    origin: Origin,
+    snapshot: editor::MultiBufferSnapshot,
+}
+
+#[derive(Default)]
+pub(super) struct Service {
+    running: bool,
+    queued: Option<Request>,
+    debounce: Option<gpui::Task<()>>,
+    selection: Option<gpui::Subscription>,
+}
+
 impl Workspace {
     pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
         self.html_items.clear();
@@ -206,20 +220,28 @@ impl Workspace {
             return;
         }
         let editor = tab.editor.clone();
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+        if snapshot.len().0 > 512 * 1024 {
+            if op != "auto" {
+                self.message("Outils HTML limités à 512 Kio", true, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if op == "auto" && (snapshot.len().0 > 64 * 1024 || self.form.is_some()) {
+            return;
+        }
         let selection = matches!(op, "auto" | "complete")
             .then(|| editor.update(cx, |editor, cx| Selection::read(editor, cx)));
-        let cursor = selection.map_or(0, |selection| selection.head);
-        let text = editor.read(cx).text(cx);
-        if op == "auto" {
-            if text.len() > 64 * 1024 || self.form.is_some() {
-                return;
-            }
-            let before =
-                String::from_utf16_lossy(&text.encode_utf16().take(cursor).collect::<Vec<_>>());
-            let Some((_, tail)) = before.rsplit_once('<') else {
-                return;
-            };
-            if tail.contains(['>', '\n']) || tail.len() > 256 {
+        if op == "auto"
+            && let Some(selection) = selection
+        {
+            let position = editor::MultiBufferOffsetUtf16::default() + selection.head;
+            let delimiter = snapshot
+                .reversed_chars_at(position)
+                .take(257)
+                .find(|character| matches!(character, '<' | '>' | '\n'));
+            if delimiter != Some('<') {
                 return;
             }
         }
@@ -227,10 +249,10 @@ impl Workspace {
         let origin = Origin {
             editor: editor.entity_id(),
             generation: self.html_generation,
-            revision: editor.read(cx).buffer().read(cx).read(cx).edit_count(),
+            revision: snapshot.edit_count(),
             selection,
         };
-        self.market.html_selection = selection.map(|_| {
+        self.market.service.selection = selection.map(|_| {
             cx.subscribe(&editor, move |workspace, _, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::SelectionsChanged { .. })
                     && workspace.html_generation == origin.generation
@@ -243,72 +265,130 @@ impl Workspace {
             })
         });
         self.html_items.clear();
+        self.market.service.queued = Some(Request {
+            op,
+            origin,
+            snapshot,
+        });
+        self.market.service.debounce = None;
+        if op == "auto" {
+            self.market.service.debounce = Some(cx.spawn_in(w, async move |view, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if let Err(error) = view.update_in(cx, |workspace, window, cx| {
+                    workspace.market.service.debounce = None;
+                    workspace.run_html(window, cx);
+                }) {
+                    eprintln!("HTML: {error}");
+                }
+            }));
+        } else {
+            self.run_html(w, cx);
+        }
+    }
+
+    fn run_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = &mut self.market.service;
+        if service.running || service.debounce.is_some() {
+            return;
+        }
+        let Some(Request {
+            op,
+            origin,
+            snapshot,
+        }) = service.queued.take()
+        else {
+            return;
+        };
+        if !origin.current(self, cx) {
+            return;
+        }
+        self.market.service.running = true;
         let job = cx.background_spawn(async move {
+            let text = snapshot.text();
+            let cursor = origin.selection.map_or(0, |selection| selection.head);
             let reply = request(op, &text, cursor);
             (text, reply)
         });
-        cx.spawn_in(w, async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let (source, result) = job.await;
-            if let Err(e) = view.update_in(cx, |s, w, c| {
-                if !origin.current(s, c) {
-                    return;
+            if let Err(error) = view.update_in(cx, |workspace, window, cx| {
+                workspace.market.service.running = false;
+                if origin.current(workspace, cx) {
+                    workspace.publish_html(op, origin, source, result, window, cx);
                 }
-                match result {
-                    Ok(mut reply) => {
-                        if let Some(formatted) = reply.formatted {
-                            let crlf = s
-                                .tabs
-                                .get(s.active)
-                                .is_some_and(|tab| tab.base.contains("\r\n"));
-                            if !fits_on_disk(&formatted, crlf) {
-                                s.message(
-                                    "Résultat HTML impossible à enregistrer (2 Mio maximum)",
-                                    true,
-                                    c,
-                                );
-                            } else if formatted != source {
-                                if let Err(error) = editor.update(c, |editor, cx| {
-                                    edit_html(
-                                        editor,
-                                        0..source.encode_utf16().count(),
-                                        &formatted,
-                                        None,
-                                        w,
-                                        cx,
-                                    )
-                                }) {
-                                    s.message(error.to_string(), true, c);
-                                }
-                            }
-                        } else if reply.items.is_empty() && op != "auto" {
-                            s.message(
-                                if op == "check" {
-                                    "Aucun problème HTML détecté"
-                                } else {
-                                    "Aucune suggestion"
-                                },
-                                false,
-                                c,
-                            );
-                        } else {
-                            for item in &mut reply.items {
-                                item.origin = Some(origin);
-                            }
-                            s.html_items = reply.items;
-                        }
-                    }
-                    Err(e) => {
-                        if op != "auto" {
-                            s.message(e.to_string(), true, c);
-                        }
-                    }
-                }
-                c.notify();
+                workspace.run_html(window, cx);
             }) {
-                eprintln!("HTML: {e}");
+                eprintln!("HTML: {error}");
             }
         })
         .detach();
+    }
+
+    fn publish_html(
+        &mut self,
+        op: &str,
+        origin: Origin,
+        source: String,
+        result: Result<Response>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.tabs.get(self.active).map(|tab| tab.editor.clone()) else {
+            return;
+        };
+        match result {
+            Ok(mut reply) => {
+                if let Some(formatted) = reply.formatted {
+                    let crlf = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.base.contains("\r\n"));
+                    if !fits_on_disk(&formatted, crlf) {
+                        self.message(
+                            "Résultat HTML impossible à enregistrer (2 Mio maximum)",
+                            true,
+                            cx,
+                        );
+                    } else if formatted != source {
+                        if let Err(error) = editor.update(cx, |editor, cx| {
+                            edit_html(
+                                editor,
+                                0..source.encode_utf16().count(),
+                                &formatted,
+                                None,
+                                window,
+                                cx,
+                            )
+                        }) {
+                            self.message(error.to_string(), true, cx);
+                        }
+                    }
+                } else if reply.items.is_empty() && op != "auto" {
+                    self.message(
+                        if op == "check" {
+                            "Aucun problème HTML détecté"
+                        } else {
+                            "Aucune suggestion"
+                        },
+                        false,
+                        cx,
+                    );
+                } else {
+                    for item in &mut reply.items {
+                        item.origin = Some(origin);
+                    }
+                    self.html_items = reply.items;
+                }
+            }
+            Err(e) => {
+                if op != "auto" {
+                    self.message(e.to_string(), true, cx);
+                }
+            }
+        }
+        cx.notify();
     }
     pub(super) fn apply_html(&mut self, item: &Item, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
@@ -358,6 +438,24 @@ pub(super) fn check_selection(
         generation: workspace.html_generation,
         revision: editor.read(cx).buffer().read(cx).read(cx).edit_count(),
         selection: Some(editor.update(cx, |editor, cx| Selection::read(editor, cx))),
+    };
+    workspace.market.service.running = true;
+    for _ in 0..50 {
+        workspace.html_command("complete", window, cx);
+    }
+    workspace.html_command("check", window, cx);
+    let queued = workspace
+        .market
+        .service
+        .queued
+        .take()
+        .context("missing request")?;
+    ensure!(queued.op == "check" && queued.origin.current(workspace, cx));
+    ensure!(!origin.current(workspace, cx));
+    workspace.market.service.running = false;
+    let origin = Origin {
+        generation: workspace.html_generation,
+        ..origin
     };
     let mut item = request("complete", "<section>", 9)?
         .items

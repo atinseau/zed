@@ -824,6 +824,61 @@ impl Workspace {
             });
         }
     }
+    pub(super) fn notice_view(&self, height: gpui::Pixels, cx: &Cx) -> gpui::Div {
+        let expanded = self.notice_expanded;
+        row()
+            .flex_none()
+            .h(if expanded {
+                (height / 3.).max(px(40.))
+            } else {
+                px(40.)
+            })
+            .pl_2()
+            .bg(rgb(SELECT))
+            .text_color(rgb(if self.error { 0xffb3ae } else { BLUE }))
+            .child(if expanded {
+                div()
+                    .id("notice-details")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .whitespace_normal()
+                    .child(self.notice.clone())
+                    .into_any_element()
+            } else {
+                label(self.notice.clone()).into_any_element()
+            })
+            .child(button(
+                cx,
+                "notice-toggle",
+                if expanded {
+                    "chevron_up"
+                } else {
+                    "chevron_down"
+                },
+                "",
+                TEXT,
+                |workspace, _, _, cx| {
+                    workspace.notice_expanded = !workspace.notice_expanded;
+                    cx.notify();
+                },
+            ))
+            .child(button(
+                cx,
+                "notice-close",
+                "close",
+                "",
+                TEXT,
+                |workspace, _, _, cx| {
+                    workspace.notice.clear();
+                    workspace.clear_notice = None;
+                    workspace.error = false;
+                    cx.notify();
+                },
+            ))
+    }
+
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
@@ -1188,15 +1243,7 @@ impl Render for Workspace {
             surface = surface.child(self.form_view(form, cx));
         }
         if !self.notice.is_empty() && !inline_notice {
-            surface = surface.child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(SELECT))
-                    .text_color(rgb(if self.error { 0xffb3ae } else { BLUE }))
-                    .child(self.notice.clone()),
-            );
+            surface = surface.child(self.notice_view(height, cx));
         }
         if self.form.is_some() && !closing {
             // Keep the search target and source panel visible without allowing

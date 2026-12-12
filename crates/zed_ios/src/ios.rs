@@ -207,6 +207,7 @@ struct Workspace {
     active: usize,
     busy: bool,
     notice: String,
+    notice_expanded: bool,
     clear_notice: Option<gpui::Task<()>>,
     error: bool,
     form: Option<Form>,
@@ -257,6 +258,7 @@ impl Workspace {
             busy: false,
             error: !notice.is_empty(),
             notice,
+            notice_expanded: false,
             clear_notice: None,
             form: None,
             input,
@@ -271,6 +273,7 @@ impl Workspace {
     }
     fn message(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         self.notice = text.into();
+        self.notice_expanded = false;
         self.error = error;
         self.clear_notice = (!error && !self.busy).then(|| {
             cx.spawn(async move |view, cx| {

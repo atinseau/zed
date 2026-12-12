@@ -57,6 +57,22 @@ fn check_documents(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    let missing = (0..12)
+        .map(|index| format!("{} {index}.txt", "long ".repeat(36)))
+        .collect::<Vec<_>>();
+    workspace.message(missing.join(", "), true, cx);
+    for expanded in [false, true] {
+        workspace.notice_expanded = expanded;
+        let height = px(320.);
+        let notice = workspace
+            .notice_view(height, cx)
+            .w(px(320.))
+            .into_any_element()
+            .layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+        // Leave the header, file controls and at least one full row reachable.
+        ensure!(height - notice.height >= px(46. + 43. + 44.));
+        ensure!(notice.height >= px(40.));
+    }
     ensure!(storage::valid(".zed-notes"));
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);

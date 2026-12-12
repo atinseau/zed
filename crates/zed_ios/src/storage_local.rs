@@ -1,4 +1,4 @@
-use super::{Entry, MAX, Operation, Reply, decode, leaf, parent};
+use super::{Listing, MAX, Operation, Reply, decode, leaf, parent};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -109,13 +109,14 @@ impl Directory {
     }
 
     pub(super) fn create_folder(&self, name: &str) -> Result<()> {
+        self.directory(".")?.list()?.require_space()?;
         let name = CString::new(name)?;
         Ok(check(unsafe {
             mkdirat(self.0.as_raw_fd(), name.as_ptr(), 0o700)
         })?)
     }
 
-    pub(super) fn list(self) -> Result<Vec<Entry>> {
+    pub(super) fn list(self) -> Result<Listing> {
         let stream = unsafe { fdopendir(self.0.as_raw_fd()) };
         ensure!(!stream.is_null(), "Lecture du dossier impossible");
         // fdopendir takes ownership only on success.
@@ -132,7 +133,7 @@ impl Directory {
                 if error.raw_os_error() != Some(0) {
                     return Err(error.into());
                 }
-                return Ok(entries.finish());
+                return Ok(entries);
             }
             // Darwin dirent records are variable-length and valid until the next call.
             let (kind, name) = unsafe {
@@ -229,7 +230,7 @@ impl Directory {
         let project = self.directory(project).context("Projet inaccessible")?;
         if path.is_empty() {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
-            return Ok(Reply::Entries(project.list()?));
+            return Ok(Reply::Entries(project.list()?.finish()));
         }
         let directory = if parent(path).is_empty() {
             project
@@ -238,9 +239,12 @@ impl Directory {
         };
         let name = CString::new(leaf(path))?;
         match operation {
-            Operation::List => Ok(Reply::Entries(directory.directory(leaf(path))?.list()?)),
+            Operation::List => Ok(Reply::Entries(
+                directory.directory(leaf(path))?.list()?.finish(),
+            )),
             Operation::Read => Ok(Reply::Document(directory.read(&name)?)),
             Operation::NewFile => {
+                directory.directory(".")?.list()?.require_space()?;
                 directory.create(&name)?;
                 Ok(Reply::Created)
             }
@@ -266,17 +270,25 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     use std::{fs, os::unix::fs::symlink};
     let large = root.join("large");
     fs::create_dir(&large)?;
-    for index in 0..super::MAX_ENTRIES {
+    File::create_new(large.join(".DS_Store"))?;
+    for index in 0..super::MAX_ENTRIES - 2 {
         File::create_new(large.join(index.to_string()))?;
     }
-    ensure!(Directory::open(&large)?.list()?.len() == super::MAX_ENTRIES);
-    File::create_new(large.join("extra"))?;
+    let documents = Directory::open(root)?;
+    documents.perform("large", "last", &Operation::NewFile)?;
+    for operation in [Operation::NewFile, Operation::NewFolder] {
+        ensure!(documents.perform("large", "overflow", &operation).is_err());
+        let reopened = Directory::open(&large)?;
+        ensure!(reopened.create_folder("project").is_err());
+        ensure!(reopened.list()?.finish().len() == super::MAX_ENTRIES - 1);
+    }
+    documents.perform("large", "rescue", &Operation::Copy("draft".into()))?;
+    ensure!(fs::read_to_string(large.join("rescue"))? == "draft");
     let error = Directory::open(&large)?
         .list()
         .err()
         .context("unbounded listing")?;
     ensure!(error.to_string().contains("Dossier trop volumineux"));
-    let documents = Directory::open(root)?;
     documents.create_folder("project")?;
     documents.create_folder("outside")?;
     ensure!(!valid(".DS_Store") && !valid(&format!(".zed-{}", Uuid::new_v4())));

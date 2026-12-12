@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 struct Files {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
     interrupted: bool,
+    remaining: Option<usize>,
 }
 
 impl russh_sftp::server::Handler for Files {
@@ -23,6 +24,24 @@ impl russh_sftp::server::Handler for Files {
         })
     }
     async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        if let Some(remaining) = &mut self.remaining {
+            if *remaining == 0 {
+                return Err(StatusCode::Eof);
+            }
+            let count = (*remaining).min(64);
+            *remaining -= count;
+            let mut files = Vec::new();
+            for index in *remaining..*remaining + count {
+                let mut file = File::dummy(if index == 0 {
+                    ".DS_Store".to_owned()
+                } else {
+                    index.to_string()
+                });
+                file.attrs.set_regular(true);
+                files.push(file);
+            }
+            return Ok(Name { id, files });
+        }
         // Endless batches, even unsupported names must hit the bound.
         Ok(Name {
             id,
@@ -199,10 +218,24 @@ pub(crate) fn check() -> Result<()> {
             let (reader,writer)=tokio::io::duplex(65536);
             let listing_task=tokio::spawn(russh_sftp::server::run(writer,Files::default()));
             let listing = RawSftpSession::new(reader);
-            let error = timeout(Duration::from_secs(2),list(&listing,&remote,"")).await?.err().context("unbounded listing")?;
+            let error = timeout(Duration::from_secs(2),directory_request(&listing,&remote,"",&Operation::List)).await?.err().context("unbounded listing")?;
             ensure!(error.to_string().contains("Dossier trop volumineux"));
             listing.close_session()?;
             listing_task.abort();
+            for operation in [Operation::NewFile, Operation::NewFolder, Operation::List] {
+                let (reader, writer) = tokio::io::duplex(65536);
+                let files = Files {remaining: Some(storage::MAX_ENTRIES), ..Default::default()};
+                let handler = tokio::spawn(russh_sftp::server::run(writer, files));
+                let listing = RawSftpSession::new(reader);
+                let result = directory_request(&listing, &remote, "nested", &operation).await;
+                if matches!(operation, Operation::List) {
+                    ensure!(matches!(result?, Reply::Entries(entries) if entries.len() == storage::MAX_ENTRIES - 1));
+                } else {
+                    ensure!(result.err().context("overflow accepted")?.to_string().contains("Limite de"));
+                }
+                listing.close_session()?;
+                handler.abort();
+            }
             let copy = Operation::Copy("contents".into());
             ensure!(transfer(&session, &remote, "file", &copy).await.is_err());
             ensure!(!session.try_exists("/project/code/file").await?);

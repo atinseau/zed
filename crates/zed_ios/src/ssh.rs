@@ -166,11 +166,17 @@ async fn request(
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = if matches!(operation, Operation::List) {
+    let result = if matches!(
+        operation,
+        Operation::List | Operation::NewFile | Operation::NewFolder
+    ) {
         let session = RawSftpSession::new(stream);
-        let result = timeout_at(deadline, list(&session, server, relative_path))
-            .await
-            .context("Délai SSH dépassé")?;
+        let result = timeout_at(
+            deadline,
+            directory_request(&session, server, relative_path, operation),
+        )
+        .await
+        .context("Délai SSH dépassé")?;
         if let Err(error) = session.close_session() {
             eprintln!("SFTP close: {error}");
         }
@@ -306,9 +312,14 @@ async fn transfer_before(
     }
 }
 
-async fn list(session: &RawSftpSession, server: &Remote, relative: &str) -> Result<Reply> {
+async fn directory_request(
+    session: &RawSftpSession,
+    server: &Remote,
+    relative: &str,
+    operation: &Operation,
+) -> Result<Reply> {
     session.init().await.context("Service SFTP indisponible")?;
-    let path = resolve(server, relative, &Operation::List, async |path| {
+    let path = resolve(server, relative, operation, async |path| {
         let file = session
             .realpath(path)
             .await?
@@ -319,6 +330,36 @@ async fn list(session: &RawSftpSession, server: &Remote, relative: &str) -> Resu
         protocol_path(file.filename)
     })
     .await?;
+    if matches!(operation, Operation::List) {
+        return Ok(Reply::Entries(list(session, &path).await?.finish()));
+    }
+    // The high-level read_dir collects every batch before returning.
+    let parent = storage::parent(&path);
+    list(session, if parent.is_empty() { "/" } else { parent })
+        .await?
+        .require_space()?;
+    match operation {
+        Operation::NewFile => {
+            let mut attributes = FileAttributes::empty();
+            attributes.permissions = Some(0o600);
+            let handle = session
+                .open(
+                    path,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                    attributes,
+                )
+                .await?;
+            session.close(handle.handle).await?;
+        }
+        Operation::NewFolder => {
+            session.mkdir(path, FileAttributes::empty()).await?;
+        }
+        _ => bail!("Opération de dossier non valide"),
+    }
+    Ok(Reply::Created)
+}
+
+async fn list(session: &RawSftpSession, path: &str) -> Result<storage::Listing> {
     let handle = session.opendir(path).await?.handle;
     let result = async {
         let mut listing = storage::Listing::default();
@@ -342,7 +383,7 @@ async fn list(session: &RawSftpSession, server: &Remote, relative: &str) -> Resu
                 )?;
             }
         }
-        Ok(Reply::Entries(listing.finish()))
+        Ok(listing)
     }
     .await;
     if let Err(error) = session.close(handle).await {
@@ -406,16 +447,10 @@ async fn transfer(
     })
     .await?;
     match operation {
-        Operation::List => bail!("Listage SFTP indisponible"),
+        Operation::List | Operation::NewFile | Operation::NewFolder => {
+            bail!("Opération de dossier non valide")
+        }
         Operation::Read => Ok(Reply::Document(read(session, &path).await?)),
-        Operation::NewFile => {
-            create(session, &path).await?.shutdown().await?;
-            Ok(Reply::Created)
-        }
-        Operation::NewFolder => {
-            session.create_dir(path).await?;
-            Ok(Reply::Created)
-        }
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let mode = if let Operation::Save { base, .. } = operation {
                 ensure!(

@@ -45,6 +45,14 @@ impl Listing {
         Ok(())
     }
 
+    pub(super) fn require_space(&self) -> Result<()> {
+        ensure!(
+            self.count < MAX_ENTRIES,
+            "Limite de {MAX_ENTRIES} entrées atteinte dans ce dossier"
+        );
+        Ok(())
+    }
+
     pub(super) fn finish(self) -> Vec<Entry> {
         sorted(self.entries)
     }
@@ -280,6 +288,7 @@ pub fn sorted(mut entries: Vec<Entry>) -> Vec<Entry> {
 pub fn local_projects() -> Result<Vec<String>> {
     Ok(local::Directory::open(&projects())?
         .list()?
+        .finish()
         .into_iter()
         .filter(|entry| entry.folder && !entry.name.starts_with('.'))
         .map(|entry| entry.name)
@@ -290,9 +299,7 @@ pub fn new_project(name: &str) -> Result<()> {
         valid(name) && !name.starts_with('.'),
         "Nom de projet non valide"
     );
-    local::Directory::open(&projects())?
-        .create_folder(name)
-        .context("Projet existant ou dossier inaccessible")
+    local::Directory::open(&projects())?.create_folder(name)
 }
 fn validate_text(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() as u64 <= MAX, "Limite de 2 Mio");

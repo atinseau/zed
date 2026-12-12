@@ -467,6 +467,64 @@ fn test_undo_redo_with_empty_history_selections_does_not_panic(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn test_ios_text_input_notifications(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for single_line in [false, true] {
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let editor = cx.add_window(|window, cx| {
+            let mut editor = if single_line {
+                Editor::single_line(window, cx)
+            } else {
+                Editor::multi_line(window, cx)
+            };
+            window.focus(&editor.focus_handle, cx);
+            for _ in 0..2 {
+                let content = changes.clone();
+                let selection = changes.clone();
+                editor.observe_ios_text_input(
+                    window,
+                    cx,
+                    move |window, focus| {
+                        assert!(focus.is_focused(window));
+                        content.borrow_mut().push("content");
+                    },
+                    move |window, focus| {
+                        assert!(focus.is_focused(window));
+                        selection.borrow_mut().push("selection");
+                    },
+                );
+            }
+            editor
+        });
+        changes.borrow_mut().clear();
+        editor
+            .update(cx, |editor, window, cx| editor.insert("!", window, cx))
+            .expect("insert");
+        assert_eq!(
+            changes
+                .borrow()
+                .iter()
+                .filter(|change| **change == "content")
+                .count(),
+            1
+        );
+        changes.borrow_mut().clear();
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.set_selected_text_range(0..0, window, cx)
+            })
+            .expect("move caret");
+        assert_eq!(*changes.borrow(), ["selection"]);
+        changes.borrow_mut().clear();
+        editor
+            .update(cx, |editor, window, cx| editor.undo(&Undo, window, cx))
+            .expect("undo");
+        assert!(changes.borrow().contains(&"content"));
+    }
+}
+
+#[gpui::test]
 fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

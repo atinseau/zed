@@ -2787,7 +2787,47 @@ fn list_delimiter_for_newline(
 }
 
 #[cfg(any(target_os = "ios", test))]
+struct IosTextInput {
+    _subscription: Subscription,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl Addon for IosTextInput {
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
 impl Editor {
+    pub(super) fn observe_ios_text_input(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        content_changed: impl Fn(&Window, &FocusHandle) + 'static,
+        selection_changed: impl Fn(&Window, &FocusHandle) + 'static,
+    ) {
+        // GPUI installs a fresh input handler on each draw, even for the same field.
+        if self.addon::<IosTextInput>().is_some() {
+            return;
+        }
+
+        let subscription = cx.subscribe_in(
+            &cx.entity(),
+            window,
+            move |editor, _, event: &EditorEvent, window, _| match event {
+                EditorEvent::BufferEdited => content_changed(window, &editor.focus_handle),
+                EditorEvent::SelectionsChanged { .. } => {
+                    selection_changed(window, &editor.focus_handle)
+                }
+                _ => {}
+            },
+        );
+        self.register_addon(IosTextInput {
+            _subscription: subscription,
+        });
+    }
+
     pub(super) fn replace_ios_multi_cursor_text(
         &mut self,
         range: Range<usize>,
@@ -2887,6 +2927,21 @@ fn clip_ios_selection(
 }
 
 impl EntityInputHandler for Editor {
+    #[cfg(target_os = "ios")]
+    fn text_input_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::TextInputConfiguration {
+        self.observe_ios_text_input(
+            window,
+            cx,
+            Window::notify_text_input_changed,
+            Window::notify_text_selection_changed,
+        );
+        gpui::TextInputConfiguration::default()
+    }
+
     // UIKit needs a finite editable document range before it will accept keyboard input.
     #[cfg(target_os = "ios")]
     fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {

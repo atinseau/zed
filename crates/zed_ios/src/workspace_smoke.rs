@@ -118,10 +118,7 @@ fn unreadable_settings(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
-    workspace.settings = WorkspaceSettings {
-        values: Settings::default(),
-        readable: false,
-    };
+    workspace.settings = WorkspaceSettings::default();
     workspace.project = Some(Project::Local("fixture".into()));
     workspace.remember(cx);
     ensure!(workspace.settings.recent.is_none() && workspace.settings.save().is_err());
@@ -144,10 +141,9 @@ fn failed_profile_write(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     let remote = Remote::parse("test@example.invalid")?;
-    let mut settings = WorkspaceSettings {
-        values: Settings::default(),
-        readable: true,
-    };
+    workspace_settings::check_ordering()?;
+    let mut settings = WorkspaceSettings::default();
+    settings.readable = true;
     let add = |candidate: &mut Settings| {
         candidate.servers.push(remote.clone());
         candidate.pins.insert(remote.endpoint(), "key".into());

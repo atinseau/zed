@@ -175,22 +175,7 @@ impl Workspace {
             }
             Panel::Servers => {
                 header = header.child(label("Serveurs SSH"));
-                let mut servers = Vec::new();
-                if let Some(pair) = storage::paired() {
-                    servers.push(pair.server);
-                }
-                for r in self
-                    .settings
-                    .servers
-                    .iter()
-                    .cloned()
-                    .chain(storage::imported())
-                {
-                    if !servers.contains(&r) {
-                        servers.push(r)
-                    }
-                }
-                for (i, r) in servers.into_iter().enumerate() {
+                for (i, (r, local)) in self.profiles.rows.iter().cloned().enumerate() {
                     let selected = self.project.as_ref() == Some(&Project::Server(r.clone()));
                     let detail = format!(
                         "{}@{}:{}{}",
@@ -199,7 +184,7 @@ impl Workspace {
                         r.port,
                         if r.root == "." { "" } else { &r.root }
                     );
-                    let local = self.settings.servers.iter().position(|v| *v == r);
+                    let saved = r.clone();
                     let item = row()
                         .id(("remote", i))
                         .flex_1()
@@ -229,26 +214,14 @@ impl Workspace {
                             .pr_1()
                             .when(selected, |d| d.bg(rgb(SELECT)))
                             .child(item)
-                            .when_some(local, |el, index| {
-                                el.child(button(
+                            .when(local, |element| {
+                                element.child(button(
                                     cx,
                                     ("forget", i),
                                     "close",
                                     "",
                                     MUTED,
-                                    move |s, _, c| {
-                                        if index < s.settings.servers.len() {
-                                            if let Err(e) = s.settings.change(
-                                                |settings| {
-                                                    settings.servers.remove(index);
-                                                },
-                                                Settings::save,
-                                            ) {
-                                                s.message(e.to_string(), true, c);
-                                            }
-                                            c.notify();
-                                        }
-                                    },
+                                    move |workspace, _, cx| workspace.forget_profile(&saved, cx),
                                 ))
                             }),
                     );
@@ -332,7 +305,7 @@ impl Workspace {
         }
         if matches!(
             self.panel,
-            Panel::Files | Panel::Projects | Panel::Extensions
+            Panel::Files | Panel::Projects | Panel::Extensions | Panel::Servers
         ) {
             header = header.child(button(
                 cx,
@@ -348,7 +321,8 @@ impl Workspace {
                             Err(e) => s.message(e.to_string(), true, c),
                         },
                         Panel::Extensions => s.refresh_extensions(s.market.query.clone(), c),
-                        _ => {}
+                        Panel::Servers => s.refresh_profiles(c),
+                        Panel::Actions => {}
                     }
                     c.notify();
                 },
@@ -908,10 +882,10 @@ impl Render for Workspace {
             );
         }
         let mut center = div().flex().flex_1().min_h_0();
-        if show_panel {
+        if self.form.is_none() && show_panel {
             center = center.child(self.panel_view(wide, cx));
         }
-        if wide || !show_panel {
+        if self.form.is_none() && (wide || !show_panel) {
             center = center.child(self.editor_view(
                 width
                     - if wide && show_panel {

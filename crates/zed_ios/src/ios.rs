@@ -109,73 +109,9 @@ enum Form {
     Copy,
 }
 
-// Keep the write barrier on the settings object so theme changes, session
-// checkpoints and profile updates all honor the same startup failure.
-struct WorkspaceSettings {
-    values: Settings,
-    readable: bool,
-}
-
-impl std::ops::Deref for WorkspaceSettings {
-    type Target = Settings;
-    fn deref(&self) -> &Settings {
-        &self.values
-    }
-}
-impl std::ops::DerefMut for WorkspaceSettings {
-    fn deref_mut(&mut self) -> &mut Settings {
-        &mut self.values
-    }
-}
-
-impl WorkspaceSettings {
-    fn load() -> Result<Self> {
-        // Path::exists also returns false for access errors and dangling links.
-        match std::fs::symlink_metadata(storage::data().join("settings.json")) {
-            Ok(metadata) => ensure!(metadata.is_file(), "Fichier de réglages non valide"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(Self {
-            values: Settings::load()?,
-            readable: true,
-        })
-    }
-    fn require_readable(&self) -> Result<()> {
-        ensure!(
-            self.readable,
-            "Réglages illisibles · Restaurez le fichier et relancez Zed pour réactiver SSH et la sauvegarde des réglages"
-        );
-        Ok(())
-    }
-    fn snapshot(&self) -> Settings {
-        Settings {
-            servers: self.servers.clone(),
-            pins: self.pins.clone(),
-            recent: self.recent.clone(),
-            open_tabs: self.open_tabs.clone(),
-            editor_theme: self.editor_theme.clone(),
-        }
-    }
-
-    fn change(
-        &mut self,
-        edit: impl FnOnce(&mut Settings),
-        persist: impl FnOnce(&Settings) -> Result<()>,
-    ) -> Result<()> {
-        self.require_readable()?;
-        let mut candidate = self.snapshot();
-        edit(&mut candidate);
-        persist(&candidate)?;
-        self.values = candidate;
-        Ok(())
-    }
-
-    fn save(&self) -> Result<()> {
-        self.require_readable()?;
-        self.values.save()
-    }
-}
+#[path = "workspace_settings.rs"]
+mod workspace_settings;
+use workspace_settings::{Profiles, WorkspaceSettings};
 
 struct Session {
     project: Project,
@@ -241,6 +177,7 @@ struct Workspace {
     file_menu_open: bool,
     market: market::Market,
     settings: WorkspaceSettings,
+    profiles: Profiles,
     project: Option<Project>,
     locals: Vec<String>,
     panel: Panel,
@@ -275,10 +212,7 @@ impl Workspace {
         let mut notice = String::new();
         let settings = WorkspaceSettings::load().unwrap_or_else(|e| {
             notice = format!("Réglages : {e}");
-            WorkspaceSettings {
-                values: Settings::default(),
-                readable: false,
-            }
+            WorkspaceSettings::default()
         });
         let locals = storage::local_projects().unwrap_or_else(|e| {
             notice = e.to_string();
@@ -287,6 +221,7 @@ impl Workspace {
         let input = cx.new(|cx| Editor::single_line(window, cx));
         Self {
             settings,
+            profiles: Profiles::default(),
             market: market::Market::default(),
             html_items: vec![],
             html_generation: 0,
@@ -505,6 +440,7 @@ impl Workspace {
                         |settings| settings.servers.push(remote.clone()),
                         Settings::save,
                     )?;
+                    self.refresh_profiles(cx);
                 }
                 self.dismiss(w, cx);
                 self.open_project(Project::Server(remote), w, cx);
@@ -579,10 +515,7 @@ impl Workspace {
             false,
             cx,
         );
-        let pin = match &project {
-            Project::Local(_) => None,
-            Project::Server(server) => storage::pin(server, &self.settings),
-        };
+        let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
         let saving = if matches!(op, Operation::Save { .. }) {
             self.tabs
                 .get(self.active)
@@ -592,6 +525,10 @@ impl Workspace {
         };
         let request = (project.clone(), path.clone(), op.clone());
         let job = cx.background_spawn(async move {
+            let pin = match (&request.0, settings) {
+                (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
+                _ => None,
+            };
             storage::perform(&request.0, &request.1, &request.2, pin)
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -677,9 +614,7 @@ impl Workspace {
                     .map(|t| t.path.clone())
                     .unwrap_or_default(),
             ));
-            if let Err(e) = self.settings.save() {
-                self.message(e.to_string(), true, cx);
-            }
+            self.settings.checkpoint(cx);
         }
     }
     fn activate(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -870,6 +805,15 @@ impl Workspace {
             self.compact_panel = !same || !self.compact_panel;
         }
         self.panel = panel;
+        if panel == Panel::Servers
+            && (if Self::wide(w) {
+                self.sidebar
+            } else {
+                self.compact_panel
+            } || self.tabs.is_empty())
+        {
+            self.refresh_profiles(cx);
+        }
         if panel == Panel::Extensions && self.market.items.is_empty() && !same {
             self.refresh_extensions(String::new(), cx);
         }

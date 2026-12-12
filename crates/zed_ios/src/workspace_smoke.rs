@@ -6,6 +6,9 @@ pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
         ensure!(take_return(&mut text)? && text == "main.rs" && !take_return(&mut text)?);
     }
     ensure!(take_return(&mut "a\nb\nc".to_owned()).is_err());
+    let rust = languages::load("first.rs", cx)?.context("Rust")?;
+    let other = languages::load("second.rs", cx)?.context("Rust")?;
+    ensure!(std::sync::Arc::ptr_eq(&rust, &other));
     let fixture = cx.new(|cx| Workspace::new(window, cx));
     fixture.update(cx, |workspace, cx| check_documents(workspace, window, cx))
 }

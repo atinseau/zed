@@ -20,25 +20,53 @@ pub fn name(file: &str) -> &'static str {
 }
 
 pub fn load(file: &str, cx: &gpui::App) -> Result<Option<Arc<Language>>> {
+    let language = prepare(file)?;
+    if let Some(language) = &language {
+        language.set_theme(cx.theme().syntax());
+    }
+    Ok(language)
+}
+
+pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
     macro_rules! grammar {
         ($dir:literal,$grammar:expr) => {{
-            let config = toml::from_str(include_str!(concat!(
-                "../../grammars/src/",
-                $dir,
-                "/config.toml"
-            )))?;
-            Language::new(config, Some($grammar.into())).with_queries(LanguageQueries {
-                highlights: Some(
-                    include_str!(concat!("../../grammars/src/", $dir, "/highlights.scm")).into(),
-                ),
-                brackets: Some(
-                    include_str!(concat!("../../grammars/src/", $dir, "/brackets.scm")).into(),
-                ),
-                overrides: Some(
-                    include_str!(concat!("../../grammars/src/", $dir, "/overrides.scm")).into(),
-                ),
-                ..Default::default()
-            })?
+            static LANGUAGE: std::sync::LazyLock<Result<Arc<Language>>> =
+                std::sync::LazyLock::new(|| {
+                    let config = toml::from_str(include_str!(concat!(
+                        "../../grammars/src/",
+                        $dir,
+                        "/config.toml"
+                    )))?;
+                    Language::new(config, Some($grammar.into()))
+                        .with_queries(LanguageQueries {
+                            highlights: Some(
+                                include_str!(concat!(
+                                    "../../grammars/src/",
+                                    $dir,
+                                    "/highlights.scm"
+                                ))
+                                .into(),
+                            ),
+                            brackets: Some(
+                                include_str!(concat!("../../grammars/src/", $dir, "/brackets.scm"))
+                                    .into(),
+                            ),
+                            overrides: Some(
+                                include_str!(concat!(
+                                    "../../grammars/src/",
+                                    $dir,
+                                    "/overrides.scm"
+                                ))
+                                .into(),
+                            ),
+                            ..Default::default()
+                        })
+                        .map(Arc::new)
+                });
+            LANGUAGE
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                .clone()
         }};
     }
     let lang = match name(file) {
@@ -54,6 +82,5 @@ pub fn load(file: &str, cx: &gpui::App) -> Result<Option<Arc<Language>>> {
         "YAML" => grammar!("yaml", tree_sitter_yaml::LANGUAGE),
         _ => return Ok(None),
     };
-    lang.set_theme(cx.theme().syntax());
-    Ok(Some(Arc::new(lang)))
+    Ok(Some(lang))
 }

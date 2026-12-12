@@ -177,6 +177,63 @@ impl WorkspaceSettings {
     }
 }
 
+struct Session {
+    project: Project,
+    dir: String,
+    entries: Vec<Entry>,
+    documents: Vec<(String, String)>,
+    skipped: Vec<String>,
+    active: String,
+}
+
+impl Session {
+    fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
+        let project = Project::Local(name);
+        let mut dir = parent(&active).to_owned();
+        let list = |path| storage::perform(&project, path, &Operation::List, None);
+        let listing = list(&dir).or_else(|error| {
+            if dir.is_empty() {
+                return Err(error);
+            }
+            dir.clear();
+            list(&dir)
+        })?;
+        let Reply::Entries(entries) = listing else {
+            anyhow::bail!("Dossier inaccessible")
+        };
+        if !active.is_empty() && !paths.iter().take(12).any(|path| path == &active) {
+            paths.insert(0, active.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut documents = Vec::new();
+        let mut skipped = Vec::new();
+        for path in paths
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .take(12)
+        {
+            match storage::perform(&project, &path, &Operation::Read, None) {
+                Ok(Reply::Document(text)) => {
+                    // Loading the cached result on the UI thread also reports grammar errors.
+                    if let Err(error) = languages::prepare(&path) {
+                        eprintln!("Grammar: {error:#}");
+                    }
+                    documents.push((path, text));
+                }
+                _ => skipped.push(path),
+            }
+        }
+        Ok(Self {
+            project,
+            dir,
+            entries,
+            documents,
+            skipped,
+            active,
+        })
+    }
+}
+
 struct Workspace {
     html_items: Vec<html::Item>,
     html_generation: u64,
@@ -192,6 +249,7 @@ struct Workspace {
     dir: String,
     entries: Vec<Entry>,
     tabs: Vec<Document>,
+    skipped: Vec<String>,
     active: usize,
     busy: bool,
     notice: String,
@@ -242,6 +300,7 @@ impl Workspace {
             dir: String::new(),
             entries: vec![],
             tabs: vec![],
+            skipped: vec![],
             active: 0,
             busy: false,
             error: !notice.is_empty(),
@@ -553,6 +612,7 @@ impl Workspace {
                                 return;
                             }
                             this.tabs.clear();
+                            this.skipped.clear();
                             this.active = 0;
                             this.project = Some(project);
                         }
@@ -603,7 +663,13 @@ impl Workspace {
             return;
         }
         if let Some(Project::Local(name)) = &self.project {
-            self.settings.open_tabs = self.tabs.iter().take(12).map(|t| t.path.clone()).collect();
+            self.settings.open_tabs = self
+                .skipped
+                .iter()
+                .cloned()
+                .chain(self.tabs.iter().map(|tab| tab.path.clone()))
+                .take(12)
+                .collect();
             self.settings.recent = Some((
                 name.clone(),
                 self.tabs
@@ -689,6 +755,12 @@ impl Workspace {
             self.activate(index, w, cx);
             return;
         }
+        self.skipped.retain(|skipped| skipped != &path);
+        self.add_document(path, text, w, cx);
+        self.activate(self.tabs.len() - 1, w, cx);
+    }
+
+    fn add_document(&mut self, path: String, text: String, w: &mut Window, cx: &mut Context<Self>) {
         let language = if html::matches(&path) {
             self.market.html.as_ref().map(|h| h.language.clone())
         } else {
@@ -737,7 +809,6 @@ impl Workspace {
             dirty: false,
             _subscription: subscription,
         });
-        self.activate(self.tabs.len() - 1, w, cx);
     }
     fn saved(
         &mut self,
@@ -808,42 +879,59 @@ impl Workspace {
         w.dismiss_virtual_keyboard();
         cx.notify();
     }
-    fn restore(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        if let Some((name, path)) = self.settings.recent.clone()
-            && self.locals.contains(&name)
-        {
-            let project = Project::Local(name);
-            let dir = parent(&path).to_owned();
-            let (dir, entries) = match storage::perform(&project, &dir, &Operation::List, None) {
-                Ok(entries) => (dir, entries),
-                Err(_) => (
-                    String::new(),
-                    storage::perform(&project, "", &Operation::List, None)?,
-                ),
-            };
-            self.project = Some(project.clone());
-            self.panel = Panel::Files;
-            self.dir = dir;
-            if let Reply::Entries(entries) = entries {
-                self.entries = entries;
-            }
-            let mut paths = self.settings.open_tabs.clone();
-            if !path.is_empty() && !paths.contains(&path) {
-                paths.insert(0, path.clone());
-            }
-            for p in paths.into_iter().take(12) {
-                if !self.tabs.iter().any(|t| t.path == p)
-                    && let Ok(Reply::Document(text)) =
-                        storage::perform(&project, &p, &Operation::Read, None)
-                {
-                    self.open_document(p, text, w, cx);
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, active)) = self.settings.recent.clone() else {
+            return;
+        };
+        let paths = self.settings.open_tabs.clone();
+        self.busy = true;
+        self.message("Restauration des onglets…", false, cx);
+        let job = cx.background_spawn(async move { Session::read(name, active, paths) });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = job.await;
+            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.busy = false;
+                workspace.notice.clear();
+                match result {
+                    Ok(session) => workspace.restore_session(session, window, cx),
+                    Err(error) => workspace.message(format!("Restauration · {error:#}"), true, cx),
                 }
+            }) {
+                eprintln!("Session: {error}");
             }
-            if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
-                self.activate(i, w, cx);
-            }
+        })
+        .detach();
+    }
+
+    fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.project = Some(session.project);
+        self.panel = Panel::Files;
+        self.dir = session.dir;
+        self.entries = session.entries;
+        self.skipped = session.skipped;
+        // The persisted session is already the checkpoint. Rewriting it while
+        // restoring could discard a temporarily unavailable file or active path.
+        for (path, text) in session.documents {
+            self.add_document(path, text, window, cx);
         }
-        Ok(())
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| tab.path == session.active)
+            .unwrap_or_default();
+        self.focus(window, cx);
+        if !self.skipped.is_empty() {
+            self.message(
+                format!(
+                    "{} fichier(s) inaccessible(s) · {}",
+                    self.skipped.len(),
+                    self.skipped.join(", ")
+                ),
+                true,
+                cx,
+            );
+        }
+        cx.notify();
     }
 }
 pub fn run() -> Result<()> {
@@ -901,9 +989,7 @@ pub fn run() -> Result<()> {
                             eprintln!("Smoke failed: {e:#}");
                         }
                     }
-                    if let Err(e) = this.restore(window, cx) {
-                        this.message(format!("{e:#}"), true, cx);
-                    }
+                    this.restore(window, cx);
                     #[cfg(target_env = "sim")]
                     smoke::market_test(this, window, cx);
                     if let Err(e) = ssh::public_key().and_then(|s| {

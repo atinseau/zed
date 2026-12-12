@@ -373,6 +373,11 @@ impl Workspace {
                     storage::valid(&text) && text != ".DS_Store",
                     "Nom non valide ou réservé"
                 );
+                ensure!(
+                    matches!(form, Form::Copy) || self.entries.len() < storage::MAX_ENTRIES,
+                    "Limite de {} entrées atteinte dans ce dossier",
+                    storage::MAX_ENTRIES
+                );
                 let path = join(&self.directory, &text);
                 ensure!(
                     !self.tabs.iter().any(|tab| tab.path == path),
@@ -575,24 +580,7 @@ impl Workspace {
                         this.remember(cx);
                     }
                     Ok(Reply::Document(text)) => this.open_document(path, text, window, cx),
-                    Ok(Reply::Created) => {
-                        let folder = matches!(operation, Operation::NewFolder);
-                        if !this.entries.iter().any(|entry| entry.name == leaf(&path)) {
-                            this.entries.push(Entry {
-                                name: leaf(&path).into(),
-                                folder,
-                            });
-                            this.entries = storage::sorted(std::mem::take(&mut this.entries));
-                        }
-                        if !folder {
-                            let text = if let Operation::Copy(data) = operation {
-                                data
-                            } else {
-                                String::new()
-                            };
-                            this.open_document(path, text, window, cx);
-                        }
-                    }
+                    Ok(Reply::Created) => this.created(path, operation, window, cx),
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
                             && let Some((editor, snapshot)) = saving
@@ -609,6 +597,43 @@ impl Workspace {
         })
         .detach();
     }
+    fn created(
+        &mut self,
+        path: String,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = matches!(operation, Operation::NewFolder);
+        let new_entry = !self.entries.iter().any(|entry| entry.name == leaf(&path));
+        let full = self.entries.len() >= storage::MAX_ENTRIES;
+        if new_entry && !full {
+            self.entries.push(Entry {
+                name: leaf(&path).into(),
+                folder,
+            });
+            self.entries = storage::sorted(std::mem::take(&mut self.entries));
+        }
+        if !folder {
+            let text = if let Operation::Copy(data) = operation {
+                data
+            } else {
+                String::new()
+            };
+            self.open_document(path, text, window, cx);
+        }
+        if new_entry && full {
+            self.message(
+                format!(
+                    "Création réussie · Liste limitée à {} entrées",
+                    storage::MAX_ENTRIES
+                ),
+                true,
+                cx,
+            );
+        }
+    }
+
     fn remember(&mut self, cx: &mut Context<Self>) {
         if !self.settings.readable {
             return;

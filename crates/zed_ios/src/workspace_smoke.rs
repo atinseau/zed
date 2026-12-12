@@ -85,6 +85,7 @@ fn check_documents(
     failed_profile_write(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
     folded_targets(workspace, window, cx)?;
+    full_directory(workspace, window, cx)?;
     workspace.locals = vec!["known".into()];
     workspace.projects_listed(Err(anyhow::anyhow!("inaccessible")), cx);
     workspace.activate(0, window, cx);
@@ -95,6 +96,39 @@ fn check_documents(
     );
     workspace.tabs[0].path = "fallback.rs".into();
     ensure!(workspace.tabs[0].language_name().as_ref() == "Texte");
+    Ok(())
+}
+
+fn full_directory(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.entries = (0..storage::MAX_ENTRIES - 1)
+        .map(|index| Entry {
+            name: index.to_string(),
+            folder: false,
+        })
+        .collect();
+    workspace.created("last".into(), Operation::NewFolder, window, cx);
+    for form in [Form::File, Form::Folder, Form::Copy] {
+        workspace.present(form.clone(), window, cx);
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text("rescue", window, cx));
+        let result = workspace.apply(window, cx);
+        if matches!(form, Form::Copy) {
+            result?;
+            ensure!(workspace.form.is_none());
+        } else {
+            ensure!(result.is_err() && workspace.form.is_some());
+            workspace.dismiss(window, cx);
+        }
+    }
+    workspace.created("rescue".into(), Operation::Copy("draft".into()), window, cx);
+    ensure!(workspace.entries.len() == storage::MAX_ENTRIES);
+    ensure!(workspace.tabs[workspace.active].base == "draft");
+    ensure!(workspace.error && workspace.notice.contains(&storage::MAX_ENTRIES.to_string()));
     Ok(())
 }
 

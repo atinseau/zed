@@ -25,6 +25,7 @@ pub(super) struct Market {
     pub installed: BTreeMap<String, Installed>,
     pub query: String,
     pub status: String,
+    pub warnings: BTreeMap<String, String>,
     pub pending: bool,
     restoring: bool,
     queued_search: Option<String>,
@@ -62,7 +63,32 @@ pub(super) fn supported(item: &ExtensionMetadata) -> bool {
         && item.manifest.provides == BTreeSet::from([ExtensionProvides::Themes])
         && item.manifest.schema_version == Some(SchemaVersion::CURRENT.0)
 }
-fn catalog(query: &str) -> Result<Vec<ExtensionMetadata>> {
+struct Catalog {
+    items: Vec<ExtensionMetadata>,
+    html_warning: Option<String>,
+}
+
+impl Catalog {
+    fn include_html(&mut self, response: Result<Vec<u8>>) {
+        let html = response.and_then(|bytes| {
+            serde_json::from_slice::<GetExtensionsResponse>(&bytes)?
+                .data
+                .into_iter()
+                .find(|item| item.id.as_ref() == "html")
+                .context("HTML absent du catalogue")
+        });
+        match html {
+            Ok(item) => self.items.insert(0, item),
+            Err(error) => {
+                self.html_warning = Some(format!(
+                    "Catalogue HTML indisponible · {error}. Actualisez la liste."
+                ))
+            }
+        }
+    }
+}
+
+fn catalog(query: &str) -> Result<Catalog> {
     let mut url = url::Url::parse(API)?;
     url.query_pairs_mut()
         .append_pair("max_schema_version", &SchemaVersion::CURRENT.to_string());
@@ -72,19 +98,17 @@ fn catalog(query: &str) -> Result<Vec<ExtensionMetadata>> {
         url.query_pairs_mut().append_pair("filter", query);
     }
     let mut items = serde_json::from_slice::<GetExtensionsResponse>(&get(url)?)?.data;
-    items.retain(|i| valid_id(&i.id));
+    items.retain(|item| valid_id(&item.id));
+    let mut catalog = Catalog {
+        items,
+        html_warning: None,
+    };
     if query.is_empty() {
         let mut html_url = url::Url::parse(API)?;
         html_url.query_pairs_mut().append_pair("filter", "html");
-        if let Ok(html) =
-            get(html_url).and_then(|b| Ok(serde_json::from_slice::<GetExtensionsResponse>(&b)?))
-        {
-            if let Some(item) = html.data.into_iter().find(|i| i.id.as_ref() == "html") {
-                items.insert(0, item);
-            }
-        }
+        catalog.include_html(get(html_url));
     }
-    Ok(items)
+    Ok(catalog)
 }
 fn valid_id(id: &str) -> bool {
     storage::valid(id)
@@ -333,6 +357,21 @@ impl Market {
         cx.spawn(async move |view, cx| {
             let result = async {
                 let cache = scan.await?;
+                view.update(cx, |workspace, _| {
+                    let warnings = &mut workspace.market.warnings;
+                    warnings.retain(|key, _| {
+                        key == "catalog"
+                            || key
+                                .strip_prefix("archive/")
+                                .is_some_and(|id| cache.ids.contains(id))
+                    });
+                    if cache.truncated {
+                        warnings.insert(
+                            "cache".into(),
+                            "Trop de fichiers dans le cache. Seule une partie a été lue.".into(),
+                        );
+                    }
+                })?;
                 for id in cache.ids {
                     let budget = view.read_with(cx, |workspace, cx| {
                         if workspace.market.installed.contains_key(&id) {
@@ -357,34 +396,45 @@ impl Market {
                     view.update(cx, |workspace, cx| {
                         match package {
                             Ok(package) => workspace.activate_package(package, cx),
-                            Err(error) => workspace.market.status = format!("{id} · {error}"),
+                            Err(error) => {
+                                workspace.market.warnings.insert(
+                                    format!("archive/{id}"),
+                                    format!(
+                                        "{id} · {error}. Réessayez ou réinstallez l’extension."
+                                    ),
+                                );
+                            }
                         }
                         cx.notify();
                     })?;
                 }
-                Ok::<_, anyhow::Error>(cache.theme)
+                cache.theme
             }
             .await;
             if let Err(error) = view.update(cx, |workspace, cx| {
                 workspace.market.restoring = false;
+                workspace.market.status.clear();
                 match result {
                     Ok(saved) => {
-                        if workspace.market.status == "Restauration des extensions…" {
-                            workspace.market.status.clear();
-                        }
                         if let Some(name) =
                             saved.or_else(|| workspace.settings.editor_theme.clone())
                         {
                             match ThemeRegistry::global(cx).get(&name) {
                                 Ok(theme) => workspace.activate_theme(theme, cx),
                                 Err(_) => {
-                                    workspace.market.status = format!("Thème indisponible · {name}")
+                                    workspace.market.warnings.insert(
+                                        "theme".into(),
+                                        format!("Thème indisponible · {name}"),
+                                    );
                                 }
                             }
                         }
                     }
                     Err(error) => {
-                        workspace.market.status = format!("Restauration impossible · {error}")
+                        workspace.market.warnings.insert(
+                            "restore".into(),
+                            format!("Restauration incomplète · {error}"),
+                        );
                     }
                 }
                 workspace.finish_market(cx);
@@ -432,7 +482,8 @@ impl Package {
 
 struct Cache {
     ids: BTreeSet<String>,
-    theme: Option<String>,
+    theme: Result<Option<String>>,
+    truncated: bool,
 }
 
 fn read_archive(path: &std::path::Path) -> Result<Vec<u8>> {
@@ -448,7 +499,8 @@ fn read_archive(path: &std::path::Path) -> Result<Vec<u8>> {
 fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     fs::create_dir_all(root)?;
     let mut ids = BTreeSet::new();
-    for entry in fs::read_dir(root)?.take(MAX_PACKAGES * 4) {
+    let mut entries = fs::read_dir(root)?;
+    for entry in entries.by_ref().take(MAX_PACKAGES * 4) {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "tgz")
             && let Some(id) = path
@@ -461,6 +513,15 @@ fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     }
     // A separate preference lets the market serialize its own writes without
     // ever replacing a newer settings snapshot containing SSH pins or tabs.
+    let truncated = entries.next().is_some();
+    Ok(Cache {
+        ids,
+        theme: read_theme(root),
+        truncated,
+    })
+}
+
+fn read_theme(root: &std::path::Path) -> Result<Option<String>> {
     let path = root.join("theme.json");
     let theme = if path.try_exists()? {
         let mut bytes = Vec::new();
@@ -469,7 +530,7 @@ fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     } else {
         None
     };
-    Ok(Cache { ids, theme })
+    Ok(theme)
 }
 
 fn save_theme(name: &str) -> Result<()> {
@@ -477,8 +538,19 @@ fn save_theme(name: &str) -> Result<()> {
 }
 
 impl Workspace {
+    pub(super) fn retry_extensions(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.market.restore(cx)?;
+        if self.market.warnings.contains_key("catalog") {
+            self.refresh_extensions(String::new(), cx);
+        }
+        Ok(())
+    }
+
     fn activate_package(&mut self, package: Package, cx: &mut Context<Self>) {
         let html = package.html.is_some();
+        self.market
+            .warnings
+            .remove(&format!("archive/{}", package.manifest.id));
         self.market.register(package, cx);
         if html {
             self.sync_html(cx);
@@ -504,7 +576,17 @@ impl Workspace {
             if let Err(e) = this.update(cx, |this, cx| {
                 this.market.shown = 16;
                 match response {
-                    Ok(items) => {
+                    Ok(Catalog {
+                        items,
+                        html_warning,
+                    }) => {
+                        if let Some(message) = html_warning {
+                            this.market.warnings.insert("catalog".into(), message);
+                        } else if this.market.query.is_empty()
+                            && this.market.queued_search.is_none()
+                        {
+                            this.market.warnings.remove("catalog");
+                        }
                         this.market.status = if items.is_empty() {
                             "Aucun résultat".into()
                         } else {
@@ -547,7 +629,14 @@ impl Workspace {
                         this.market.status.clear();
                         this.market.expanded = Some(id);
                     }
-                    Err(e) => this.market.status = format!("Installation impossible · {e}"),
+                    Err(error) => {
+                        let message = format!("Installation impossible · {error}");
+                        if this.market.queued_search.is_some() {
+                            this.message(message, true, cx);
+                        } else {
+                            this.market.status = message;
+                        }
+                    }
                 }
                 this.finish_market(cx);
             }) {
@@ -593,6 +682,7 @@ impl Workspace {
     }
 
     fn activate_theme(&mut self, theme: std::sync::Arc<theme::Theme>, cx: &mut Context<Self>) {
+        self.market.warnings.remove("theme");
         self.settings.editor_theme = Some(theme.name.to_string());
         if let Some(h) = &self.market.html {
             h.language.set_theme(theme.syntax());
@@ -705,5 +795,68 @@ fn check_capacity() -> Result<()> {
         );
     }
     ensure!(market.capacity().is_err());
+    Ok(())
+}
+
+#[cfg(target_env = "sim")]
+fn theme_archive(name: &str, extra: Option<&str>) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let manifest = r#"id = "test"
+name = "Test"
+version = "1.0.0"
+schema_version = 1
+themes = ["themes/test.json"]
+"#;
+    let family = serde_json::json!({
+        "name":"Test","author":"Test",
+        "themes":[{"name":name,"appearance":"dark","style":{}}]
+    })
+    .to_string();
+    let tar = futures::executor::block_on(async {
+        let mut archive = async_tar::Builder::new(Vec::new());
+        let mut files = vec![
+            ("extension.toml", manifest),
+            ("themes/test.json", family.as_str()),
+        ];
+        if let Some(path) = extra {
+            files.push((path, "unexpected"));
+        }
+        for (path, data) in files {
+            let mut header = async_tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            archive
+                .append_data(&mut header, path, data.as_bytes())
+                .await?;
+        }
+        archive.into_inner().await
+    })?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&tar)?;
+    Ok(encoder.finish()?)
+}
+
+#[cfg(target_env = "sim")]
+fn check_partial_results(root: &std::path::Path) -> Result<()> {
+    let mut catalog = Catalog {
+        items: vec![serde_json::from_value(serde_json::json!({
+            "id":"test","name":"test","version":"1.0.0","repository":"","authors":[],
+            "published_at":"2020-01-01T00:00:00Z","download_count":0
+        }))?],
+        html_warning: None,
+    };
+    catalog.include_html(Err(anyhow::anyhow!("hors ligne")));
+    ensure!(catalog.html_warning.take().is_some() && catalog.items.len() == 1);
+    catalog.include_html(Ok(b"invalid".to_vec()));
+    ensure!(catalog.html_warning.is_some() && catalog.items.len() == 1);
+
+    fs::write(root.join("broken.tgz"), b"invalid")?;
+    fs::write(root.join("test.tgz"), theme_archive("Test", None)?)?;
+    let cache = scan_cache(root)?;
+    ensure!(cache.ids.len() == 2);
+    for id in cache.ids {
+        let package = unpack(&id, read_archive(&root.join(format!("{id}.tgz")))?);
+        ensure!(package.is_ok() == (id == "test"));
+    }
     Ok(())
 }

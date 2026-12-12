@@ -187,6 +187,7 @@ struct Request {
 #[derive(Default)]
 pub(super) struct Service {
     running: bool,
+    manual: Option<(u64, &'static str)>,
     queued: Option<Request>,
     debounce: Option<gpui::Task<()>>,
     selection: Option<gpui::Subscription>,
@@ -208,6 +209,27 @@ impl Workspace {
         }
         cx.notify();
     }
+    fn manual_html_command(&self) -> Option<&'static str> {
+        self.market
+            .service
+            .manual
+            .and_then(|(generation, command)| {
+                (generation == self.html_generation).then_some(command)
+            })
+    }
+
+    pub(super) fn html_format_pending(&self) -> bool {
+        self.manual_html_command() == Some("format")
+    }
+
+    pub(super) fn html_progress(&self) -> Option<&'static str> {
+        match self.manual_html_command()? {
+            "format" => Some("Formatage HTML en cours… Enregistrez ensuite."),
+            "check" => Some("Vérification HTML en cours…"),
+            _ => Some("Recherche de suggestions HTML…"),
+        }
+    }
+
     pub(super) fn html_command(
         &mut self,
         op: &'static str,
@@ -266,6 +288,8 @@ impl Workspace {
             })
         });
         self.html_items.clear();
+        self.market.service.manual = (op != "auto").then_some((origin.generation, op));
+        cx.notify();
         self.market.service.queued = Some(Request {
             op,
             origin,
@@ -340,6 +364,7 @@ impl Workspace {
         let Some(editor) = self.tabs.get(self.active).map(|tab| tab.editor.clone()) else {
             return;
         };
+        self.market.service.manual = None;
         match result {
             Ok(mut reply) => {
                 if let Some(formatted) = reply.formatted {
@@ -353,7 +378,9 @@ impl Workspace {
                             true,
                             cx,
                         );
-                    } else if formatted != source {
+                    } else if formatted == source {
+                        self.message("Document HTML déjà formaté", false, cx);
+                    } else {
                         if let Err(error) = editor.update(cx, |editor, cx| {
                             edit_html(
                                 editor,
@@ -583,6 +610,8 @@ impl Workspace {
                     })?;
                     workspace.open_document("format.html".into(), SOURCE.into(), window, cx);
                     workspace.fixture_command("format", window, cx)?;
+                    workspace.fixture_command("format", window, cx)?;
+                    ensure!(workspace.notice.contains("déjà formaté"));
                     Ok(())
                 })
             })??;
@@ -640,6 +669,8 @@ impl Workspace {
     ) -> Result<()> {
         self.market.service.running = true;
         self.html_command(op, window, cx);
+        ensure!(self.html_progress().is_some());
+        ensure!(self.html_format_pending() == (op == "format"));
         self.market.service.running = false;
         let job = self
             .market
@@ -651,6 +682,7 @@ impl Workspace {
         let cursor = job.origin.selection.map_or(0, |selection| selection.head);
         let response = request(job.op, &text, cursor)?;
         self.publish_html(job.op, job.origin, text, Ok(response), window, cx);
+        ensure!(self.html_progress().is_none());
         Ok(())
     }
 }

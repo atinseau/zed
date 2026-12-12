@@ -41,6 +41,17 @@ function withinFormatBudget(text) {
     return true
 }
 
+// The HTML scanner treats embedded languages as opaque. Bound their formatter
+// input, indentation and block count independently, including CSS in scripts.
+function formatEmbedded(text) {
+    if (text.length > 16 * 1024 || /[ \t]{129}/.test(text)) return false
+    let blocks = 0
+    for (const character of text) {
+        if (character === "{" && ++blocks > 128) return false
+    }
+    return true
+}
+
 function fits(text, limit) {
     if (text.length > limit) return false
     for (const character of text) {
@@ -90,7 +101,8 @@ function run({op,text,cursor}){
     if (op === "format") {
         if (!withinFormatBudget(text)) return {error: "Document trop complexe à formater"}
         const formatted = TextDocument.applyEdits(doc,service.format(doc,undefined,{
-            tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true
+            tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
+            contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
         }))
         return fits(formatted, maxBytes) ? {formatted} : {error: "Résultat supérieur à 2 Mio"}
     }

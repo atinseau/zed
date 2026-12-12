@@ -48,6 +48,15 @@ test("reject excessive indentation before formatting", () => {
     assert.ok(request("format", shallow).formatted)
 })
 
+test("preserve deeply nested embedded CSS without running the CSS formatter", () => {
+    const body = "a{".repeat(129) + "color:red" + "}".repeat(129)
+    for (const tag of ["style", 'script type="text/css"']) {
+        const source = `<${tag}>${body}</${tag.split(" ")[0]}>`
+        assert.ok(request("format", source).formatted.includes(`>${body}</`))
+    }
+    assert.match(request("format", "<style>a{color:red}</style>").formatted, /color: red/)
+})
+
 test("reject unsavable formatted output", () => {
     const source = "<div>".repeat(90) + "<hr>".repeat(12500) + "</div>".repeat(90)
     assert.match(request("format", source).error, /2 Mio/)

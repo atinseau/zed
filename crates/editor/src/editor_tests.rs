@@ -467,6 +467,64 @@ fn test_undo_redo_with_empty_history_selections_does_not_panic(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("foo abc foo xyz", cx);
+        let mut editor = build_editor(buffer, window, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([
+                MultiBufferOffset(0)..MultiBufferOffset(3),
+                MultiBufferOffset(8)..MultiBufferOffset(11),
+            ]);
+        });
+        editor.replace_ios_multi_cursor_text(8..usize::MAX, "", window, cx);
+        assert_eq!(editor.text(cx), "foo abc foo xyz");
+        editor.replace_ios_multi_cursor_text(8..11, "", window, cx);
+        assert_eq!(editor.text(cx), " abc  xyz");
+        editor.replace_ios_multi_cursor_text(4..5, "", window, cx);
+        assert_eq!(editor.text(cx), " abc xyz");
+        assert_eq!(
+            editor.selections.ranges(&editor.display_snapshot(cx)),
+            vec![
+                MultiBufferOffset(0)..MultiBufferOffset(0),
+                MultiBufferOffset(4)..MultiBufferOffset(4)
+            ]
+        );
+        editor
+    });
+
+    let long_cluster = format!("a{}", "\u{301}".repeat(32));
+    for (first, second) in [
+        ("🧑‍💻", "a"),
+        ("a", "🦀"),
+        ("e\u{301}", "b"),
+        (&long_cluster, "c"),
+    ] {
+        cx.add_window(|window, cx| {
+            let content = format!("x{first} y{second}!");
+            let buffer = MultiBuffer::build_simple(&content, cx);
+            let mut editor = build_editor(buffer, window, cx);
+            let first_end = MultiBufferOffset(1 + first.len());
+            let second_end = MultiBufferOffset(content.len() - 1);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([first_end..first_end, second_end..second_end]);
+            });
+            let start = 3 + first.encode_utf16().count();
+            editor.replace_ios_multi_cursor_text(
+                start..start + second.encode_utf16().count(),
+                "",
+                window,
+                cx,
+            );
+            assert_eq!(editor.text(cx), "x y!");
+            editor
+        });
+    }
+}
+
+#[gpui::test]
 fn test_accessibility_keyboard_word_completion(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

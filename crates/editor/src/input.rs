@@ -2786,6 +2786,91 @@ fn list_delimiter_for_newline(
     None
 }
 
+#[cfg(any(target_os = "ios", test))]
+impl Editor {
+    pub(super) fn replace_ios_multi_cursor_text(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.display_snapshot(cx);
+        let buffer = snapshot.buffer_snapshot();
+        let newest = self.selections.newest::<MultiBufferOffsetUtf16>(&snapshot);
+        let head = newest.head().0.0 as isize;
+        let start = MultiBufferOffsetUtf16(OffsetUtf16(range.start));
+        let end = MultiBufferOffsetUtf16(OffsetUtf16(range.end));
+        if self.read_only(cx)
+            || start >= end
+            || buffer.clip_offset_utf16(start, Bias::Left) != start
+            || buffer.clip_offset_utf16(end, Bias::Right) != end
+        {
+            return;
+        }
+
+        // UIKit reports only the newest selection or its preceding composed character.
+        // Its UTF-16 length need not match the character at any other caret.
+        let backspace = text.is_empty()
+            && newest.is_empty()
+            && end == newest.end
+            && start == previous_grapheme_start(buffer, end);
+        let mut selections = self.selections.all::<MultiBufferOffsetUtf16>(&snapshot);
+        if backspace || (start..end) == newest.range() {
+            for selection in &mut selections {
+                if selection.id == newest.id {
+                    selection.start = start;
+                } else if text.is_empty() && selection.is_empty() {
+                    selection.start = previous_grapheme_start(buffer, selection.end);
+                }
+            }
+        } else {
+            // An arbitrary UITextInput replacement identifies just one document range.
+            selections = vec![Selection {
+                start,
+                end,
+                ..newest
+            }];
+        }
+
+        self.transact(window, cx, |this, window, cx| {
+            cx.emit(EditorEvent::InputHandled {
+                utf16_range_to_replace: Some(
+                    range.start as isize - head..range.end as isize - head,
+                ),
+                text: text.into(),
+            });
+            this.change_selections(SelectionEffects::no_scroll(), window, cx, |collection| {
+                collection.select(selections);
+            });
+            this.replace_selections(text, None, window, cx, true);
+        });
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn previous_grapheme_start(
+    buffer: &MultiBufferSnapshot,
+    caret: MultiBufferOffsetUtf16,
+) -> MultiBufferOffsetUtf16 {
+    use unicode_segmentation::GraphemeCursor;
+
+    let end = buffer.offset_utf16_to_offset(caret);
+    let mut length = 32;
+    loop {
+        // A cluster may cross rope chunks. Grow the lookbehind only when Unicode
+        // segmentation needs more context, e.g. for a run of regional indicators.
+        let start = buffer.clip_offset(end.saturating_sub_usize(length), Bias::Left);
+        let prefix: String = buffer.text_for_range(start..end).collect();
+        let mut cursor = GraphemeCursor::new(end.0, end.0, true);
+        match cursor.prev_boundary(&prefix, start.0) {
+            Ok(Some(offset)) => return buffer.offset_to_offset_utf16(MultiBufferOffset(offset)),
+            Err(_) if start.0 > 0 => length = length.saturating_mul(2),
+            _ => return caret,
+        }
+    }
+}
+
 impl EntityInputHandler for Editor {
     // UIKit needs a finite editable document range before it will accept keyboard input.
     #[cfg(target_os = "ios")]
@@ -2880,6 +2965,16 @@ impl EntityInputHandler for Editor {
     ) {
         if !self.input_enabled {
             cx.emit(EditorEvent::InputIgnored { text: text.into() });
+            return;
+        }
+
+        #[cfg(target_os = "ios")]
+        if let Some(range) = &range_utf16
+            && !range.is_empty()
+            && self.selections.count() > 1
+            && self.marked_text_ranges(cx).is_none()
+        {
+            self.replace_ios_multi_cursor_text(range.clone(), text, window, cx);
             return;
         }
 

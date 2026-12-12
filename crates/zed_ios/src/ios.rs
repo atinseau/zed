@@ -375,7 +375,10 @@ impl Workspace {
                 self.open_project(Project::Local(text), w, cx);
             }
             Form::File | Form::Folder | Form::Copy => {
-                ensure!(storage::valid(&text), "Nom non valide");
+                ensure!(
+                    storage::valid(&text) && text != ".DS_Store",
+                    "Nom non valide ou réservé"
+                );
                 let path = join(&self.dir, &text);
                 ensure!(
                     !self.tabs.iter().any(|tab| tab.path == path),

@@ -15,6 +15,15 @@ fn check_documents(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    ensure!(storage::valid(".zed-notes"));
+    for form in [Form::File, Form::Copy, Form::Folder] {
+        workspace.present(form, window, cx);
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text(".DS_Store", window, cx));
+        ensure!(workspace.apply(window, cx).is_err() && workspace.form.is_some());
+        workspace.dismiss(window, cx);
+    }
     workspace.open_document("a.txt".into(), "original".into(), window, cx);
     let first = workspace.tabs[0].editor.clone();
     first.update(cx, |editor, cx| editor.set_text("unsaved", window, cx));

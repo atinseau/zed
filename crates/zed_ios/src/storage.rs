@@ -68,7 +68,7 @@ pub struct Remote {
     pub port: u16,
     pub root: String,
     #[serde(skip)]
-    paired: bool,
+    paired_project: Option<String>,
     #[serde(skip)]
     pub(super) canonical_root: std::sync::Arc<std::sync::OnceLock<String>>,
 }
@@ -107,14 +107,14 @@ impl Remote {
             host,
             port: uri.port().unwrap_or(22),
             root: root.to_owned(),
-            paired: false,
+            paired_project: None,
             canonical_root: Default::default(),
         })
     }
     // The SSH panel identifies a profile before its session root is resolved.
     // Project switches still compare the full Remote, including canonical_root.
     pub fn same_profile(&self, other: &Self) -> bool {
-        self.paired == other.paired
+        self.paired_project == other.paired_project
             && self.user == other.user
             && self.root == other.root
             && self.endpoint() == other.endpoint()
@@ -339,8 +339,8 @@ pub fn perform(
     }
     validate(relative_path)?;
     match project {
-        Project::Server(server) if server.paired => {
-            let mut pair = current_pairing(paired(), pin.as_deref())?;
+        Project::Server(server) if server.paired_project.is_some() => {
+            let mut pair = current_pairing(server, paired(), pin.as_deref())?;
             pair.server.canonical_root = server.canonical_root.clone();
             ssh::perform(&pair.server, relative_path, operation, Some(pair.pin))
         }
@@ -414,6 +414,7 @@ pub struct Pairing {
     pub server: Remote,
     pub pin: String,
     pub expires: u64,
+    project_id: String,
 }
 fn parse_pairing(bytes: &[u8], now: u64) -> Option<Pairing> {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -426,13 +427,15 @@ fn parse_pairing(bytes: &[u8], now: u64) -> Option<Pairing> {
         || pair.server.label != "Ce Mac"
         || pair.server.root != "/"
         || pair.server.port == 0
+        || pair.project_id.len() != 64
+        || !pair.project_id.bytes().all(|byte| byte.is_ascii_hexdigit())
         || digest.len() != 32
         || pair.expires <= now
         || pair.expires - now > 3600
     {
         return None;
     }
-    pair.server.paired = true;
+    pair.server.paired_project = Some(pair.project_id.clone());
     Some(pair)
 }
 
@@ -444,8 +447,12 @@ pub fn paired() -> Option<Pairing> {
     parse_pairing(&fs::read(data().join("mac.json")).ok()?, now)
 }
 
-fn current_pairing(pair: Option<Pairing>, pin: Option<&str>) -> Result<Pairing> {
+fn current_pairing(server: &Remote, pair: Option<Pairing>, pin: Option<&str>) -> Result<Pairing> {
     let pair = pair.context("Session Ce Mac expirée. Relancez mac-ssh.sh puis réessayez.")?;
+    ensure!(
+        server.paired_project.as_ref() == Some(&pair.project_id),
+        "Le dossier Ce Mac a changé. Relancez mac-ssh.sh avec le dossier d’origine."
+    );
     ensure!(
         pin == Some(pair.pin.as_str()),
         "Clé du serveur modifiée. Connexion refusée. Réessayez."
@@ -458,7 +465,7 @@ fn current_pairing(pair: Option<Pairing>, pin: Option<&str>) -> Result<Pairing> 
 const CONFLICTING_PINS: &str = "";
 
 pub fn pin(remote: &Remote, settings: &Settings) -> Option<String> {
-    if remote.paired {
+    if remote.paired_project.is_some() {
         // A new explicit Save or Save As may resume the same project after
         // mac-ssh.sh rotates its port and key. Never reuse an endpoint pin.
         return paired().map(|pair| pair.pin);
@@ -486,18 +493,24 @@ fn check_pairing() -> Result<()> {
     let pin = format!("SHA256:{}", "A".repeat(43));
     let mut profile = serde_json::json!({"server":{"host":"127.0.0.1","user":"duo","label":"Ce Mac","root":"/","port":1234},"expires":200,"pin":pin});
     let parse = |value: &serde_json::Value, now| parse_pairing(value.to_string().as_bytes(), now);
+    ensure!(parse(&profile, 100).is_none());
+    profile["project_id"] = "a".repeat(64).into();
     let old = parse(&profile, 100).context("valid pairing")?;
-    ensure!(old.server.paired && parse(&profile, 200).is_none());
-    ensure!(current_pairing(None, Some(&pin)).is_err());
+    ensure!(old.server.paired_project.is_some() && parse(&profile, 200).is_none());
+    ensure!(current_pairing(&old.server, None, Some(&pin)).is_err());
     let ordinary: Remote = serde_json::from_value(profile["server"].clone())?;
     ensure!(ordinary != old.server);
     profile["server"]["port"] = 2345.into();
     let new_pin = format!("SHA256:{}A", "B".repeat(42));
     profile["pin"] = new_pin.clone().into();
-    ensure!(current_pairing(parse(&profile, 100), None).is_err());
-    ensure!(current_pairing(parse(&profile, 100), Some(&pin)).is_err());
-    let retry = current_pairing(parse(&profile, 100), Some(&new_pin))?;
-    ensure!(retry.server.port == 2345 && retry.server.paired);
+    ensure!(current_pairing(&old.server, parse(&profile, 100), None).is_err());
+    ensure!(current_pairing(&old.server, parse(&profile, 100), Some(&pin)).is_err());
+    let retry = current_pairing(&old.server, parse(&profile, 100), Some(&new_pin))?;
+    ensure!(retry.server.port == 2345 && retry.server.paired_project == old.server.paired_project);
+    profile["project_id"] = "b".repeat(64).into();
+    ensure!(current_pairing(&old.server, parse(&profile, 100), Some(&new_pin)).is_err());
+    let saved = serde_json::to_value(&old.server)?;
+    ensure!(saved == serde_json::to_value(&ordinary)?);
     profile["server"]["user"] = "other".into();
     ensure!(parse(&profile, 100).is_none());
     Ok(())

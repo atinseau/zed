@@ -427,10 +427,12 @@ async fn resolve(
     } else {
         &path
     };
-    let real = canonicalize(if checked.is_empty() { "/" } else { checked }).await?;
+    // Only the configured root may be an alias. A descendant symlink
+    // can redirect writes even when its target is still inside the project.
+    let checked = if checked.is_empty() { "/" } else { checked };
     ensure!(
-        real == root || real.starts_with(&format!("{}/", root.trim_end_matches('/'))),
-        "Chemin en dehors du projet"
+        canonicalize(checked).await? == checked,
+        "Le chemin distant a changé. Vérifiez le dossier du projet."
     );
     Ok(path)
 }

@@ -256,6 +256,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(!session.try_exists("/project/code/cancel").await?);
             let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
             ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
+            check_descendants().await?;
             let mut alias = remote.clone();
             let mut file = create(&session,"/other/file").await?;
             file.write_all(b"contents").await?;
@@ -271,4 +272,32 @@ pub(crate) fn check() -> Result<()> {
             task.abort();
             Ok(())
         })
+}
+
+async fn check_descendants() -> Result<()> {
+    let remote = Remote::parse("test@host/alias")?;
+    let canonicalize = async |path: &str| Ok(path.replace("/alias", "/work"));
+    ensure!(
+        resolve(&remote, "src/config", &Operation::Read, canonicalize).await? == "/work/src/config"
+    );
+    for operation in [
+        Operation::List,
+        Operation::Read,
+        Operation::NewFile,
+        Operation::NewFolder,
+        Operation::Copy("draft".into()),
+        Operation::Save {
+            base: "template".into(),
+            text: "edit".into(),
+        },
+    ] {
+        let redirected = async |path: &str| {
+            Ok(path
+                .replace("/alias", "/work")
+                .replace("/work/src", "/work/other"))
+        };
+        let result = resolve(&remote, "src/config", &operation, redirected).await;
+        ensure!(result.is_err());
+    }
+    Ok(())
 }

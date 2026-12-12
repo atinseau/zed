@@ -144,11 +144,7 @@ impl Directory {
             let Ok(name) = name.to_str() else { continue };
             const DT_DIR: u8 = 4;
             const DT_REG: u8 = 8;
-            if matches!(kind, DT_DIR | DT_REG)
-                && valid(name)
-                && !name.starts_with(".zed-")
-                && name != ".DS_Store"
-            {
+            if matches!(kind, DT_DIR | DT_REG) && valid(name) {
                 entries.push(Entry {
                     name: name.to_owned(),
                     folder: kind == DT_DIR,
@@ -273,6 +269,21 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     let documents = Directory::open(root)?;
     documents.create_folder("project")?;
     documents.create_folder("outside")?;
+    ensure!(!valid(".DS_Store") && !valid(&format!(".zed-{}", Uuid::new_v4())));
+    for (name, operation) in [
+        (".zed-notes", Operation::NewFolder),
+        (".zed-file", Operation::NewFile),
+    ] {
+        ensure!(valid(name));
+        documents.perform("project", name, &operation)?;
+        let Reply::Entries(entries) = documents.perform("project", "", &Operation::List)? else {
+            anyhow::bail!("missing listing")
+        };
+        ensure!(
+            entries.iter().any(|entry| entry.name == name
+                && entry.folder == matches!(operation, Operation::NewFolder))
+        );
+    }
     let outside = root.join("outside/file");
     fs::write(&outside, "original")?;
     let project = documents.directory("project")?;
@@ -349,7 +360,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     );
     ensure!(fs::read_to_string(copy)? == "retry");
     for entry in fs::read_dir(root.join("project"))? {
-        ensure!(!entry?.file_name().to_string_lossy().starts_with(".zed-"));
+        ensure!(!super::reserved(&entry?.file_name().to_string_lossy()));
     }
     Ok(())
 }

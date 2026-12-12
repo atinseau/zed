@@ -101,10 +101,22 @@ pub fn projects() -> PathBuf {
     home().join("Documents")
 }
 
+fn reserved(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".DS_Store")
+        || name
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".zed-"))
+            && name.get(5..).is_some_and(|suffix| {
+                suffix.len() == 36
+                    && Uuid::parse_str(suffix).is_ok_and(|id| id.get_version_num() == 4)
+            })
+}
+
 pub fn valid(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !reserved(name)
         && name.len() <= 200
         && !name.contains(['/', '\\'])
         && !name.chars().any(char::is_control)

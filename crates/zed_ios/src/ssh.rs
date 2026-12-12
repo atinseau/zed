@@ -230,12 +230,11 @@ async fn transfer(
                 .filter_map(|entry| {
                     let name = entry.file_name();
                     let attrs = entry.metadata();
-                    (storage::valid(&name)
-                        && !name.starts_with(".zed-")
-                        && (attrs.is_regular() || attrs.is_dir()))
-                    .then(|| Entry {
-                        name,
-                        folder: attrs.is_dir(),
+                    (storage::valid(&name) && (attrs.is_regular() || attrs.is_dir())).then(|| {
+                        Entry {
+                            name,
+                            folder: attrs.is_dir(),
+                        }
                     })
                 })
                 .collect();

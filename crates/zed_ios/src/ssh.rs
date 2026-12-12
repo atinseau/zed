@@ -18,7 +18,10 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{Instant, timeout, timeout_at},
+};
 use zeroize::Zeroizing;
 
 fn identity() -> Result<PrivateKey> {
@@ -71,11 +74,7 @@ pub fn perform(server: &Remote, path: &str, op: &Operation, pin: Option<String>)
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(20), request(server, path, op, pin))
-            .await
-            .context("Délai SSH dépassé")?
-    })
+    runtime.block_on(request(server, path, op, pin))
 }
 
 async fn read(session: &SftpSession, path: &str) -> Result<String> {
@@ -107,6 +106,7 @@ async fn create(session: &SftpSession, path: &str) -> Result<russh_sftp::client:
 }
 
 async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
+    let deadline = Instant::now() + Duration::from_secs(20);
     let observed = Arc::new(OnceLock::new());
     let closed = Arc::new(tokio::sync::Notify::new());
     let check = CheckHost {
@@ -114,12 +114,16 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
         pin: pin.clone(),
         observed: observed.clone(),
     };
-    let result = client::connect(
-        Arc::new(client::Config::default()),
-        (server.host.as_str(), server.port),
-        check,
+    let result = timeout_at(
+        deadline,
+        client::connect(
+            Arc::new(client::Config::default()),
+            (server.host.as_str(), server.port),
+            check,
+        ),
     )
-    .await;
+    .await
+    .context("Délai SSH dépassé")?;
     if let Some(fp) = observed.get() {
         match pin {
             None => return Ok(Reply::Trust(fp.clone())),
@@ -130,50 +134,64 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
         }
     }
     let mut ssh = result.context("Connexion SSH impossible")?;
-    let key = PrivateKeyWithHashAlg::new(Arc::new(identity()?), None);
-    ensure!(
-        ssh.authenticate_publickey(server.user.clone(), key)
-            .await?
-            .success(),
-        "Clé refusée. Autorisez la clé publique de cet iPhone."
-    );
-    let channel = ssh.channel_open_session().await?;
-    channel.request_subsystem(true, "sftp").await?;
-    let session = SftpSession::new(channel.into_stream())
-        .await
-        .context("Service SFTP indisponible")?;
-    let result = transfer(&session, server, rel, op).await;
-    if let Err(e) = session.close().await {
-        eprintln!("SFTP close: {e}");
-    }
-    // A peer may close the transport on SFTP EOF. On a shared SSH
-    // service only the channel closes. Bound the wait for either event.
-    tokio::select! {
-        outcome=&mut ssh=>{
-            if let Err(error)=outcome && !matches!(error,russh::Error::Disconnect){
-                eprintln!("SSH end: {error}");
-            }
-            return result
-        }
-        _=closed.notified()=>{},
-        _=tokio::time::sleep(Duration::from_millis(80))=>{},
-    }
-    if !ssh.is_closed()
-        && let Err(e) = ssh
-            .disconnect(russh::Disconnect::ByApplication, "", "")
+    let session = timeout_at(deadline, async {
+        let key = PrivateKeyWithHashAlg::new(Arc::new(identity()?), None);
+        ensure!(
+            ssh.authenticate_publickey(server.user.clone(), key)
+                .await?
+                .success(),
+            "Clé refusée. Autorisez la clé publique de cet iPhone."
+        );
+        let channel = ssh.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        SftpSession::new(channel.into_stream())
             .await
-    {
-        eprintln!("SSH close: {e}");
-    }
-    // disconnect() only enqueues the request. Let russh drain it before
-    // this operation drops its current-thread Tokio runtime.
-    match tokio::time::timeout(Duration::from_millis(500), ssh).await {
-        Ok(Ok(()) | Err(russh::Error::Disconnect)) => {}
-        Ok(Err(e)) => eprintln!("SSH disconnect: {e}"),
-        Err(_) => eprintln!("SSH disconnect timed out"),
+            .context("Service SFTP indisponible")
+    })
+    .await
+    .context("Délai SSH dépassé")??;
+    let result = transfer_before(&session, server, rel, op, deadline).await;
+    finish(result, async move {
+        if let Err(e) = session.close().await {
+            eprintln!("SFTP close: {e}");
+        }
+        // A peer may close the transport on SFTP EOF. On a shared SSH
+        // service only the channel closes. Bound the wait for either event.
+        tokio::select! {
+            outcome=&mut ssh=>{
+                if let Err(error)=outcome && !matches!(error,russh::Error::Disconnect){
+                    eprintln!("SSH end: {error}");
+                }
+                return
+            }
+            _=closed.notified()=>{},
+            _=tokio::time::sleep(Duration::from_millis(80))=>{},
+        }
+        if !ssh.is_closed()
+            && let Err(e) = ssh
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+        {
+            eprintln!("SSH close: {e}");
+        }
+        // disconnect() only enqueues the request. Let russh drain it before
+        // this operation drops its current-thread Tokio runtime.
+        match tokio::time::timeout(Duration::from_millis(500), ssh).await {
+            Ok(Ok(()) | Err(russh::Error::Disconnect)) => {}
+            Ok(Err(e)) => eprintln!("SSH disconnect: {e}"),
+            Err(_) => eprintln!("SSH disconnect timed out"),
+        }
+    })
+    .await
+}
+
+async fn finish(result: Result<Reply>, close: impl Future<Output = ()>) -> Result<Reply> {
+    if timeout(Duration::from_millis(650), close).await.is_err() {
+        eprintln!("SSH close timed out");
     }
     result
 }
+
 fn home_relative(home: &str, configured: &str) -> String {
     let relative = configured.trim_start_matches('~').trim_start_matches('/');
     if relative.is_empty() {
@@ -183,11 +201,71 @@ fn home_relative(home: &str, configured: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct PendingWrite {
+    staged: Option<String>,
+    destination: Option<String>,
+}
+
+async fn transfer_before(
+    session: &SftpSession,
+    server: &Remote,
+    path: &str,
+    operation: &Operation,
+    deadline: Instant,
+) -> Result<Reply> {
+    // Keep ownership outside the timed future so cancellation can still
+    // remove an acknowledged exclusive create and reconcile a lost reply.
+    let mut pending = PendingWrite::default();
+    let result = timeout_at(
+        deadline,
+        transfer(session, server, path, operation, &mut pending),
+    )
+    .await
+    .context("Délai SSH dépassé")
+    .and_then(|result| result);
+    let Some(staged) = pending.staged else {
+        return result;
+    };
+    if result.is_ok() {
+        return result;
+    }
+
+    if let Some(destination) = pending.destination {
+        let reconciliation = timeout(Duration::from_secs(2), async {
+            if session.try_exists(&staged).await? {
+                return Ok(None);
+            }
+            let actual = read(session, &destination).await?;
+            match operation {
+                Operation::Copy(text) if actual == *text => Ok(Some(Reply::Created)),
+                Operation::Save { text, .. } if actual == *text => Ok(Some(Reply::Saved)),
+                _ => Err(anyhow::anyhow!("Contenu distant différent")),
+            }
+        })
+        .await;
+        match reconciliation {
+            Ok(Ok(Some(reply))) => return Ok(reply),
+            Ok(Ok(None)) => {}
+            _ => {
+                return result.context(
+                    "Résultat incertain. Vérifiez le fichier distant avant de réessayer.",
+                );
+            }
+        }
+    }
+    match timeout(Duration::from_secs(1), session.remove_file(staged)).await {
+        Ok(Ok(())) => result,
+        _ => result.context("Nettoyage SFTP non confirmé. Vérifiez le dossier distant."),
+    }
+}
+
 async fn transfer(
     session: &SftpSession,
     server: &Remote,
     rel: &str,
     op: &Operation,
+    pending: &mut PendingWrite,
 ) -> Result<Reply> {
     let configured = if server.root == "~" || server.root.starts_with("~/") {
         let home = session
@@ -265,38 +343,32 @@ async fn transfer(
             };
             let temp = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
             let mut file = create(session, &temp).await?;
-            let result = async {
-                file.write_all(text.as_bytes()).await?;
-                file.flush().await?;
-                if let Some(mode) = mode {
-                    let mut attrs = FileAttributes::empty();
-                    attrs.permissions = Some(mode & 0o777);
-                    file.set_metadata(attrs).await?;
-                }
-                file.shutdown().await?;
-                ensure!(&read(session, &temp).await? == text, "Écriture incomplète");
-                let Operation::Save { base, .. } = op else {
-                    // SFTP v3 RENAME must fail if the destination exists.
-                    session.rename(&temp, &path).await?;
-                    return Ok(Reply::Created);
-                };
-                ensure!(
-                    &read(session, &path).await? == base,
-                    "Fichier modifié pendant le transfert"
-                );
-                ensure!(
-                    session.posix_rename(&temp, &path).await?,
-                    "Le serveur ne permet pas le remplacement atomique"
-                );
-                Ok(Reply::Saved)
+            pending.staged = Some(temp.clone());
+            file.write_all(text.as_bytes()).await?;
+            file.flush().await?;
+            if let Some(mode) = mode {
+                let mut attrs = FileAttributes::empty();
+                attrs.permissions = Some(mode & 0o777);
+                file.set_metadata(attrs).await?;
             }
-            .await;
-            if result.is_err()
-                && let Err(error) = session.remove_file(temp).await
-            {
-                eprintln!("SFTP cleanup: {error}");
-            }
-            result
+            file.shutdown().await?;
+            ensure!(&read(session, &temp).await? == text, "Écriture incomplète");
+            let Operation::Save { base, .. } = op else {
+                // SFTP v3 RENAME must fail if the destination exists.
+                pending.destination = Some(path.clone());
+                session.rename(&temp, &path).await?;
+                return Ok(Reply::Created);
+            };
+            ensure!(
+                &read(session, &path).await? == base,
+                "Fichier modifié pendant le transfert"
+            );
+            pending.destination = Some(path.clone());
+            ensure!(
+                session.posix_rename(&temp, &path).await?,
+                "Le serveur ne permet pas le remplacement atomique"
+            );
+            Ok(Reply::Saved)
         }
     }
 }

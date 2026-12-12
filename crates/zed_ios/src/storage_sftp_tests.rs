@@ -64,6 +64,9 @@ impl russh_sftp::server::Handler for Files {
             file.extend(data);
             return Err(StatusCode::Failure);
         }
+        if data == b"delay write" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         file.extend(data);
         Err(StatusCode::Ok)
     }
@@ -120,8 +123,27 @@ impl russh_sftp::server::Handler for Files {
             .remove(from.as_bytes())
             .ok_or(StatusCode::NoSuchFile)?;
         self.files.insert(to.as_bytes().to_vec(), file);
+        if to == "/project/code/slow" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Err(StatusCode::Ok)
     }
+}
+
+async fn transfer(
+    session: &SftpSession,
+    remote: &Remote,
+    path: &str,
+    operation: &Operation,
+) -> Result<Reply> {
+    transfer_before(
+        session,
+        remote,
+        path,
+        operation,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .await
 }
 
 pub(crate) fn check() -> Result<()> {
@@ -148,6 +170,13 @@ pub(crate) fn check() -> Result<()> {
                     .is_err()
             );
             ensure!(read(&session, "/project/code/file").await? == "contents");
+            let deadline = || Instant::now() + Duration::from_millis(50);
+            let error = transfer_before(&session,&remote,"cancel",&Operation::Copy("delay write".into()),deadline())
+                .await.err().context("unexpected write")?;
+            ensure!(error.to_string() == "Délai SSH dépassé");
+            ensure!(!session.try_exists("/project/code/cancel").await?);
+            let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
+            ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
             let mut alias = remote.clone();
             let mut file = create(&session,"/other/file").await?;
             file.write_all(b"contents").await?;

@@ -2828,7 +2828,7 @@ impl Editor {
         });
     }
 
-    pub(super) fn replace_ios_multi_cursor_text(
+    pub(super) fn replace_ios_text_in_range(
         &mut self,
         range: Range<usize>,
         text: &str,
@@ -2842,21 +2842,31 @@ impl Editor {
         let start = MultiBufferOffsetUtf16(OffsetUtf16(range.start));
         let end = MultiBufferOffsetUtf16(OffsetUtf16(range.end));
         if self.read_only(cx)
-            || start >= end
+            || start > end
+            || (start == end && text.is_empty())
             || buffer.clip_offset_utf16(start, Bias::Left) != start
             || buffer.clip_offset_utf16(end, Bias::Right) != end
         {
             return;
         }
 
+        // An edit outside the mark starts a separate undo step.
+        if let Some(marked) = self.marked_text_range(window, cx)
+            && (range.start < marked.start || range.end > marked.end)
+        {
+            self.unmark_text(window, cx);
+            self.finalize_last_transaction(cx);
+        }
+
         // UIKit reports only the newest selection or its preceding composed character.
         // Its UTF-16 length need not match the character at any other caret.
-        let backspace = text.is_empty()
+        let backspace = self.selections.count() > 1
+            && text.is_empty()
             && newest.is_empty()
             && end == newest.end
             && start == previous_grapheme_start(buffer, end);
         let mut selections = self.selections.all::<MultiBufferOffsetUtf16>(&snapshot);
-        if backspace || (start..end) == newest.range() {
+        if backspace || (start != end && (start..end) == newest.range()) {
             for selection in &mut selections {
                 if selection.id == newest.id {
                     selection.start = start;
@@ -2885,6 +2895,10 @@ impl Editor {
             });
             this.replace_selections(text, None, window, cx, true);
         });
+        if let Some(transaction) = self.ime_transaction {
+            self.group_until_transaction(transaction, cx);
+        }
+        self.unmark_text(window, cx);
     }
 }
 
@@ -3040,12 +3054,10 @@ impl EntityInputHandler for Editor {
         }
 
         #[cfg(target_os = "ios")]
-        if let Some(range) = &range_utf16
-            && !range.is_empty()
-            && self.selections.count() > 1
-            && self.marked_text_ranges(cx).is_none()
-        {
-            self.replace_ios_multi_cursor_text(range.clone(), text, window, cx);
+        if let Some(range) = range_utf16 {
+            // Both deleteBackward and replaceRange supply absolute document offsets,
+            // including during composition and for insertions at an empty range.
+            self.replace_ios_text_in_range(range, text, window, cx);
             return;
         }
 

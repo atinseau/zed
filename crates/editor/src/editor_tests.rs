@@ -549,6 +549,49 @@ fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_explicit_replacement_ranges(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| {
+            let mut buffer = language::Buffer::local(" target", cx);
+            buffer.set_group_interval(Duration::ZERO);
+            buffer
+        });
+        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let mut editor = build_editor(buffer, window, cx);
+        editor.replace_and_mark_text_in_range(None, "abc", Some(3..3), window, cx);
+        assert_eq!(editor.marked_text_range(window, cx), Some(0..3));
+        editor.replace_ios_text_in_range(2..3, "", window, cx);
+        assert_eq!(editor.text(cx), "ab target");
+        assert_eq!(editor.marked_text_range(window, cx), None);
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), " target");
+        editor.redo(&Redo, window, cx);
+        assert_eq!(editor.text(cx), "ab target");
+        editor
+    });
+
+    cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("abc", cx);
+        let mut editor = build_editor(buffer, window, cx);
+        editor.set_selected_text_range(0..3, window, cx);
+        editor.replace_ios_text_in_range(3..3, "!", window, cx);
+        assert_eq!(editor.text(cx), "abc!");
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), "abc");
+        assert_eq!(
+            editor
+                .selected_text_range(false, window, cx)
+                .expect("selection")
+                .range,
+            0..3
+        );
+        editor
+    });
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -561,11 +604,11 @@ fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
                 MultiBufferOffset(8)..MultiBufferOffset(11),
             ]);
         });
-        editor.replace_ios_multi_cursor_text(8..usize::MAX, "", window, cx);
+        editor.replace_ios_text_in_range(8..usize::MAX, "", window, cx);
         assert_eq!(editor.text(cx), "foo abc foo xyz");
-        editor.replace_ios_multi_cursor_text(8..11, "", window, cx);
+        editor.replace_ios_text_in_range(8..11, "", window, cx);
         assert_eq!(editor.text(cx), " abc  xyz");
-        editor.replace_ios_multi_cursor_text(4..5, "", window, cx);
+        editor.replace_ios_text_in_range(4..5, "", window, cx);
         assert_eq!(editor.text(cx), " abc xyz");
         assert_eq!(
             editor.selections.ranges(&editor.display_snapshot(cx)),
@@ -594,7 +637,7 @@ fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
                 selections.select_ranges([first_end..first_end, second_end..second_end]);
             });
             let start = 3 + first.encode_utf16().count();
-            editor.replace_ios_multi_cursor_text(
+            editor.replace_ios_text_in_range(
                 start..start + second.encode_utf16().count(),
                 "",
                 window,

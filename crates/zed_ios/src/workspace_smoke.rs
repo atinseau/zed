@@ -216,7 +216,11 @@ fn folded_targets(
                 cx,
             )
         });
-        ensure!(!editor.read(cx).display_text(cx).contains("hidden"));
+        ensure!(
+            !editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("hidden")
+        );
         if diagnostic {
             let item = serde_json::from_str(r#"{"label":"diagnostic","start":2,"end":8}"#)?;
             workspace.choose_html_item(&item, window, cx);
@@ -227,7 +231,133 @@ fn folded_targets(
                 .update(cx, |field, cx| field.set_text("hidden", window, cx));
             workspace.apply(window, cx)?;
         }
-        ensure!(editor.read(cx).display_text(cx).contains("hidden"));
+        ensure!(
+            editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("hidden")
+        );
     }
     Ok(())
+}
+
+thread_local! {
+    static KEYBOARD_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMMAND_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EDITOR_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn keyboard_requested() {
+    KEYBOARD_REQUESTED.set(true);
+}
+
+fn persisted_session() -> Result<Session> {
+    let name = format!("Workspace-{}", uuid::Uuid::new_v4());
+    storage::new_project(&name)?;
+    let dir = storage::projects().join(&name);
+    let result = (|| -> Result<Session> {
+        let project = Project::Local(name.clone());
+        storage::perform(&project, "a.txt", &Operation::Copy("🦀 text".into()), None)?;
+        let settings = Settings {
+            recent: Some((name, "a.txt".into())),
+            open_tabs: vec!["missing.txt".into(), "a.txt".into(), "a.txt".into()],
+            ..Default::default()
+        };
+        let path = dir.join("fixture.json");
+        storage::atomic(&path, &serde_json::to_vec(&settings)?)?;
+        let restored: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
+        let (project, active) = restored.recent.context("missing session")?;
+        Session::read(project, active, restored.open_tabs)
+    })();
+    std::fs::remove_dir_all(dir)?;
+    result
+}
+
+pub(super) fn start_touch_test(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.settings = WorkspaceSettings::default();
+    workspace.restore_session(persisted_session()?, window, cx);
+    ensure!(workspace.tabs.len() == 1 && workspace.tabs[0].path == "a.txt");
+    ensure!(workspace.error && workspace.skipped == ["missing.txt"]);
+    workspace.notice.clear();
+    workspace.touch_test = true;
+    workspace.panel = Panel::Actions;
+    workspace.compact_panel = true;
+    window.dismiss_virtual_keyboard();
+    cx.notify();
+    Ok(())
+}
+
+fn tap(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+    for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
+        window.dispatch_event(
+            gpui::PlatformInput::Touch(gpui::TouchEvent {
+                id: gpui::TouchId(1),
+                phase,
+                position,
+                predicted_position: None,
+                force: None,
+            }),
+            cx,
+        );
+    }
+}
+
+pub(super) fn tap_command(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|bounds, window, _| {
+        if let Some(label) = bounds.first()
+            && !COMMAND_TAPPED.replace(true)
+        {
+            let position = label.center();
+            window.on_next_frame(move |window, cx| tap(position, window, cx));
+        }
+    })
+}
+
+pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>) -> gpui::Div {
+    field.on_children_prepainted(move |bounds, window, _| {
+        if let Some(field) = bounds.first()
+            && !EDITOR_TAPPED.replace(true)
+        {
+            let position = field.center();
+            let editor = editor.clone();
+            window.on_next_frame(move |window, cx| {
+                let selection = editor.update(cx, |editor, cx| {
+                    editor.selected_text_range(false, window, cx)
+                });
+                assert_eq!(selection.map(|selection| selection.range), Some(0..7));
+                window.dismiss_virtual_keyboard();
+                KEYBOARD_REQUESTED.set(false);
+                tap(position, window, cx);
+                assert!(KEYBOARD_REQUESTED.get());
+                assert!(editor.focus_handle(cx).is_focused(window));
+                let workspace = window
+                    .root::<Workspace>()
+                    .flatten()
+                    .expect("smoke workspace");
+                window.on_next_frame(move |window, cx| {
+                    let input = workspace.update(cx, |workspace, cx| {
+                        workspace.present(Form::Find, window, cx);
+                        workspace.input.clone()
+                    });
+                    input.update(cx, |field, cx| {
+                        field.set_text("text", window, cx);
+                        field.set_selected_text_range(2..2, window, cx);
+                        field.replace_text_in_range(None, "\n", window, cx);
+                    });
+                    window.on_next_frame(move |window, cx| {
+                        assert!(workspace.read(cx).form.is_none());
+                        let selection = editor.update(cx, |editor, cx| {
+                            editor.selected_text_range(false, window, cx)
+                        });
+                        assert_eq!(selection.map(|selection| selection.range), Some(3..7));
+                        eprintln!("ZED_IOS_WORKSPACE_OK");
+                        eprintln!("ZED_IOS_WINDOW_OK");
+                    });
+                });
+            });
+        }
+    })
 }

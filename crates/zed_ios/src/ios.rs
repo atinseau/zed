@@ -183,6 +183,9 @@ struct Workspace {
     panel: Panel,
     sidebar: bool,
     compact_panel: bool,
+    pending_command: Option<(Entity<Editor>, Box<dyn gpui::Action>)>,
+    #[cfg(target_env = "sim")]
+    touch_test: bool,
     dir: String,
     entries: Vec<Entry>,
     tabs: Vec<Document>,
@@ -232,6 +235,9 @@ impl Workspace {
             panel: Panel::Projects,
             sidebar: true,
             compact_panel: false,
+            pending_command: None,
+            #[cfg(target_env = "sim")]
+            touch_test: false,
             dir: String::new(),
             entries: vec![],
             tabs: vec![],
@@ -400,11 +406,12 @@ impl Workspace {
                 ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
                 let tab = self.tabs.get(self.active).context("Ouvrez un fichier")?;
                 let full = tab.editor.read(cx).text(cx);
-                let editor = tab.editor.read(cx);
-                let selection = editor
-                    .selections
-                    .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
-                    .range();
+                let selection = tab.editor.update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
+                        .range()
+                });
                 let start = if text == self.query
                     && full.get(selection.start.0..selection.end.0) == Some(text.as_str())
                 {
@@ -929,9 +936,11 @@ pub fn run() -> Result<()> {
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {
                         if let Err(e) = smoke::check(window, cx)
                             .and_then(|()| workspace_smoke::check(window, cx))
+                            .and_then(|()| workspace_smoke::start_touch_test(this, window, cx))
                         {
                             eprintln!("Smoke failed: {e:#}");
                         }
+                        return;
                     }
                     this.restore(window, cx);
                     #[cfg(target_env = "sim")]
@@ -945,6 +954,8 @@ pub fn run() -> Result<()> {
                 view
             });
             cx.spawn(async move |_| match opening.await {
+                #[cfg(target_env = "sim")]
+                Ok(_) if std::env::var_os("ZED_IOS_SMOKE").is_some() => {}
                 Ok(_) => eprintln!("ZED_IOS_WINDOW_OK"),
                 Err(error) => eprintln!("Window failed: {error:#}"),
             })

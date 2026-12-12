@@ -13,6 +13,8 @@ const ORANGE: u32 = 0xe5ab72;
 // Editor consumes the bubbling mouse-down even when focus has not changed.
 fn request_keyboard(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
     if event.button == MouseButton::Left {
+        #[cfg(target_env = "sim")]
+        workspace_smoke::keyboard_requested();
         window.request_virtual_keyboard();
     }
 }
@@ -133,8 +135,15 @@ impl Workspace {
                                 .child(caption),
                         );
                     } else {
+                        let command = row();
+                        #[cfg(target_env = "sim")]
+                        let command = if self.touch_test && name == "SelectAll" {
+                            workspace_smoke::tap_command(command)
+                        } else {
+                            command
+                        };
                         list = list.child(
-                            row()
+                            command
                                 .id(("command", i))
                                 .px_3()
                                 .h(px(39.))
@@ -494,9 +503,16 @@ impl Workspace {
                 );
             }
         }
+        let field = div();
+        #[cfg(target_env = "sim")]
+        let field = if self.touch_test {
+            workspace_smoke::tap_editor(field, active.editor.clone())
+        } else {
+            field
+        };
         content
             .child(
-                div()
+                field
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
@@ -584,12 +600,14 @@ impl Workspace {
         menu
     }
     fn command(&mut self, name: &str, w: &mut Window, cx: &mut Cx) {
-        if self.tabs.is_empty() {
+        let Some(tab) = self.tabs.get(self.active) else {
             return;
-        }
+        };
+        let hidden = self.compact_panel;
         self.compact_panel = false;
         self.focus(w, cx);
         match editor_action(name, cx) {
+            Ok(action) if hidden => self.pending_command = Some((tab.editor.clone(), action)),
             Ok(action) => w.dispatch_action(action, cx),
             Err(e) => self.message(e.to_string(), true, cx),
         }
@@ -726,6 +744,8 @@ impl Render for Workspace {
         let width = w.viewport_size().width - safe.left - safe.right;
         let height = w.viewport_size().height - safe.top - safe.bottom.max(keyboard);
         let wide = Self::wide(w);
+        #[cfg(target_env = "sim")]
+        let wide = wide && !self.touch_test;
         let show_panel = if wide {
             self.sidebar
         } else {
@@ -748,6 +768,22 @@ impl Render for Workspace {
                 .tabs
                 .get(self.active)
                 .is_some_and(|t| html::matches(&t.path));
+        // The compact panel replaced the editor in the dispatch tree. Target
+        // the original editor only once it has been painted again.
+        if let Some((editor, action)) = self.pending_command.take()
+            && file_visible
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.editor == editor)
+        {
+            w.on_next_frame(move |window, cx| {
+                let focus = editor.focus_handle(cx);
+                if focus.is_focused(window) {
+                    focus.dispatch_action(action.as_ref(), window, cx);
+                }
+            });
+        }
         if !file_visible {
             self.file_menu_open = false;
         }

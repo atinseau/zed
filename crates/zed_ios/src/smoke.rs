@@ -73,10 +73,14 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
     ensure!(storage::decode(vec![1; storage::MAX as usize + 1]).is_err());
     ensure!(Remote::parse("user:pass@host").is_err());
     ensure!(Remote::parse("user@host:2222/src")?.root == "/src");
+    storage::check_regressions()?;
     eprintln!("ZED_IOS_LOCAL_OK");
     if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
         let pair = storage::paired().context("missing local pairing")?;
-        let project = Project::Server(pair.server);
+        let project = Project::Server(Remote::parse(&format!(
+            "duo@127.0.0.1:{}/",
+            pair.server.port
+        ))?);
         ensure!(
             matches!(perform(&project, "", &Operation::List, None)?, Reply::Trust(key) if key == pair.pin)
         );
@@ -87,7 +91,16 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
             error.root_cause().to_string() == "Clé du serveur modifiée. Connexion refusée.",
             "Unexpected SSH failure: {error:#}"
         );
-        round_trip(&project, Some(pair.pin))?;
+        let paired = Project::Server(pair.server);
+        let Err(error) = perform(&paired, "", &Operation::List, None) else {
+            anyhow::bail!("Mac pairing accepted without a fingerprint");
+        };
+        ensure!(
+            error.root_cause().to_string()
+                == "Clé du serveur modifiée. Connexion refusée. Réessayez.",
+            "Unexpected pairing failure: {error:#}"
+        );
+        round_trip(&paired, Some(pair.pin))?;
         eprintln!("ZED_IOS_SSH_OK");
     }
     Ok(())

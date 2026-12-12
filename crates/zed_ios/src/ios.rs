@@ -492,7 +492,13 @@ impl Workspace {
             self.message(error.to_string(), true, cx);
             return;
         }
-        self.start(project, String::new(), Operation::List, window, cx);
+        self.start(
+            project.for_open(),
+            String::new(),
+            Operation::List,
+            window,
+            cx,
+        );
     }
     fn execute(
         &mut self,

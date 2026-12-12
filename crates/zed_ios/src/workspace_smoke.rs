@@ -35,6 +35,7 @@ fn check_documents(
     );
     overlapping_save(workspace, window, cx)?;
     line_endings(workspace, window, cx)?;
+    unreadable_settings(workspace, window, cx)?;
     Ok(())
 }
 
@@ -82,5 +83,30 @@ fn line_endings(
             .update(cx, |editor, cx| editor.undo(&Undo, window, cx));
         ensure!(document.contents(false, cx)? == raw);
     }
+    Ok(())
+}
+
+fn unreadable_settings(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.settings = WorkspaceSettings {
+        values: Settings::default(),
+        readable: false,
+    };
+    workspace.project = Some(Project::Local("fixture".into()));
+    workspace.remember(cx);
+    ensure!(workspace.settings.recent.is_none() && workspace.settings.save().is_err());
+    let remote = Remote::parse("test@example.invalid")?;
+    workspace.start(
+        Project::Server(remote),
+        String::new(),
+        Operation::List,
+        window,
+        cx,
+    );
+    ensure!(!workspace.busy && workspace.error && workspace.notice.contains("SSH"));
+    workspace.project = None;
     Ok(())
 }

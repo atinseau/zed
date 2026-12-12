@@ -108,13 +108,58 @@ enum Form {
     Copy,
 }
 
+// Keep the write barrier on the settings object so theme changes, session
+// checkpoints and profile updates all honor the same startup failure.
+struct WorkspaceSettings {
+    values: Settings,
+    readable: bool,
+}
+
+impl std::ops::Deref for WorkspaceSettings {
+    type Target = Settings;
+    fn deref(&self) -> &Settings {
+        &self.values
+    }
+}
+impl std::ops::DerefMut for WorkspaceSettings {
+    fn deref_mut(&mut self) -> &mut Settings {
+        &mut self.values
+    }
+}
+
+impl WorkspaceSettings {
+    fn load() -> Result<Self> {
+        // Path::exists also returns false for access errors and dangling links.
+        match std::fs::symlink_metadata(storage::data().join("settings.json")) {
+            Ok(metadata) => ensure!(metadata.is_file(), "Fichier de réglages non valide"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self {
+            values: Settings::load()?,
+            readable: true,
+        })
+    }
+    fn require_readable(&self) -> Result<()> {
+        ensure!(
+            self.readable,
+            "Réglages illisibles · Restaurez le fichier et relancez Zed pour réactiver SSH et la sauvegarde des réglages"
+        );
+        Ok(())
+    }
+    fn save(&self) -> Result<()> {
+        self.require_readable()?;
+        self.values.save()
+    }
+}
+
 struct Workspace {
     html_items: Vec<html::Item>,
     html_generation: u64,
     menu_open: bool,
     file_menu_open: bool,
     market: market::Market,
-    settings: Settings,
+    settings: WorkspaceSettings,
     project: Option<Project>,
     locals: Vec<String>,
     panel: Panel,
@@ -138,9 +183,12 @@ struct Workspace {
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut notice = String::new();
-        let settings = Settings::load().unwrap_or_else(|e| {
+        let settings = WorkspaceSettings::load().unwrap_or_else(|e| {
             notice = format!("Réglages : {e}");
-            Settings::default()
+            WorkspaceSettings {
+                values: Settings::default(),
+                readable: false,
+            }
         });
         let locals = storage::local_projects().unwrap_or_else(|e| {
             notice = e.to_string();
@@ -321,6 +369,7 @@ impl Workspace {
                 self.dismiss(w, cx);
             }
             Form::Address => {
+                self.settings.require_readable()?;
                 let remote = Remote::parse(&text)?;
                 if !self.settings.servers.contains(&remote) {
                     self.settings.servers.push(remote.clone());
@@ -337,6 +386,7 @@ impl Workspace {
                 }
             }
             Form::Trust(remote, key) => {
+                self.settings.require_readable()?;
                 self.settings.pins.insert(remote.endpoint(), key);
                 self.settings.save()?;
                 self.dismiss(w, cx);
@@ -374,6 +424,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.busy {
+            return;
+        }
+        if matches!(project, Project::Server(_))
+            && let Err(error) = self.settings.require_readable()
+        {
+            self.message(error.to_string(), true, cx);
             return;
         }
         self.busy = true;
@@ -465,6 +521,9 @@ impl Workspace {
         .detach();
     }
     fn remember(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.readable {
+            return;
+        }
         if let Some(Project::Local(name)) = &self.project {
             self.settings.open_tabs = self.tabs.iter().take(12).map(|t| t.path.clone()).collect();
             self.settings.recent = Some((

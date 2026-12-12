@@ -1,5 +1,4 @@
 use super::*;
-const SURFACE: u32 = 0x282c33;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
 const LINE: u32 = 0x1d2026;
@@ -64,6 +63,19 @@ pub(super) fn catalogue_row(title: gpui::Div, detail: String) -> gpui::Div {
                 .text_color(rgb(MUTED))
                 .child(detail),
         )
+}
+
+pub(super) fn form_field(theme: &theme::Theme) -> gpui::Div {
+    // The single-line editor draws its themed text, cursor and selection on a transparent surface.
+    div()
+        .flex_1()
+        .min_w_0()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(BLUE))
+        .bg(theme.colors().editor_background)
+        .capture_any_mouse_down(request_keyboard)
 }
 
 fn file_icon(name: &str) -> gpui::Svg {
@@ -950,18 +962,8 @@ impl Workspace {
         };
         let mut bar = row().gap_2();
         if !matches!(form, Form::Trust(..) | Form::Close(..)) {
-            bar = bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BLUE))
-                    .bg(rgb(SURFACE))
-                    .capture_any_mouse_down(request_keyboard)
-                    .child(self.input.clone()),
-            );
+            use theme::ActiveTheme;
+            bar = bar.child(form_field(cx.theme()).child(self.input.clone()));
         }
         prompt.child(bar.child(button(
             cx,

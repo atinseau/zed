@@ -1,6 +1,12 @@
 use super::*;
 
 pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
+    for name in ["One Light", "One Dark"] {
+        let theme = theme::ThemeRegistry::global(cx).get(name)?;
+        let mut field = view::form_field(&theme);
+        ensure!(field.style().background == Some(theme.colors().editor_background.into()));
+        ensure!(theme.colors().editor_background != theme.colors().editor_foreground);
+    }
     let mut row_height = |width| {
         let title = div().flex().child("Thème").child("Installer");
         view::catalogue_row(title, "v12.34.56  ·  12345678 téléchargements".into())

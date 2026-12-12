@@ -60,6 +60,7 @@ pub(super) struct Item {
     #[serde(skip)]
     origin: Option<Origin>,
     pub label: String,
+    #[cfg(target_env = "sim")]
     pub code: Option<String>,
     pub start: usize,
     pub end: usize,

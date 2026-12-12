@@ -160,7 +160,8 @@ fn unreadable_settings(
     workspace.settings = WorkspaceSettings::default();
     workspace.project = Some(Project::Local("fixture".into()));
     workspace.remember(cx);
-    ensure!(workspace.settings.recent.is_none() && workspace.settings.save().is_err());
+    ensure!(workspace.settings.recent.is_none());
+    ensure!(workspace.settings.change(|_| {}, |_| Ok(())).is_err());
     let remote = Remote::parse("test@example.invalid")?;
     workspace.start(
         Project::Server(remote),

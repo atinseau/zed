@@ -135,10 +135,6 @@ impl WorkspaceSettings {
             }
         }));
     }
-    pub(super) fn save(&self) -> Result<()> {
-        self.require_readable()?;
-        self.writer.ticket().write(|| self.values.save())
-    }
 }
 
 #[derive(Default)]

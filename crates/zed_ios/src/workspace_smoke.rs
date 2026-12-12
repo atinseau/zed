@@ -1,6 +1,18 @@
 use super::*;
 
 pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
+    let mut row_height = |width| {
+        let title = div().flex().child("Thème").child("Installer");
+        view::catalogue_row(title, "v12.34.56  ·  12345678 téléchargements".into())
+            .w(px(width))
+            .into_any_element()
+            .layout_as_root(gpui::AvailableSpace::min_size(), window, cx)
+            .height
+    };
+    ensure!(
+        row_height(160.) > row_height(270.),
+        "Catalogue metadata did not wrap"
+    );
     for width in [180., 320., 390., 650., 900.] {
         let mut start = 0;
         while start < 48 {

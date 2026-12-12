@@ -49,6 +49,23 @@ fn icon(name: &str, tint: u32) -> gpui::Svg {
 fn label(text: impl Into<SharedString>) -> gpui::Div {
     div().min_w_0().flex_1().truncate().child(text.into())
 }
+pub(super) fn catalogue_row(title: gpui::Div, detail: String) -> gpui::Div {
+    div()
+        .pl_3()
+        .pr_1()
+        .pb_2()
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(title.min_h(px(40.)))
+        .child(
+            div()
+                .whitespace_normal()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child(detail),
+        )
+}
+
 fn file_icon(name: &str) -> gpui::Svg {
     match languages::suffix(name) {
         "rs" => icon("file_rust", ORANGE),
@@ -1562,38 +1579,20 @@ impl Workspace {
                 continue;
             }
             let compatible = market::supported(item);
-            let mut cell = row()
-                .pl_3()
-                .pr_1()
-                .gap_1()
-                .h(px(60.))
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(item.manifest.name.clone()))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(if compatible && item.id.as_ref() == "html" {
-                                    "Langage · WebAssembly".to_owned()
-                                } else if compatible {
-                                    format!(
-                                        "v{}  ·  {} téléchargements",
-                                        item.manifest.version, item.download_count
-                                    )
-                                } else {
-                                    "Non compatible avec ce port iOS".to_owned()
-                                }),
-                        ),
-                );
+            let detail = if compatible && item.id.as_ref() == "html" {
+                "Langage · WebAssembly".to_owned()
+            } else if compatible {
+                format!(
+                    "v{}  ·  {} téléchargements",
+                    item.manifest.version, item.download_count
+                )
+            } else {
+                "Non compatible avec ce port iOS".to_owned()
+            };
+            let mut title = row().gap_1().child(label(item.manifest.name.clone()));
             if compatible && !market.pending {
                 let item = item.clone();
-                cell = cell.child(button(
+                title = title.child(button(
                     cx,
                     ("install", index),
                     "download",
@@ -1602,7 +1601,7 @@ impl Workspace {
                     move |workspace, _, cx| workspace.install_extension(item.clone(), cx),
                 ));
             }
-            list = list.child(cell);
+            list = list.child(catalogue_row(title, detail));
         }
         if market.items.len() > market.shown {
             list = list.child(button(

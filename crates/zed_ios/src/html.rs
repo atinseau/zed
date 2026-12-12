@@ -565,8 +565,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<()>> {
-        const SOURCE: &str = "<div><div><pre> 🦀\\n    a</pre></div></div>";
-        const FORMATTED: &str = "<div>\\n  <div>\\n    <pre> 🦀\\n    a</pre>\\n  </div>\\n</div>";
+        const SOURCE: &str = "<div><div><pre> 🦀\n    a</pre></div></div>";
+        const FORMATTED: &str = "<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>";
         let fixture = cx.new(|cx| Workspace::new(window, cx));
         fixture.update(cx, |workspace, cx| {
             workspace.open_document("fixture.html".into(), "<section>".into(), window, cx);

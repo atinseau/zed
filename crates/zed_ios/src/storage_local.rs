@@ -1,0 +1,265 @@
+use super::{Entry, MAX, Operation, Reply, decode, leaf, parent, sorted, valid};
+use anyhow::{Context, Result, ensure};
+use std::{
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
+use uuid::Uuid;
+
+// Darwin's *at calls keep every operation relative to a pinned directory.
+// O_NOFOLLOW_ANY rejects symlinks even in intermediate path components.
+const O_NONBLOCK: c_int = 0x4;
+const O_NOFOLLOW: c_int = 0x100;
+const O_CREAT: c_int = 0x200;
+const O_EXCL: c_int = 0x800;
+const O_DIRECTORY: c_int = 0x100000;
+const O_CLOEXEC: c_int = 0x1000000;
+const O_NOFOLLOW_ANY: c_int = 0x20000000;
+const O_WRONLY: c_int = 1;
+
+#[repr(C)]
+struct DirectoryEntry {
+    inode: u64,
+    offset: u64,
+    length: u16,
+    name_length: u16,
+    kind: u8,
+    name: [c_char; 1024],
+}
+
+unsafe extern "C" {
+    fn openat(directory: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    fn mkdirat(directory: c_int, name: *const c_char, mode: u16) -> c_int;
+    fn unlinkat(directory: c_int, name: *const c_char, flags: c_int) -> c_int;
+    fn renameatx_np(
+        source: c_int,
+        from: *const c_char,
+        destination: c_int,
+        to: *const c_char,
+        flags: u32,
+    ) -> c_int;
+    fn fdopendir(directory: c_int) -> *mut c_void;
+    fn readdir(stream: *mut c_void) -> *const DirectoryEntry;
+    fn closedir(stream: *mut c_void) -> c_int;
+    fn __error() -> *mut c_int;
+}
+
+fn check(status: c_int) -> io::Result<()> {
+    if status < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) struct Directory(File);
+
+impl Directory {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        Ok(Self(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+                .open(path)?,
+        ))
+    }
+
+    fn open_at(&self, path: &CStr, flags: c_int) -> Result<File> {
+        let descriptor = unsafe {
+            openat(
+                self.0.as_raw_fd(),
+                path.as_ptr(),
+                flags | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK,
+                0o600 as c_int,
+            )
+        };
+        check(descriptor)?;
+        // openat returned a new descriptor owned by this caller.
+        Ok(unsafe { File::from_raw_fd(descriptor) })
+    }
+
+    fn directory(&self, path: &str) -> Result<Self> {
+        Ok(Self(self.open_at(&CString::new(path)?, O_DIRECTORY)?))
+    }
+
+    fn document(&self, name: &CStr) -> Result<File> {
+        let file = self.open_at(name, 0)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "Fichier non standard ou lié"
+        );
+        Ok(file)
+    }
+
+    fn read(&self, name: &CStr) -> Result<String> {
+        let mut bytes = Vec::new();
+        self.document(name)?.take(MAX + 1).read_to_end(&mut bytes)?;
+        decode(bytes)
+    }
+
+    fn create(&self, name: &CStr) -> Result<File> {
+        self.open_at(name, O_CREAT | O_EXCL | O_WRONLY)
+    }
+
+    pub(super) fn create_folder(&self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        Ok(check(unsafe {
+            mkdirat(self.0.as_raw_fd(), name.as_ptr(), 0o700)
+        })?)
+    }
+
+    pub(super) fn list(self) -> Result<Vec<Entry>> {
+        let stream = unsafe { fdopendir(self.0.as_raw_fd()) };
+        ensure!(!stream.is_null(), "Lecture du dossier impossible");
+        // fdopendir takes ownership only on success.
+        let _descriptor = self.0.into_raw_fd();
+        let mut entries = Vec::new();
+        loop {
+            let item = unsafe {
+                *__error() = 0;
+                readdir(stream)
+            };
+            if item.is_null() {
+                let error = io::Error::last_os_error();
+                check(unsafe { closedir(stream) })?;
+                if error.raw_os_error() != Some(0) {
+                    return Err(error.into());
+                }
+                return Ok(sorted(entries));
+            }
+            // Darwin dirent records are variable-length and valid until the next call.
+            let (kind, name) = unsafe {
+                (
+                    (*item).kind,
+                    CStr::from_ptr((&raw const (*item).name).cast()),
+                )
+            };
+            let Ok(name) = name.to_str() else { continue };
+            const DT_DIR: u8 = 4;
+            const DT_REG: u8 = 8;
+            if matches!(kind, DT_DIR | DT_REG)
+                && valid(name)
+                && !name.starts_with(".zed-")
+                && name != ".DS_Store"
+            {
+                entries.push(Entry {
+                    name: name.to_owned(),
+                    folder: kind == DT_DIR,
+                });
+            }
+        }
+    }
+
+    fn save(&self, name: &CStr, base: &str, text: &str) -> Result<()> {
+        ensure!(
+            self.read(name)? == base,
+            "Conflit de versions. Enregistrez une copie."
+        );
+        let temporary = CString::new(format!(".zed-{}", Uuid::new_v4()))?;
+        let mut file = self.create(&temporary)?;
+        let descriptor = self.0.as_raw_fd();
+        let result = (|| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            file.set_permissions(self.document(name)?.metadata()?.permissions())?;
+            check(unsafe {
+                renameatx_np(descriptor, temporary.as_ptr(), descriptor, name.as_ptr(), 0)
+            })?;
+            Ok(())
+        })();
+        if result.is_err()
+            && let Err(error) = check(unsafe { unlinkat(descriptor, temporary.as_ptr(), 0) })
+        {
+            eprintln!("Temporary file: {error}");
+        }
+        result
+    }
+
+    pub(super) fn perform(
+        &self,
+        project: &str,
+        path: &str,
+        operation: &Operation,
+    ) -> Result<Reply> {
+        let project = self.directory(project).context("Projet inaccessible")?;
+        if path.is_empty() {
+            ensure!(matches!(operation, Operation::List), "Nom manquant");
+            return Ok(Reply::Entries(project.list()?));
+        }
+        let directory = if parent(path).is_empty() {
+            project
+        } else {
+            project.directory(parent(path))?
+        };
+        let name = CString::new(leaf(path))?;
+        match operation {
+            Operation::List => Ok(Reply::Entries(directory.directory(leaf(path))?.list()?)),
+            Operation::Read => Ok(Reply::Document(directory.read(&name)?)),
+            Operation::NewFile => {
+                directory.create(&name)?;
+                Ok(Reply::Created)
+            }
+            Operation::NewFolder => {
+                directory.create_folder(leaf(path))?;
+                Ok(Reply::Created)
+            }
+            Operation::Copy(text) => {
+                directory.create(&name)?.write_all(text.as_bytes())?;
+                Ok(Reply::Created)
+            }
+            Operation::Save { base, text } => {
+                directory.save(&name, base, text)?;
+                Ok(Reply::Saved)
+            }
+        }
+    }
+}
+
+#[cfg(any(target_env = "sim", test))]
+pub(super) fn check_isolation(root: &Path) -> Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+    let documents = Directory::open(root)?;
+    documents.create_folder("project")?;
+    documents.create_folder("outside")?;
+    let outside = root.join("outside/file");
+    fs::write(&outside, "original")?;
+    let project = documents.directory("project")?;
+    project.create_folder("folder")?;
+    let folder = project.directory("folder")?;
+    let path = root.join("project/folder");
+    fs::rename(&path, root.join("project/moved"))?;
+    symlink(root.join("outside"), &path)?;
+    folder.create(c"new")?;
+    ensure!(!root.join("outside/new").exists());
+    for operation in [
+        Operation::Read,
+        Operation::NewFolder,
+        Operation::NewFile,
+        Operation::Copy("copy".into()),
+        Operation::Save {
+            base: "original".into(),
+            text: "edited".into(),
+        },
+    ] {
+        ensure!(
+            documents
+                .perform("project", "folder/file", &operation)
+                .is_err()
+        );
+    }
+    fs::hard_link(&outside, root.join("project/link"))?;
+    ensure!(
+        documents
+            .perform("project", "link", &Operation::Read)
+            .is_err()
+    );
+    ensure!(fs::read_to_string(outside)? == "original");
+    Ok(())
+}

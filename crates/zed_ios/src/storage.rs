@@ -1,9 +1,11 @@
+#[path = "storage_local.rs"]
+mod local;
 use crate::ssh;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -170,29 +172,9 @@ pub fn sorted(mut entries: Vec<Entry>) -> Vec<Entry> {
     entries.sort_by_cached_key(|e| (!e.folder, e.name.to_lowercase()));
     entries
 }
-pub fn list(dir: &Path) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if valid(&name)
-            && (kind.is_dir() || kind.is_file())
-            && !name.starts_with(".zed-")
-            && name != ".DS_Store"
-        {
-            entries.push(Entry {
-                name,
-                folder: kind.is_dir(),
-            });
-        }
-    }
-    Ok(sorted(entries))
-}
 pub fn local_projects() -> Result<Vec<String>> {
-    Ok(list(&projects())?
+    Ok(local::Directory::open(&projects())?
+        .list()?
         .into_iter()
         .filter(|e| e.folder && !e.name.starts_with('.'))
         .map(|e| e.name)
@@ -203,32 +185,15 @@ pub fn new_project(name: &str) -> Result<()> {
         valid(name) && !name.starts_with('.'),
         "Nom de projet non valide"
     );
-    fs::create_dir(projects().join(name)).context("Projet existant ou dossier inaccessible")
-}
-pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
-    validate(rel)?;
-    let mut path = root.to_path_buf();
-    ensure!(!path.is_symlink(), "Lien symbolique refusé");
-    for name in rel.split('/').filter(|s| !s.is_empty()) {
-        path.push(name);
-        ensure!(!path.is_symlink(), "Lien symbolique refusé");
-    }
-    Ok(path)
+    local::Directory::open(&projects())?
+        .create_folder(name)
+        .context("Projet existant ou dossier inaccessible")
 }
 pub fn decode(bytes: Vec<u8>) -> Result<String> {
     ensure!(bytes.len() as u64 <= MAX, "Limite de 2 Mio");
     ensure!(!bytes.contains(&0), "Fichier binaire");
     String::from_utf8(bytes).context("Fichier non UTF-8")
 }
-pub fn read(path: &Path) -> Result<String> {
-    ensure!(path.is_file(), "Fichier introuvable");
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX + 1)
-        .read_to_end(&mut bytes)?;
-    decode(bytes)
-}
-
 #[derive(Clone)]
 pub enum Operation {
     List,
@@ -255,33 +220,18 @@ pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>
         Project::Server(server) => ssh::perform(server, rel, op, pin),
         Project::Local(name) => {
             ensure!(valid(name), "Projet non valide");
-            let path = resolve(&projects().join(name), rel)?;
-            match op {
-                Operation::List => Ok(Reply::Entries(list(&path)?)),
-                Operation::Read => Ok(Reply::Document(read(&path)?)),
-                Operation::NewFile => {
-                    fs::File::create_new(path)?;
-                    Ok(Reply::Created)
-                }
-                Operation::Copy(text) => {
-                    fs::File::create_new(path)?.write_all(text.as_bytes())?;
-                    Ok(Reply::Created)
-                }
-                Operation::NewFolder => {
-                    fs::create_dir(path)?;
-                    Ok(Reply::Created)
-                }
-                Operation::Save { base, text } => {
-                    ensure!(
-                        &read(&path)? == base,
-                        "Conflit de versions. Enregistrez une copie."
-                    );
-                    atomic(&path, text.as_bytes())?;
-                    Ok(Reply::Saved)
-                }
-            }
+            local::Directory::open(&projects())?.perform(name, rel, op)
         }
     }
+}
+
+#[cfg(any(target_env = "sim", test))]
+pub(crate) fn check_regressions() -> Result<()> {
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    fs::create_dir(&root)?;
+    let result = local::check_isolation(&root);
+    fs::remove_dir_all(&root)?;
+    result
 }
 
 #[derive(Deserialize)]

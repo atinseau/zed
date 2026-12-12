@@ -75,11 +75,12 @@ fn check_documents(
     workspace.tabs[1].dirty = true;
     workspace.close(1, window, cx);
     workspace.tabs.swap(0, 1);
-    workspace.apply(window, cx)?;
+    workspace.discard(window, cx);
     ensure!(
         workspace.tabs.len() == 1 && workspace.tabs[0].editor == first && workspace.tabs[0].dirty
     );
     overlapping_save(workspace, window, cx)?;
+    close_dirty_tab(workspace, window, cx)?;
     line_endings(workspace, window, cx)?;
     unreadable_settings(workspace, window, cx)?;
     failed_profile_write(workspace, window, cx)?;
@@ -148,12 +149,59 @@ fn overlapping_save(
     ensure!(workspace.busy && workspace.error && workspace.notice.contains("Réessayez"));
     workspace.open_document("other.txt".into(), String::new(), window, cx);
     workspace.busy = false;
-    workspace.saved(&editor, snapshot, "unsaved".into(), cx);
+    workspace.saved(
+        PendingSave {
+            editor: editor.clone(),
+            snapshot,
+            close: true,
+        },
+        "unsaved".into(),
+        window,
+        cx,
+    );
     ensure!(workspace.tabs[0].dirty && workspace.tabs[0].base == "unsaved");
     ensure!(workspace.error && workspace.notice.contains("a.txt"));
     ensure!(workspace.tabs[1].base.is_empty());
     editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
     ensure!(!workspace.tabs[0].buffer.read(cx).is_dirty());
+    Ok(())
+}
+
+fn close_dirty_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.open_document("draft".into(), "mixed\r\nlines\n".into(), window, cx);
+    let index = workspace.active;
+    let editor = workspace.tabs[index].editor.clone();
+    editor.update(cx, |editor, cx| {
+        editor.replace_text_in_range(None, "!", window, cx)
+    });
+    workspace.tabs[index].dirty = true;
+    workspace.activate(0, window, cx);
+    workspace.close(index, window, cx);
+    ensure!(workspace.active == index && matches!(workspace.form, Some(Form::Close(..))));
+    workspace.dismiss(window, cx);
+    ensure!(workspace.tabs[index].dirty);
+    workspace.close(index, window, cx);
+    workspace.save_and_close(window, cx);
+    ensure!(workspace.error && workspace.notice.contains("mixtes"));
+    ensure!(workspace.tabs[index].dirty && workspace.tabs[index].editor == editor);
+    let snapshot = workspace.tabs[index].buffer.read(cx).text_snapshot();
+    let text = editor.read(cx).text(cx);
+    workspace.activate(0, window, cx);
+    workspace.saved(
+        PendingSave {
+            editor: editor.clone(),
+            snapshot,
+            close: true,
+        },
+        text,
+        window,
+        cx,
+    );
+    ensure!(workspace.active == 0 && workspace.tabs.iter().all(|tab| tab.editor != editor));
     Ok(())
 }
 
@@ -201,6 +249,7 @@ fn unreadable_settings(
         Project::Server(remote),
         String::new(),
         Operation::List,
+        None,
         window,
         cx,
     );

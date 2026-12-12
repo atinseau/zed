@@ -42,6 +42,12 @@ actions!(
     ]
 );
 
+struct PendingSave {
+    editor: Entity<Editor>,
+    snapshot: language::TextBufferSnapshot,
+    close: bool,
+}
+
 struct Document {
     language: Option<std::sync::Arc<language::Language>>,
     path: String,
@@ -112,7 +118,7 @@ enum Form {
     Address,
     Find,
     Trust(Remote, String),
-    Discard(Entity<Editor>, String),
+    Close(Entity<Editor>, String),
     Copy,
 }
 
@@ -293,7 +299,7 @@ impl Workspace {
             Form::Project => "Nom du projet",
             Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
             Form::Folder => "Nom du dossier",
-            Form::Trust(..) | Form::Discard(..) => "",
+            Form::Trust(..) | Form::Close(..) => "",
         };
         self.input = cx.new(|cx| {
             let mut field = Editor::single_line(window, cx);
@@ -304,7 +310,7 @@ impl Workspace {
             field
         });
         self.input_events = None;
-        if !matches!(form, Form::Trust(..) | Form::Discard(..)) {
+        if !matches!(form, Form::Trust(..) | Form::Close(..)) {
             self.input_events = Some(cx.subscribe_in(
                 &self.input,
                 window,
@@ -452,13 +458,7 @@ impl Workspace {
                 self.dismiss(window, cx);
                 self.open_project(Project::Server(remote), window, cx);
             }
-            Form::Discard(editor, _) => {
-                self.dismiss(window, cx);
-                if let Some(index) = self.tabs.iter().position(|tab| tab.editor == editor) {
-                    self.tabs[index].dirty = false;
-                    self.close(index, window, cx);
-                }
-            }
+            Form::Close(..) => self.save_and_close(window, cx),
             Form::Trust(remote, key) => {
                 self.settings.require_readable()?;
                 self.settings.change(
@@ -473,6 +473,33 @@ impl Workspace {
         }
         Ok(())
     }
+    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Form::Close(editor, _)) = self.form.clone() else {
+            return;
+        };
+        self.dismiss(window, cx);
+        if let Some(index) = self.tabs.iter().position(|tab| tab.editor == editor) {
+            if index != self.active {
+                self.activate(index, window, cx);
+            }
+            self.save_document(true, window, cx);
+        }
+    }
+
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(Form::Close(editor, _)) = self.form.clone() else {
+            return;
+        };
+        self.dismiss(window, cx);
+        if let Some(index) = self.tabs.iter().position(|tab| tab.editor == editor) {
+            self.tabs[index].dirty = false;
+            self.close(index, window, cx);
+        }
+    }
+
     fn can_switch(&self) -> Result<()> {
         ensure!(!self.busy, "Transfert en cours");
         ensure!(
@@ -490,6 +517,7 @@ impl Workspace {
             project.for_open(),
             String::new(),
             Operation::List,
+            None,
             window,
             cx,
         );
@@ -502,7 +530,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(project) = self.project.clone() {
-            self.start(project, path, operation, window, cx);
+            self.start(project, path, operation, None, window, cx);
         }
     }
     fn start(
@@ -510,6 +538,7 @@ impl Workspace {
         project: Project,
         path: String,
         operation: Operation,
+        saving: Option<PendingSave>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -535,13 +564,6 @@ impl Workspace {
             cx,
         );
         let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
-        let saving = if matches!(operation, Operation::Save { .. }) {
-            self.tabs
-                .get(self.active)
-                .map(|tab| (tab.editor.clone(), tab.buffer.read(cx).text_snapshot()))
-        } else {
-            None
-        };
         let request = (project.clone(), path.clone(), operation.clone());
         let job = cx.background_spawn(async move {
             let pin = match (&request.0, settings) {
@@ -583,9 +605,9 @@ impl Workspace {
                     Ok(Reply::Created) => this.created(path, operation, window, cx),
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
-                            && let Some((editor, snapshot)) = saving
+                            && let Some(saving) = saving
                         {
-                            this.saved(&editor, snapshot, text, cx);
+                            this.saved(saving, text, window, cx);
                         }
                     }
                     Err(error) => this.message(format!("{error:#}"), true, cx),
@@ -678,8 +700,13 @@ impl Workspace {
             return;
         }
         if self.tabs[index].dirty {
+            if index != self.active {
+                self.activate(index, window, cx);
+            }
+            window.blur(cx);
+            window.dismiss_virtual_keyboard();
             self.present(
-                Form::Discard(
+                Form::Close(
                     self.tabs[index].editor.clone(),
                     self.tabs[index].path.clone(),
                 ),
@@ -803,12 +830,23 @@ impl Workspace {
     }
     fn saved(
         &mut self,
-        editor: &Entity<Editor>,
-        snapshot: language::TextBufferSnapshot,
+        saving: PendingSave,
         text: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.editor == *editor) {
+        let PendingSave {
+            editor,
+            snapshot,
+            close,
+        } = saving;
+        if let Some((index, tab)) = self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .find(|(_, tab)| tab.editor == editor)
+        {
+            let unchanged = tab.buffer.read(cx).text_snapshot().version() == snapshot.version();
             tab.base = text;
             // Mark only the version sent to storage. Later edits must stay dirty.
             tab.buffer.update(cx, |buffer, cx| {
@@ -822,9 +860,16 @@ impl Workspace {
             };
             let dirty = tab.dirty;
             self.message(notice, dirty, cx);
+            if close && unchanged && !dirty {
+                self.close(index, window, cx);
+            }
         }
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_document(false, window, cx);
+    }
+
+    fn save_document(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.html_format_pending() {
             self.message("Formatage en cours. Réessayez ensuite.", true, cx);
             return;
@@ -844,7 +889,23 @@ impl Workspace {
                 Err(error) => return self.message(error.to_string(), true, cx),
             };
             let base = tab.base.clone();
-            self.execute(path, Operation::Save { base, text }, window, cx);
+            let Some(project) = self.project.clone() else {
+                self.message("Projet indisponible", true, cx);
+                return;
+            };
+            let saving = PendingSave {
+                editor: tab.editor.clone(),
+                snapshot: tab.buffer.read(cx).text_snapshot(),
+                close,
+            };
+            self.start(
+                project,
+                path,
+                Operation::Save { base, text },
+                Some(saving),
+                window,
+                cx,
+            );
         }
     }
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {

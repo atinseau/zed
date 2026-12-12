@@ -791,12 +791,46 @@ impl Workspace {
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
-            Form::Discard(_, path) => {
-                prompt = prompt.child(format!(
-                    "Fermer {} sans enregistrer les modifications ?",
-                    leaf(path)
-                ));
-                "Abandonner les modifications"
+            Form::Close(_, path) => {
+                return prompt
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(SELECT))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .child(format!("Fermer {} ?", leaf(path))),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(button(
+                                cx,
+                                "save-close",
+                                "download",
+                                "Enregistrer et fermer",
+                                BLUE,
+                                |workspace, window, cx| workspace.save_and_close(window, cx),
+                            ))
+                            .child(button(
+                                cx,
+                                "cancel-close",
+                                "",
+                                "Annuler",
+                                TEXT,
+                                |workspace, window, cx| workspace.dismiss(window, cx),
+                            ))
+                            .child(button(
+                                cx,
+                                "discard",
+                                "trash",
+                                "Abandonner",
+                                0xffb3ae,
+                                |workspace, window, cx| workspace.discard(window, cx),
+                            )),
+                    );
             }
             Form::Trust(remote, key) => {
                 prompt = prompt
@@ -824,7 +858,7 @@ impl Workspace {
             _ => "Créer",
         };
         let mut bar = row().gap_2();
-        if !matches!(form, Form::Trust(..) | Form::Discard(..)) {
+        if !matches!(form, Form::Trust(..) | Form::Close(..)) {
             bar = bar.child(
                 div()
                     .flex_1()
@@ -922,10 +956,11 @@ impl Render for Workspace {
         let wide = Self::wide(window);
         #[cfg(target_env = "sim")]
         let wide = wide && !self.touch_test;
+        let closing = matches!(self.form, Some(Form::Close(..)));
         let show_panel = if wide {
             self.sidebar
         } else {
-            self.compact_panel || self.tabs.is_empty()
+            !closing && (self.compact_panel || self.tabs.is_empty())
         };
         let rail = (safe.left.max(safe.right) >= px(70.)) && height >= px(425.);
         let top_nav = !rail && safe.top >= px(64.) && width >= px(535.);
@@ -1078,10 +1113,10 @@ impl Render for Workspace {
             );
         }
         let mut center = div().flex().flex_1().min_h_0();
-        if self.form.is_none() && show_panel {
+        if (self.form.is_none() || closing) && show_panel {
             center = center.child(self.panel_view(wide, cx));
         }
-        if self.form.is_none() && (wide || !show_panel) {
+        if (self.form.is_none() || closing) && (wide || !show_panel) {
             center = center.child(self.editor_view(
                 width
                     - if wide && show_panel {
@@ -1103,7 +1138,7 @@ impl Render for Workspace {
         if !rail && !top_nav && self.menu_open {
             surface = surface.child(self.navigation(None, show_panel, false, cx));
         }
-        if let Some(form) = &self.form {
+        if !closing && let Some(form) = &self.form {
             surface = surface.child(self.form_view(form, cx));
         }
         if !self.notice.is_empty() && !inline_notice {
@@ -1117,7 +1152,7 @@ impl Render for Workspace {
                     .child(self.notice.clone()),
             );
         }
-        if self.form.is_none() {
+        if self.form.is_none() || closing {
             surface = surface.child(center);
         }
 
@@ -1181,7 +1216,7 @@ impl Render for Workspace {
                         }
                     }
                     if workspace.form.is_some()
-                        && !matches!(workspace.form, Some(Form::Discard(..) | Form::Trust(..)))
+                        && !matches!(workspace.form, Some(Form::Close(..) | Form::Trust(..)))
                     {
                         match event.keystroke.key.as_str() {
                             "enter" => {
@@ -1207,6 +1242,30 @@ impl Render for Workspace {
                 self.navigation(Some(safe.right), show_panel, height < px(470.), cx)
             } else {
                 div().w(safe.right).flex_none()
+            })
+            .when_some(self.form.as_ref().filter(|_| closing), |root, form| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_end()
+                        .pb(safe.bottom.max(keyboard) + px(8.))
+                        .pl(safe.left)
+                        .pr(safe.right)
+                        .child(
+                            div()
+                                .id("close-dialog")
+                                .occlude()
+                                .w((width - px(16.)).min(px(440.)))
+                                .max_h((height - px(16.)).max(px(44.)))
+                                .overflow_y_scroll()
+                                .child(self.form_view(form, cx)),
+                        ),
+                )
             })
             .when(self.file_menu_open, |root| {
                 root.child(

@@ -63,6 +63,8 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
         assert_eq!(editor.text(cx), format!("{marker}{text}"));
     });
     eprintln!("ZED_IOS_EDIT_UNDO_OK");
+    market::check_fixtures(cx)?;
+    html::check_edits(window, cx)?;
     let name = format!("Local-{}", uuid::Uuid::new_v4());
     storage::new_project(&name)?;
     ensure!(storage::new_project(&name).is_err());
@@ -106,48 +108,130 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
     Ok(())
 }
 
-pub(super) fn market_test(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    use theme::ActiveTheme;
+pub(super) fn market_test(window: &mut Window, cx: &mut Context<Workspace>) {
     let Ok(stage) = std::env::var("ZED_IOS_MARKET_CHECK") else {
         return;
     };
-    if stage == "verify" {
-        let result = (|| -> Result<()> {
-            for id in ["catppuccin", "tokyo-night"] {
-                let extension = this
-                    .market
-                    .installed
-                    .get(id)
-                    .context("Extension non restaurée")?;
-                for name in &extension.variants {
-                    theme::ThemeRegistry::global(cx).get(name)?;
-                }
-                eprintln!(
-                    "RESTORED {} {} · {} variants",
-                    id,
-                    extension.version,
-                    extension.variants.len()
-                );
-            }
-            ensure!(
-                cx.theme().name.as_ref() == "Tokyo Night",
-                "Thème non restauré"
-            );
-            check_html(this)?;
-            eprintln!("ZED_MARKET_RESTART_OK");
-            Ok(())
-        })();
-        if let Err(error) = result {
+    cx.spawn_in(window, async move |view, cx| {
+        if let Err(error) = run_market_test(&stage, &view, cx).await {
             eprintln!("MARKET_FAILED {error:#}");
         }
-        return;
+    })
+    .detach();
+}
+
+async fn wait_for_market(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..800 {
+        let ready = view.read_with(cx, |workspace, _| -> Result<bool> {
+            if workspace.busy || workspace.market.pending {
+                return Ok(false);
+            }
+            ensure!(
+                workspace.market.status.is_empty(),
+                "{}",
+                workspace.market.status
+            );
+            Ok(true)
+        })??;
+        if ready {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(125))
+            .await;
     }
-    if stage == "remove-test" {
-        let result = (|| -> Result<()> {
+    anyhow::bail!("Délai dépassé")
+}
+
+async fn install(
+    view: &gpui::WeakEntity<Workspace>,
+    id: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update(cx, |workspace, cx| -> Result<()> {
+        let item = workspace
+            .market
+            .items
+            .iter()
+            .find(|item| item.id.as_ref() == id)
+            .with_context(|| format!("{id} absent du catalogue"))?
+            .clone();
+        ensure!(market::supported(&item));
+        if !workspace.market.installed.contains_key(id) {
+            workspace.install_extension(item, cx);
+        }
+        Ok(())
+    })??;
+    wait_for_market(view, cx).await?;
+    view.read_with(cx, |workspace, _| {
+        let extension = workspace
+            .market
+            .installed
+            .get(id)
+            .context("Extension manquante")?;
+        eprintln!(
+            "INSTALLED {} {} · {} variants",
+            id,
+            extension.version,
+            extension.variants.len()
+        );
+        Ok(())
+    })?
+}
+
+async fn run_market_test(
+    stage: &str,
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use theme::ActiveTheme;
+    wait_for_market(view, cx).await?;
+    match stage {
+        "verify" => {
+            view.read_with(cx, |workspace, cx| {
+                for id in ["catppuccin", "tokyo-night"] {
+                    let extension = workspace
+                        .market
+                        .installed
+                        .get(id)
+                        .context("Extension non restaurée")?;
+                    for name in &extension.variants {
+                        theme::ThemeRegistry::global(cx).get(name)?;
+                    }
+                    eprintln!(
+                        "RESTORED {} {} · {} variants",
+                        id,
+                        extension.version,
+                        extension.variants.len()
+                    );
+                }
+                ensure!(
+                    cx.theme().name.as_ref() == "Tokyo Night",
+                    "Thème non restauré"
+                );
+                check_html(workspace)
+            })??;
+            eprintln!("ZED_MARKET_RESTART_OK");
+        }
+        "remove-test" => {
             for id in ["html", "tokyo-night", "catppuccin"] {
-                if let Some(extension) = this.market.installed.get(id) {
-                    let names = extension.variants.clone();
-                    this.remove_extension(id, cx)?;
+                let names = view.update(cx, |workspace, cx| -> Result<_> {
+                    let names = workspace
+                        .market
+                        .installed
+                        .get(id)
+                        .context("Extension absente")?
+                        .variants
+                        .clone();
+                    workspace.remove_extension(id, cx)?;
+                    Ok(names)
+                })??;
+                wait_for_market(view, cx).await?;
+                view.read_with(cx, |workspace, cx| -> Result<()> {
+                    ensure!(!workspace.market.installed.contains_key(id));
                     ensure!(
                         names
                             .iter()
@@ -157,120 +241,55 @@ pub(super) fn market_test(this: &mut Workspace, window: &mut Window, cx: &mut Co
                         !storage::data()
                             .join("extensions")
                             .join(format!("{id}.tgz"))
-                            .exists()
+                            .try_exists()?
                     );
-                }
-            }
-            ensure!(cx.theme().name.as_ref() == "One Dark");
-            ensure!(this.market.html.is_none());
-            eprintln!("ZED_MARKET_REMOVE_OK");
-            Ok(())
-        })();
-        if let Err(error) = result {
-            eprintln!("MARKET_FAILED {error:#}");
-        }
-        return;
-    }
-    if stage == "view" {
-        this.toggle(Panel::Extensions, window, cx);
-        this.market.expanded = Some("tokyo-night".to_owned());
-        return;
-    }
-    let only_html = stage == "html-only";
-    if stage != "install" && !only_html {
-        return;
-    }
-    if only_html {
-        this.refresh_extensions("html".into(), cx);
-    } else {
-        this.toggle(Panel::Extensions, window, cx);
-    }
-    cx.spawn(async move |view, cx| {
-        let result = async {
-            let mut step = if only_html { 3 } else { 0 };
-            for _ in 0..800 {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(125))
-                    .await;
-                let done = view.update(cx, |this, cx| -> Result<bool> {
-                    if this.market.pending {
-                        return Ok(false);
-                    }
-                    ensure!(this.market.status.is_empty(), "{}", this.market.status);
-                    match step {
-                        0 | 1 => {
-                            if step == 0 {
-                                eprintln!("ZED_MARKET_CATALOG_OK {}", this.market.items.len());
-                            }
-                            let id = ["catppuccin", "tokyo-night"][step];
-                            let item = this
-                                .market
-                                .items
-                                .iter()
-                                .find(|item| item.id.as_ref() == id)
-                                .context("Extension absente du catalogue")?
-                                .clone();
-                            ensure!(market::supported(&item));
-                            if !this.market.installed.contains_key(id) {
-                                this.install_extension(item, cx);
-                            }
-                        }
-                        2 => {
-                            for (id, name) in [
-                                ("catppuccin", "Catppuccin Mocha"),
-                                ("tokyo-night", "Tokyo Night"),
-                            ] {
-                                let extension = this
-                                    .market
-                                    .installed
-                                    .get(id)
-                                    .context("Extension manquante")?;
-                                eprintln!(
-                                    "INSTALLED {} {} · {} variants",
-                                    id,
-                                    extension.version,
-                                    extension.variants.len()
-                                );
-                                this.choose_theme(name, cx)?;
-                                ensure!(cx.theme().name.as_ref() == name);
-                                eprintln!("ACTIVE {name}");
-                            }
-                            this.refresh_extensions("html".into(), cx);
-                        }
-                        3 => {
-                            let html = this
-                                .market
-                                .items
-                                .iter()
-                                .find(|item| item.id.as_ref() == "html")
-                                .context("HTML absent")?
-                                .clone();
-                            ensure!(market::supported(&html));
-                            if !this.market.installed.contains_key("html") {
-                                this.install_extension(html, cx);
-                            }
-                        }
-                        _ => {
-                            check_html(this)?;
-                            eprintln!("ZED_MARKET_INSTALL_OK");
-                            return Ok(true);
-                        }
-                    }
-                    step += 1;
-                    Ok(false)
+                    Ok(())
                 })??;
-                if done {
-                    return Ok::<_, anyhow::Error>(());
+            }
+            view.read_with(cx, |workspace, cx| -> Result<()> {
+                ensure!(cx.theme().name.as_ref() == "One Dark");
+                ensure!(workspace.market.html.is_none());
+                Ok(())
+            })??;
+            eprintln!("ZED_MARKET_REMOVE_OK");
+        }
+        "install" | "html-only" => {
+            if stage == "install" {
+                view.update_in(cx, |workspace, window, cx| {
+                    workspace.toggle(Panel::Extensions, window, cx)
+                })?;
+                wait_for_market(view, cx).await?;
+                let count = view.read_with(cx, |workspace, _| workspace.market.items.len())?;
+                eprintln!("ZED_MARKET_CATALOG_OK {count}");
+                for id in ["catppuccin", "tokyo-night"] {
+                    install(view, id, cx).await?;
+                }
+                for name in ["Catppuccin Mocha", "Tokyo Night"] {
+                    view.update(cx, |workspace, cx| workspace.choose_theme(name, cx))??;
+                    wait_for_market(view, cx).await?;
+                    ensure!(view.read_with(cx, |_, cx| cx.theme().name.as_ref() == name)?);
+                    eprintln!("ACTIVE {name}");
                 }
             }
-            anyhow::bail!("Délai dépassé")
+            view.update(cx, |workspace, cx| {
+                workspace.refresh_extensions("html".into(), cx)
+            })?;
+            wait_for_market(view, cx).await?;
+            install(view, "html", cx).await?;
+            view.read_with(cx, |workspace, _| check_html(workspace))??;
+            let test = view.update_in(cx, |workspace, window, cx| {
+                workspace.check_html_workspace(window, cx)
+            })?;
+            test.await?;
+            eprintln!("ZED_MARKET_INSTALL_OK");
         }
-        .await;
-        if let Err(error) = result {
-            eprintln!("MARKET_FAILED {error:#}");
-        }
-    })
-    .detach();
+        "view" => view.update_in(cx, |workspace, window, cx| {
+            workspace.toggle(Panel::Extensions, window, cx);
+            workspace.market.expanded = Some("tokyo-night".to_owned());
+        })?,
+        _ => anyhow::bail!("Étape inconnue"),
+    }
+    Ok(())
 }
 
 fn check_html(this: &Workspace) -> Result<()> {
@@ -300,7 +319,7 @@ fn check_html(this: &Workspace) -> Result<()> {
     ensure!(
         issues
             .iter()
-            .any(|item| item.label.contains("duplicate-attribute"))
+            .any(|item| item.code.as_deref() == Some("duplicate-attribute"))
     );
     ensure!(issues.iter().any(|item| item.label.contains("non fermée")));
     ensure!(

@@ -682,6 +682,15 @@ impl Workspace {
         self.html_command(operation, window, cx);
         ensure!(self.html_progress().is_some());
         ensure!(self.html_format_pending() == (operation == "format"));
+        if operation == "format" {
+            self.save(window, cx);
+            ensure!(!self.busy && self.error && self.notice.contains("Formatage"));
+            self.present(Form::Copy, window, cx);
+            self.input
+                .update(cx, |field, cx| field.set_text("copy.html", window, cx));
+            ensure!(self.apply(window, cx).is_err() && matches!(self.form, Some(Form::Copy)));
+            self.dismiss(window, cx);
+        }
         self.market.service.running = false;
         let job = self
             .market

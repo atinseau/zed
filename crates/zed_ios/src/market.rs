@@ -27,7 +27,6 @@ pub(super) struct Market {
     pub status: String,
     pub warnings: BTreeMap<String, String>,
     pub pending: bool,
-    restoring: bool,
     queued_search: Option<String>,
     pub expanded: Option<String>,
     pub shown: usize,
@@ -366,7 +365,6 @@ impl Market {
     pub(super) fn restore(&mut self, cx: &mut Context<Workspace>) -> Result<()> {
         ensure!(!self.pending, "Opération en cours");
         self.pending = true;
-        self.restoring = true;
         self.status = "Restauration des extensions…".into();
         let scan = cx.background_spawn(async { scan_cache(&directory()) });
         cx.spawn(async move |view, cx| {
@@ -427,7 +425,6 @@ impl Market {
             }
             .await;
             if let Err(error) = view.update(cx, |workspace, cx| {
-                workspace.market.restoring = false;
                 workspace.market.status.clear();
                 match result {
                     Ok(saved) => {
@@ -688,9 +685,6 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn choose_theme(&mut self, name: &str, cx: &mut Context<Self>) -> Result<()> {
-        if self.market.restoring && self.settings.editor_theme.as_deref() == Some(name) {
-            return Ok(());
-        }
         ensure!(
             !self.market.pending,
             "Opération en cours. Réessayez ensuite."

@@ -393,6 +393,10 @@ impl Workspace {
                     !self.tabs.iter().any(|tab| tab.path == path),
                     "Fichier déjà ouvert"
                 );
+                ensure!(
+                    !matches!(form, Form::Copy) || !self.html_format_pending(),
+                    "Formatage en cours. Réessayez ensuite."
+                );
                 let operation = if matches!(form, Form::Folder) {
                     Operation::NewFolder
                 } else if matches!(form, Form::Copy) {
@@ -811,6 +815,10 @@ impl Workspace {
         }
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.html_format_pending() {
+            self.message("Formatage en cours. Réessayez ensuite.", true, cx);
+            return;
+        }
         if self.busy {
             self.message(
                 "Transfert en cours · Réessayez d’enregistrer ensuite",
@@ -980,11 +988,6 @@ pub fn run() -> Result<()> {
                     if let Err(error) = this.market.restore(cx) {
                         this.message(format!("Extensions · {error}"), true, cx);
                     }
-                    if let Some(name) = this.settings.editor_theme.clone()
-                        && let Err(error) = this.choose_theme(&name, cx)
-                    {
-                        this.message(format!("Thème · {error}"), true, cx);
-                    }
                     #[cfg(target_env = "sim")]
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {
                         if let Err(error) = smoke::check(window, cx)
@@ -998,7 +1001,7 @@ pub fn run() -> Result<()> {
                     this.refresh_projects(cx);
                     this.restore(window, cx);
                     #[cfg(target_env = "sim")]
-                    smoke::market_test(this, window, cx);
+                    smoke::market_test(window, cx);
                     if let Err(error) = ssh::public_key().and_then(|public_key| {
                         storage::atomic(
                             &storage::data().join("id_ed25519.pub"),

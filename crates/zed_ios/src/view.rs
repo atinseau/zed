@@ -561,6 +561,16 @@ impl Workspace {
             ));
         }
         let mut content = if tiny { body } else { body.child(tabs) };
+        if let Some(progress) = self.html_progress() {
+            content = content.child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .text_color(rgb(BLUE))
+                    .child(progress),
+            );
+        }
         if is_html && !self.html_items.is_empty() {
             let first =
                 window.use_keyed_state(("html-page", self.html_generation as usize), cx, |_, _| {
@@ -1300,20 +1310,23 @@ impl Workspace {
                 .pr_1()
                 .gap_1()
                 .child(label(active.clone()).text_color(rgb(BLUE)))
-                .when(active.as_ref() != "One Dark", |element| {
-                    element.child(button(
-                        cx,
-                        "default-theme",
-                        "undo",
-                        "One Dark",
-                        MUTED,
-                        |workspace, _, cx| {
-                            if let Err(error) = workspace.choose_theme("One Dark", cx) {
-                                workspace.message(error.to_string(), true, cx);
-                            }
-                        },
-                    ))
-                }),
+                .when(
+                    !market.pending && active.as_ref() != "One Dark",
+                    |element| {
+                        element.child(button(
+                            cx,
+                            "default-theme",
+                            "undo",
+                            "One Dark",
+                            MUTED,
+                            |workspace, _, cx| {
+                                if let Err(error) = workspace.choose_theme("One Dark", cx) {
+                                    workspace.message(error.to_string(), true, cx);
+                                }
+                            },
+                        ))
+                    },
+                ),
         );
         if !market.status.is_empty() {
             list = list.child(
@@ -1324,6 +1337,30 @@ impl Workspace {
                     .text_color(rgb(if market.pending { BLUE } else { ORANGE }))
                     .child(market.status.clone()),
             );
+        }
+        for warning in market.warnings.values() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(13.))
+                    .text_color(rgb(ORANGE))
+                    .child(warning.clone()),
+            );
+        }
+        if !market.warnings.is_empty() && !market.pending {
+            list = list.child(button(
+                cx,
+                "retry-extensions",
+                "refresh_title",
+                "Réessayer",
+                BLUE,
+                |workspace, _, cx| {
+                    if let Err(error) = workspace.retry_extensions(cx) {
+                        workspace.message(error.to_string(), true, cx);
+                    }
+                },
+            ));
         }
         if !market.installed.is_empty() {
             list = list.child(heading(format!("Installées · {}", market.installed.len())));
@@ -1373,11 +1410,14 @@ impl Workspace {
                                 element.bg(rgb(SELECT)).child(icon("check", GREEN))
                             })
                             .child(label(name.clone()).text_size(px(13.)))
-                            .on_click(cx.listener(move |workspace, _, _, cx| {
-                                if let Err(error) = workspace.choose_theme(&name, cx) {
-                                    workspace.message(error.to_string(), true, cx);
-                                }
-                            })),
+                            .when(market.pending, |row| row.text_color(rgb(MUTED)))
+                            .when(!market.pending, |row| {
+                                row.on_click(cx.listener(move |workspace, _, _, cx| {
+                                    if let Err(error) = workspace.choose_theme(&name, cx) {
+                                        workspace.message(error.to_string(), true, cx);
+                                    }
+                                }))
+                            }),
                     );
                 }
                 if id == "html" {
@@ -1389,6 +1429,9 @@ impl Workspace {
                             .text_size(px(12.))
                             .child("HTML actif · WebAssembly · Service local"),
                     );
+                }
+                if market.pending {
+                    continue;
                 }
                 let name = id.clone();
                 list = list.child(button(
@@ -1455,14 +1498,14 @@ impl Workspace {
                                 }),
                         ),
                 );
-            if compatible {
+            if compatible && !market.pending {
                 let item = item.clone();
                 cell = cell.child(button(
                     cx,
                     ("install", index),
                     "download",
                     "Installer",
-                    if market.pending { MUTED } else { BLUE },
+                    BLUE,
                     move |workspace, _, cx| workspace.install_extension(item.clone(), cx),
                 ));
             }

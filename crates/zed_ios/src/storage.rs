@@ -229,6 +229,7 @@ pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>
 
 #[cfg(any(target_env = "sim", test))]
 pub(crate) fn check_regressions() -> Result<()> {
+    ssh::regressions::check()?;
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
     fs::create_dir(&root)?;
     let result = local::check_isolation(&root);

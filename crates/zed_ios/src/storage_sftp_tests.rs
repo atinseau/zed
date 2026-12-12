@@ -1,0 +1,149 @@
+use super::*;
+use russh_sftp::protocol::{
+    Attrs, Data, File, Handle, Name, SftpHandle, SftpString, Status, StatusCode,
+};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Files {
+    files: BTreeMap<Vec<u8>, Vec<u8>>,
+    interrupted: bool,
+}
+
+impl russh_sftp::server::Handler for Files {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
+        Ok(Name {
+            id,
+            files: vec![File::dummy(path)],
+        })
+    }
+    async fn open(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        flags: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        if flags.contains(OpenFlags::CREATE) {
+            if !flags.contains(OpenFlags::EXCLUDE) || self.files.contains_key(path.as_bytes()) {
+                return Err(StatusCode::Failure);
+            }
+            self.files.insert(path.as_bytes().to_vec(), Vec::new());
+        }
+        Ok(Handle {
+            id,
+            handle: path.as_bytes().into(),
+        })
+    }
+    async fn close(&mut self, _: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Err(StatusCode::Ok)
+    }
+    async fn write(
+        &mut self,
+        _: u32,
+        handle: SftpHandle,
+        _: u64,
+        mut data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        let file = self
+            .files
+            .get_mut(handle.as_bytes())
+            .ok_or(StatusCode::NoSuchFile)?;
+        if !self.interrupted {
+            self.interrupted = true;
+            data.truncate(1);
+            file.extend(data);
+            return Err(StatusCode::Failure);
+        }
+        file.extend(data);
+        Err(StatusCode::Ok)
+    }
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+        self.lstat(id, path).await
+    }
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+        let file = self
+            .files
+            .get(path.as_bytes())
+            .ok_or(StatusCode::NoSuchFile)?;
+        let mut attrs = FileAttributes::empty();
+        attrs.set_regular(true);
+        attrs.size = Some(file.len() as u64);
+        Ok(Attrs { id, attrs })
+    }
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        length: u32,
+    ) -> Result<Data, StatusCode> {
+        let file = self
+            .files
+            .get(handle.as_bytes())
+            .ok_or(StatusCode::NoSuchFile)?;
+        let data = file
+            .get(offset as usize..)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or(StatusCode::Eof)?;
+        Ok(Data {
+            id,
+            data: data.iter().take(length as usize).copied().collect(),
+        })
+    }
+    async fn remove(&mut self, _: u32, path: SftpString) -> Result<Status, StatusCode> {
+        self.files
+            .remove(path.as_bytes())
+            .ok_or(StatusCode::NoSuchFile)?;
+        Err(StatusCode::Ok)
+    }
+    async fn rename(
+        &mut self,
+        _: u32,
+        from: SftpString,
+        to: SftpString,
+    ) -> Result<Status, StatusCode> {
+        if self.files.contains_key(to.as_bytes()) {
+            return Err(StatusCode::Failure);
+        }
+        let file = self
+            .files
+            .remove(from.as_bytes())
+            .ok_or(StatusCode::NoSuchFile)?;
+        self.files.insert(to.as_bytes().to_vec(), file);
+        Err(StatusCode::Ok)
+    }
+}
+
+pub(crate) fn check() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (client, server) = tokio::io::duplex(65536);
+            let task = tokio::spawn(russh_sftp::server::run(server, Files::default()));
+            let session = SftpSession::new(client).await?;
+            let remote = Remote::parse("test@host/project")?;
+            let copy = Operation::Copy("contents".into());
+            ensure!(transfer(&session, &remote, "file", &copy).await.is_err());
+            ensure!(!session.try_exists("/project/file").await?);
+            ensure!(matches!(
+                transfer(&session, &remote, "file", &copy).await?,
+                Reply::Created
+            ));
+            ensure!(
+                transfer(&session, &remote, "file", &Operation::Copy("other".into()))
+                    .await
+                    .is_err()
+            );
+            ensure!(read(&session, "/project/file").await? == "contents");
+            session.close().await?;
+            task.abort();
+            Ok(())
+        })
+}

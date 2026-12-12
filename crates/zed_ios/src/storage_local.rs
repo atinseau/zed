@@ -157,17 +157,19 @@ impl Directory {
         }
     }
 
-    fn save(
+    fn publish(
         &self,
         name: &CStr,
-        base: &str,
+        base: Option<&str>,
         text: &str,
         staged: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        ensure!(
-            self.read(name)? == base,
-            "Conflit de versions. Enregistrez une copie."
-        );
+        if let Some(base) = base {
+            ensure!(
+                self.read(name)? == base,
+                "Conflit de versions. Enregistrez une copie."
+            );
+        }
         let temporary = CString::new(format!(".zed-{}", Uuid::new_v4()))?;
         let mut file = self.create(&temporary)?;
         let descriptor = self.0.as_raw_fd();
@@ -175,6 +177,24 @@ impl Directory {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             staged()?;
+            ensure!(self.read(&temporary)? == text, "Écriture incomplète");
+            let Some(base) = base else {
+                const RENAME_EXCL: u32 = 4;
+                ensure!(
+                    self.document(&temporary)?.metadata()?.ino() == file.metadata()?.ino(),
+                    "Copie temporaire modifiée"
+                );
+                check(unsafe {
+                    renameatx_np(
+                        descriptor,
+                        temporary.as_ptr(),
+                        descriptor,
+                        name.as_ptr(),
+                        RENAME_EXCL,
+                    )
+                })?;
+                return Ok(());
+            };
             super::coordinator::replace(&self.0, name, || {
                 let current = self.document(name)?;
                 let metadata = current.metadata()?;
@@ -236,11 +256,11 @@ impl Directory {
                 Ok(Reply::Created)
             }
             Operation::Copy(text) => {
-                directory.create(&name)?.write_all(text.as_bytes())?;
+                directory.publish(&name, None, text, || Ok(()))?;
                 Ok(Reply::Created)
             }
             Operation::Save { base, text } => {
-                directory.save(&name, base, text, || Ok(()))?;
+                directory.publish(&name, Some(base), text, || Ok(()))?;
                 Ok(Reply::Saved)
             }
         }
@@ -290,7 +310,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     fs::write(&file, "base")?;
     ensure!(
         project
-            .save(c"document", "base", "edit", || {
+            .publish(c"document", Some("base"), "edit", || {
                 let other = root.join("replacement");
                 fs::write(&other, "external")?;
                 fs::rename(other, &file)?;
@@ -301,7 +321,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     ensure!(fs::read_to_string(&file)? == "external");
     ensure!(
         project
-            .save(c"document", "external", "edit", || {
+            .publish(c"document", Some("external"), "edit", || {
                 fs::remove_file(&file)?;
                 Ok(())
             })
@@ -309,7 +329,27 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     );
     ensure!(!file.try_exists()?);
     fs::write(&file, "base")?;
-    project.save(c"document", "base", "edit", || Ok(()))?;
+    project.publish(c"document", Some("base"), "edit", || Ok(()))?;
     ensure!(fs::read_to_string(&file)? == "edit");
+    let copy = root.join("project/copy");
+    ensure!(
+        project
+            .publish(c"copy", None, "contents", || {
+                ensure!(!copy.try_exists()?);
+                anyhow::bail!("Interrupted")
+            })
+            .is_err()
+    );
+    ensure!(!copy.try_exists()?);
+    project.publish(c"copy", None, "retry", || Ok(()))?;
+    ensure!(
+        project
+            .publish(c"copy", None, "overwrite", || Ok(()))
+            .is_err()
+    );
+    ensure!(fs::read_to_string(copy)? == "retry");
+    for entry in fs::read_dir(root.join("project"))? {
+        ensure!(!entry?.file_name().to_string_lossy().starts_with(".zed-"));
+    }
     Ok(())
 }

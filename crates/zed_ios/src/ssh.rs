@@ -228,24 +228,20 @@ async fn transfer(
             create(session, &path).await?.shutdown().await?;
             Ok(Reply::Created)
         }
-        Operation::Copy(text) => {
-            let mut file = create(session, &path).await?;
-            file.write_all(text.as_bytes()).await?;
-            file.flush().await?;
-            file.shutdown().await?;
-            ensure!(&read(session, &path).await? == text, "Copie incomplète");
-            Ok(Reply::Created)
-        }
         Operation::NewFolder => {
             session.create_dir(path).await?;
             Ok(Reply::Created)
         }
-        Operation::Save { base, text } => {
-            ensure!(
-                &read(session, &path).await? == base,
-                "Conflit de versions. Enregistrez une copie."
-            );
-            let mode = session.metadata(&path).await?.permissions;
+        Operation::Copy(text) | Operation::Save { text, .. } => {
+            let mode = if let Operation::Save { base, .. } = op {
+                ensure!(
+                    &read(session, &path).await? == base,
+                    "Conflit de versions. Enregistrez une copie."
+                );
+                session.metadata(&path).await?.permissions
+            } else {
+                None
+            };
             let temp = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
             let mut file = create(session, &temp).await?;
             let result = async {
@@ -258,6 +254,11 @@ async fn transfer(
                 }
                 file.shutdown().await?;
                 ensure!(&read(session, &temp).await? == text, "Écriture incomplète");
+                let Operation::Save { base, .. } = op else {
+                    // SFTP v3 RENAME must fail if the destination exists.
+                    session.rename(&temp, &path).await?;
+                    return Ok(Reply::Created);
+                };
                 ensure!(
                     &read(session, &path).await? == base,
                     "Fichier modifié pendant le transfert"
@@ -278,3 +279,7 @@ async fn transfer(
         }
     }
 }
+
+#[cfg(any(target_env = "sim", test))]
+#[path = "storage_sftp_tests.rs"]
+pub(crate) mod regressions;

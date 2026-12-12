@@ -115,14 +115,20 @@ function run({op,text,cursor}){
         return {items:issues.sort((a,b)=>a.start-b.start)}
     }
     const items=[]
-    const close=service.doTagComplete(doc,position,html)
+    // After </ only doComplete supplies a replacement range for the tag name.
+    const close = text[cursor - 1] === ">" && service.doTagComplete(doc, position, html)
     if(close)items.push(completion(close.replace('$0',''), cursor, cursor, close))
     for(const entry of service.doComplete(doc,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
-        const start=doc.offsetAt(edit.range.start), end=doc.offsetAt(edit.range.end)
+        const start = doc.offsetAt(edit.range.start)
+        let end = doc.offsetAt(edit.range.end)
         if (!prefix(entry.filterText ?? entry.label).startsWith(prefix(text.slice(start, cursor)))) continue
+        // The service's reindent edit ends at the cursor even inside a name.
+        if (entry.label.startsWith("/") && end === cursor) {
+            end += text.slice(cursor).match(/^[\w:.-]*/)[0].length
+        }
         items.push(completion(entry.label, start, end, edit.newText))
         if(items.length>=48)break
     }

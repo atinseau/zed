@@ -21,15 +21,21 @@ for (const [source, expected] of [
     ["<section></se|", "<section></section>|"],
     ["<section>\n    </se|", "<section>\n</section>|"],
     ["🦀<section></se|>", "🦀<section></section|>"],
+    ["<section></|se>", "<section></section|>"],
+    ["<section></|se", "<section></section>|"],
+    ["<section>\n  </s|e>", "<section>\n</section|>"],
+    ["<section>\n  </|se", "<section>\n</section>|"],
+    ["<section>\n  </|se  >", "<section>\n</section|  >"],
 ]) {
     test("close " + source, () => {
         const text = source.replace("|", "")
-        const item = request("complete", text, source.indexOf("|")).items[0]
-        assert.ok(item)
-        const {start, end, insert, caret} = item
-        const result = text.slice(0, start) + insert + text.slice(end)
-        assert.equal(result, expected.replace("|", ""))
-        assert.equal(start + caret, expected.indexOf("|"))
+        const {items} = request("complete", text, source.indexOf("|"))
+        assert.ok(items.length)
+        for (const {start, end, insert, caret} of items) {
+            const result = text.slice(0, start) + insert + text.slice(end)
+            assert.equal(result, expected.replace("|", ""))
+            assert.equal(start + caret, expected.indexOf("|"))
+        }
     })
 }
 

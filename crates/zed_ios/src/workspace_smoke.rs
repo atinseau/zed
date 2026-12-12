@@ -32,9 +32,18 @@ pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
     }
     for input in ["\nmain.rs", "main\n.rs", "main.rs\n"] {
         let mut text = input.to_owned();
-        ensure!(take_return(&mut text)? && text == "main.rs" && !take_return(&mut text)?);
+        ensure!(take_return(&mut text, "\n", false)? && text == "main.rs");
+        ensure!(!take_return(&mut text, "\n", false)?);
     }
-    ensure!(take_return(&mut "a\nb\nc".to_owned()).is_err());
+    for (input, inserted, marked) in [
+        ("a\nb\nc", "\n", false),
+        ("alice@build\n.example", "alice@build\n.example", false),
+        ("main\n.rs", "\n", true),
+        ("main\n.rs", "\n.rs", false),
+    ] {
+        let mut text = input.to_owned();
+        ensure!(take_return(&mut text, inserted, marked).is_err() && text == input);
+    }
     for (path, expected) in [
         ("rs", "Texte"),
         ("src/rs", "Texte"),
@@ -513,6 +522,11 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
                     .expect("smoke workspace");
                 let input = workspace.read(cx).input.clone();
                 assert!(input.focus_handle(cx).is_focused(window));
+                input.update(cx, |field, cx| {
+                    field.replace_text_in_range(None, "te\nxt", window, cx);
+                });
+                assert!(matches!(workspace.read(cx).form, Some(Form::Find)));
+                assert_eq!(input.read(cx).text(cx), "te\nxt");
                 input.update(cx, |field, cx| {
                     field.set_text("text", window, cx);
                     field.set_selected_text_range(2..2, window, cx);

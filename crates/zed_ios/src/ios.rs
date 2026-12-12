@@ -216,12 +216,15 @@ struct Workspace {
     query: String,
 }
 
-fn take_return(text: &mut String) -> Result<bool> {
-    let Some(offset) = text.find('\n') else {
+fn take_return(text: &mut String, inserted: &str, marked: bool) -> Result<bool> {
+    let Some(offset) = text.find(['\r', '\n']) else {
         return Ok(false);
     };
+    ensure!(
+        !marked && matches!(inserted, "\n" | "\r") && !text[offset + 1..].contains(['\r', '\n']),
+        "Saisissez une seule ligne"
+    );
     text.remove(offset);
-    ensure!(!text.contains('\n'), "Saisissez une seule ligne");
     Ok(true)
 }
 
@@ -318,9 +321,15 @@ impl Workspace {
                 &self.input,
                 window,
                 |this, editor, event: &EditorEvent, window, cx| {
-                    if matches!(event, EditorEvent::BufferEdited) && editor == &this.input {
+                    if let EditorEvent::InputHandled { text: inserted, .. } = event
+                        && editor == &this.input
+                        && inserted.contains(['\r', '\n'])
+                    {
                         let mut text = editor.read(cx).text(cx);
-                        match take_return(&mut text) {
+                        let marked = editor.update(cx, |field, cx| {
+                            field.marked_text_range(window, cx).is_some()
+                        });
+                        match take_return(&mut text, inserted, marked) {
                             Ok(true) => {}
                             Ok(false) => return,
                             Err(error) => return this.message(error.to_string(), true, cx),

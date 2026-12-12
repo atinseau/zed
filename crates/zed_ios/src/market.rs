@@ -548,6 +548,32 @@ fn read_theme(root: &std::path::Path) -> Result<Option<String>> {
     Ok(theme)
 }
 
+fn remove_archive(
+    path: &std::path::Path,
+    reset: bool,
+    unlink: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+    save_fallback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !reset {
+        return Ok(unlink(path)?);
+    }
+    // Keep an extra link until the preference has been committed. A failed
+    // unlink cannot change the active or saved theme.
+    let backup = path.with_extension(format!("{}.removing", uuid::Uuid::new_v4()));
+    fs::hard_link(path, &backup)?;
+    let result = unlink(path);
+    if result.is_ok()
+        && let Err(error) = save_fallback()
+    {
+        fs::rename(&backup, path).context("Impossible de restaurer l’archive")?;
+        return Err(error);
+    }
+    if let Err(error) = fs::remove_file(backup) {
+        eprintln!("Extension cleanup: {error}");
+    }
+    Ok(result?)
+}
+
 fn save_theme(name: &str) -> Result<()> {
     storage::atomic(&directory().join("theme.json"), &serde_json::to_vec(name)?)
 }
@@ -733,11 +759,12 @@ impl Workspace {
         self.market.pending = true;
         self.market.status = "Suppression…".into();
         let job = cx.background_spawn(async move {
-            if reset {
-                save_theme("One Dark")?;
-            }
-            fs::remove_file(path)?;
-            Ok::<_, anyhow::Error>(())
+            remove_archive(
+                &path,
+                reset,
+                |path| fs::remove_file(path),
+                || save_theme("One Dark"),
+            )
         });
         cx.spawn(async move |view, cx| {
             let result = job.await;
@@ -914,6 +941,26 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
     fs::create_dir(&root)?;
     let result = (|| -> Result<()> {
         check_partial_results(&root)?;
+        let archive = root.join("test.tgz");
+        let bytes = fs::read(&archive)?;
+        let preference = root.join("theme.json");
+        fs::write(&preference, serde_json::to_vec("Test")?)?;
+        let failed = remove_archive(
+            &archive,
+            true,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            || Ok(fs::write(&preference, serde_json::to_vec("One Dark")?)?),
+        );
+        ensure!(failed.is_err() && read_theme(&root)?.as_deref() == Some("Test"));
+        ensure!(fs::read(&archive)? == bytes);
+        let failed = remove_archive(
+            &archive,
+            true,
+            |path| fs::remove_file(path),
+            || anyhow::bail!("preference write failed"),
+        );
+        ensure!(failed.is_err() && read_theme(&root)?.as_deref() == Some("Test"));
+        ensure!(fs::read(&archive)? == bytes);
         let registry = ThemeRegistry::global(cx);
         let before = registry.list_names();
         let collision = unpack("test", theme_archive("One Dark", None)?)?;

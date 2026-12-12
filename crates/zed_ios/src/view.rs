@@ -516,8 +516,12 @@ impl Workspace {
                     |workspace, window, cx| workspace.present(Form::Address, window, cx),
                 ));
         };
+        if (self.tab_scroll.bounds().size.width - available).abs() >= px(1.) {
+            self.tab_scroll.scroll_to_item(self.active);
+        }
         let mut tabs = row()
             .id("tabs")
+            .track_scroll(&self.tab_scroll)
             .overflow_x_scroll()
             .h(px(43.))
             .flex_none()

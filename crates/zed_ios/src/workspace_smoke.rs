@@ -666,7 +666,36 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
-        Ok(())
+        view.update_in(cx, |workspace, window, cx| {
+            for index in 0..12 {
+                workspace.open_document(
+                    format!("long-document-name-{index}.txt"),
+                    String::new(),
+                    window,
+                    cx,
+                );
+            }
+            workspace.tabs[11].dirty = true;
+        })?;
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+            if view.read_with(cx, |workspace, _| {
+                let scroll = &workspace.tab_scroll;
+                let Some(tab) = scroll.bounds_for_item(11) else {
+                    return false;
+                };
+                let viewport = scroll.bounds();
+                // Each measured child includes the close button or dirty dot.
+                tab.right() > viewport.right()
+                    && tab.left() + scroll.offset().x >= viewport.left() - px(1.)
+                    && tab.right() + scroll.offset().x <= viewport.right() + px(1.)
+            })? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Active tab or dirty indicator outside the strip")
     }
     .await;
     std::fs::remove_dir_all(directory)?;

@@ -210,6 +210,7 @@ struct Workspace {
     directory: String,
     entries: Vec<Entry>,
     tabs: Vec<Document>,
+    tab_scroll: gpui::ScrollHandle,
     skipped: Vec<String>,
     active: usize,
     busy: bool,
@@ -263,6 +264,7 @@ impl Workspace {
             directory: String::new(),
             entries: vec![],
             tabs: vec![],
+            tab_scroll: gpui::ScrollHandle::new(),
             skipped: vec![],
             active: 0,
             busy: false,
@@ -733,6 +735,7 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         self.active = index;
+        self.tab_scroll.scroll_to_item(index);
         self.compact_panel = false;
         self.focus(window, cx);
         if !self.busy && !self.error {
@@ -767,7 +770,9 @@ impl Workspace {
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
-        if self.tabs.is_empty() {
+        if !self.tabs.is_empty() {
+            self.tab_scroll.scroll_to_item(self.active);
+        } else {
             self.panel = Panel::Files;
             self.sidebar = true;
         }
@@ -1051,6 +1056,7 @@ impl Workspace {
             .iter()
             .position(|tab| tab.path == session.active)
             .unwrap_or_default();
+        self.tab_scroll.scroll_to_item(self.active);
         self.focus(window, cx);
         if !self.skipped.is_empty() {
             self.message(

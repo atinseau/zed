@@ -5,6 +5,17 @@ import {parseFragment} from 'parse5'
 const service=getLanguageService()
 const optional=new Set("html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th".split(" "))
 
+function completion(label, start, end, snippet) {
+    const value = snippet.replace(/\$\{\d+:([^}]*)\}/g, "$1")
+    const marker = value.search(/\$\d+/)
+    const insert = value.replace(/\$\d+/g, "")
+    return {label, start, end, insert, caret: marker < 0 ? insert.length : marker}
+}
+
+function prefix(value) {
+    return value.replace(/^\s*<?\/?/, "").toLowerCase()
+}
+
 function run({op,text,cursor}){
     const doc=TextDocument.create("file:///index.html","html",1,text)
     const position=doc.positionAt(cursor)
@@ -34,18 +45,14 @@ function run({op,text,cursor}){
     }
     const items=[]
     const close=service.doTagComplete(doc,position,html)
-    if(close)items.push({label:close.replace('$0',''),start:cursor,end:cursor,insert:close.replace('$0',''),caret:0})
+    if(close)items.push(completion(close.replace('$0',''), cursor, cursor, close))
     for(const entry of service.doComplete(doc,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
         const start=doc.offsetAt(edit.range.start), end=doc.offsetAt(edit.range.end)
-        const prefix=text.slice(start,cursor).replace(/^<\/?/,'').toLowerCase()
-        if(prefix && !entry.label.toLowerCase().replace(/^\//,'').startsWith(prefix))continue
-        const value=edit.newText.replace(/\$\{\d+:([^}]*)\}/g,"$1")
-        const marker=value.search(/\$\d+/)
-        const insert=value.replace(/\$\d+/g,"")
-        items.push({label:entry.label,start,end,insert,caret:marker<0?insert.length:marker})
+        if (!prefix(entry.filterText ?? entry.label).startsWith(prefix(text.slice(start, cursor)))) continue
+        items.push(completion(entry.label, start, end, edit.newText))
         if(items.length>=48)break
     }
     return {items}

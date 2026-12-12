@@ -126,6 +126,8 @@ enum Form {
 mod workspace_settings;
 use workspace_settings::{Profiles, WorkspaceSettings};
 
+const MAX_RESTORED_TABS: usize = 12;
+
 struct Session {
     project: Project,
     directory: String,
@@ -150,7 +152,12 @@ impl Session {
         let Reply::Entries(entries) = listing else {
             anyhow::bail!("Dossier inaccessible")
         };
-        if !active.is_empty() && !paths.iter().take(12).any(|path| path == &active) {
+        if !active.is_empty()
+            && !paths
+                .iter()
+                .take(MAX_RESTORED_TABS)
+                .any(|path| path == &active)
+        {
             paths.insert(0, active.clone());
         }
         let mut seen = std::collections::HashSet::new();
@@ -159,7 +166,7 @@ impl Session {
         for path in paths
             .into_iter()
             .filter(|path| seen.insert(path.clone()))
-            .take(12)
+            .take(MAX_RESTORED_TABS)
         {
             match storage::perform(&project, &path, &Operation::Read, None) {
                 Ok(Reply::Document(text)) => {
@@ -683,18 +690,30 @@ impl Workspace {
         }
     }
 
+    fn session_paths(&self) -> Vec<String> {
+        let mut paths: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| &tab.path)
+            .chain(&self.skipped)
+            .take(MAX_RESTORED_TABS)
+            .cloned()
+            .collect();
+        if self.active >= MAX_RESTORED_TABS
+            && let Some(active) = self.tabs.get(self.active)
+            && let Some(last) = paths.last_mut()
+        {
+            *last = active.path.clone();
+        }
+        paths
+    }
+
     fn remember(&mut self, cx: &mut Context<Self>) {
         if !self.settings.readable {
             return;
         }
         if let Some(Project::Local(name)) = &self.project {
-            self.settings.open_tabs = self
-                .skipped
-                .iter()
-                .cloned()
-                .chain(self.tabs.iter().map(|tab| tab.path.clone()))
-                .take(12)
-                .collect();
+            self.settings.open_tabs = self.session_paths();
             self.settings.recent = Some((
                 name.clone(),
                 self.tabs

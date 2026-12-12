@@ -440,13 +440,39 @@ pub(super) fn keyboard_requested() {
     KEYBOARD_REQUESTED.set(true);
 }
 
-fn persisted_session() -> Result<Session> {
+fn persisted_session(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<Session> {
     let name = format!("Workspace-{}", uuid::Uuid::new_v4());
     storage::new_project(&name)?;
     let dir = storage::projects().join(&name);
     let result = (|| -> Result<Session> {
         let project = Project::Local(name.clone());
         storage::perform(&project, "a.txt", &Operation::Copy("🦀 text".into()), None)?;
+        let missing: Vec<_> = (0..11).map(|index| format!("missing-{index}")).collect();
+        let first = Session::read(name.clone(), "a.txt".into(), missing)?;
+        workspace.restore_session(first, window, cx);
+        for path in ["b.txt", "c.txt"] {
+            storage::perform(&project, path, &Operation::NewFile, None)?;
+            workspace.open_document(path.into(), String::new(), window, cx);
+        }
+        workspace.activate(0, window, cx);
+        let second = Session::read(name.clone(), "a.txt".into(), workspace.session_paths())?;
+        ensure!(second.skipped.len() == 9);
+        ensure!(
+            second
+                .documents
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .eq(["a.txt", "b.txt", "c.txt"])
+        );
+        for index in 3..=MAX_RESTORED_TABS {
+            workspace.open_document(format!("tab-{index}"), String::new(), window, cx);
+        }
+        ensure!(workspace.session_paths().last() == Some(&workspace.tabs[workspace.active].path));
+        workspace.tabs.clear();
         let settings = Settings {
             recent: Some((name, "a.txt".into())),
             open_tabs: vec!["missing.txt".into(), "a.txt".into(), "a.txt".into()],
@@ -468,7 +494,8 @@ pub(super) fn start_touch_test(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     workspace.settings = WorkspaceSettings::default();
-    workspace.restore_session(persisted_session()?, window, cx);
+    let session = persisted_session(workspace, window, cx)?;
+    workspace.restore_session(session, window, cx);
     ensure!(workspace.tabs.len() == 1 && workspace.tabs[0].path == "a.txt");
     ensure!(workspace.error && workspace.skipped == ["missing.txt"]);
     workspace.notice.clear();

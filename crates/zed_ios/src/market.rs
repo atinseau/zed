@@ -24,6 +24,7 @@ pub(super) struct Market {
     pub query: String,
     pub status: String,
     pub pending: bool,
+    queued_search: Option<String>,
     pub expanded: Option<String>,
     pub shown: usize,
 }
@@ -267,6 +268,22 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     })
 }
 impl Market {
+    fn submit_search(&mut self, query: String) -> Option<String> {
+        self.query = query.clone();
+        self.items.clear();
+        if self.pending {
+            self.queued_search = Some(query);
+            return None;
+        }
+        self.pending = true;
+        Some(query)
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        self.pending = false;
+        self.queued_search.take()
+    }
+
     fn register(&mut self, package: Package, persist: bool, cx: &mut App) -> Result<()> {
         let registry = ThemeRegistry::global(cx);
         let mut names = BTreeSet::new();
@@ -336,20 +353,23 @@ impl Market {
     }
 }
 impl Workspace {
-    pub(super) fn refresh_extensions(&mut self, query: String, cx: &mut Context<Self>) {
-        if self.market.pending {
-            return;
+    fn finish_market(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self.market.finish() {
+            self.refresh_extensions(query, cx);
         }
-        self.market.query = query.clone();
-        self.market.pending = true;
-        self.market.status = "Chargement…".into();
-        self.market.items.clear();
         cx.notify();
+    }
+
+    pub(super) fn refresh_extensions(&mut self, query: String, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(query) = self.market.submit_search(query) else {
+            return;
+        };
+        self.market.status = "Chargement…".into();
         let job = cx.background_spawn(async move { catalog(&query) });
         cx.spawn(async move |this, cx| {
             let response = job.await;
             if let Err(e) = this.update(cx, |this, cx| {
-                this.market.pending = false;
                 this.market.shown = 16;
                 match response {
                     Ok(items) => {
@@ -362,7 +382,7 @@ impl Workspace {
                     }
                     Err(e) => this.market.status = format!("Catalogue indisponible · {e}"),
                 }
-                cx.notify();
+                this.finish_market(cx);
             }) {
                 eprintln!("Extensions: {e}");
             }
@@ -371,6 +391,7 @@ impl Workspace {
     }
     pub(super) fn install_extension(&mut self, item: ExtensionMetadata, cx: &mut Context<Self>) {
         if self.market.pending {
+            self.message("Opération en cours. Réessayez ensuite.", true, cx);
             return;
         }
         self.market.pending = true;
@@ -380,7 +401,6 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let response = job.await;
             if let Err(e) = this.update(cx, |this, cx| {
-                this.market.pending = false;
                 match response.and_then(|pkg| this.market.register(pkg, true, cx)) {
                     Ok(()) => {
                         this.market.status.clear();
@@ -391,7 +411,7 @@ impl Workspace {
                     }
                     Err(e) => this.market.status = format!("Installation impossible · {e}"),
                 }
-                cx.notify();
+                this.finish_market(cx);
             }) {
                 eprintln!("Extensions: {e}");
             }
@@ -445,4 +465,23 @@ impl Workspace {
         cx.notify();
         Ok(())
     }
+}
+
+#[cfg(target_env = "sim")]
+fn check_pending_search() -> Result<()> {
+    for installing in [false, true] {
+        let mut market = Market::default();
+        if installing {
+            market.pending = true;
+        } else {
+            ensure!(market.submit_search(String::new()).is_some());
+        }
+        ensure!(market.submit_search("cat".into()).is_none());
+        ensure!(market.submit_search("html".into()).is_none());
+        ensure!(market.query == "html");
+        let latest = market.finish().context("missing search")?;
+        ensure!(market.submit_search(latest).as_deref() == Some("html"));
+        ensure!(market.finish().is_none());
+    }
+    Ok(())
 }

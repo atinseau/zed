@@ -443,6 +443,8 @@ impl Workspace {
                 edit_html(editor, item.start..item.end, text, Some(caret), window, cx)
             } else {
                 editor.set_selected_text_range(item.start..item.end, window, cx);
+                let range = editor.selections.newest_anchor().range();
+                editor.unfold_ranges(&[range], false, false, cx);
                 editor.request_autoscroll(Autoscroll::center(), cx);
                 Ok(())
             }
@@ -560,6 +562,33 @@ pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
 
 #[cfg(target_env = "sim")]
 impl Workspace {
+    pub(super) fn check_diagnostic(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let tab = self.tabs.get(self.active).context("missing HTML tab")?;
+        let source = tab.editor.read(cx).text(cx);
+        let revision = tab.editor.read(cx).buffer().read(cx).read(cx).edit_count();
+        let origin = Origin {
+            editor: tab.editor.entity_id(),
+            generation: self.html_generation,
+            revision,
+            selection: None,
+        };
+        let response = request("check", &source, 0)?;
+        self.publish_html("check", origin, source, Ok(response), window, cx);
+        let item = self
+            .html_items
+            .first()
+            .context("missing diagnostic")?
+            .clone();
+        ensure!(item.start == 2);
+        self.apply_html(&item, window, cx);
+        ensure!(self.html_items.is_empty());
+        Ok(())
+    }
+
     pub(super) fn check_html_workspace(
         &self,
         window: &mut Window,

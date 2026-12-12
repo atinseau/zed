@@ -258,21 +258,6 @@ impl Workspace {
             query: String::new(),
         }
     }
-    fn choose_html_item(&mut self, item: &html::Item, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_html(item, window, cx);
-        // Only reveal the selection accepted by the HTML handler. Item offsets
-        // may refer to a superseded request.
-        if item.insert.is_none()
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            tab.editor.update(cx, |editor, cx| {
-                let range = editor.selections.newest_anchor().range();
-                editor.unfold_ranges(&[range], false, false, cx);
-                editor.request_autoscroll(Autoscroll::center(), cx);
-            });
-        }
-    }
-
     fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some(tab) = self.tabs.get(self.active) {
             window.focus(&tab.editor.focus_handle(cx), cx);

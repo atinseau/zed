@@ -619,7 +619,7 @@ impl Workspace {
                         .border_color(rgb(LINE))
                         .child(label(item.label.clone()))
                         .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.choose_html_item(&item, window, cx)
+                            workspace.apply_html(&item, window, cx)
                         })),
                 );
             }

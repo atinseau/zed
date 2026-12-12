@@ -245,12 +245,12 @@ fn folded_targets(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     use editor::MultiBufferOffset;
-    workspace.open_document("fold.html".into(), "a hidden z".into(), window, cx);
+    workspace.open_document("fold.html".into(), "a <hidden> z".into(), window, cx);
     let editor = workspace.tabs[workspace.active].editor.clone();
     for diagnostic in [false, true] {
         editor.update(cx, |editor, cx| {
             editor.fold_ranges(
-                vec![MultiBufferOffset(1)..MultiBufferOffset(9)],
+                vec![MultiBufferOffset(1)..MultiBufferOffset(11)],
                 false,
                 window,
                 cx,
@@ -262,8 +262,7 @@ fn folded_targets(
                 .contains("hidden")
         );
         if diagnostic {
-            let item = serde_json::from_str(r#"{"label":"diagnostic","start":2,"end":8}"#)?;
-            workspace.choose_html_item(&item, window, cx);
+            workspace.check_diagnostic(window, cx)?;
         } else {
             workspace.present(Form::Find, window, cx);
             workspace

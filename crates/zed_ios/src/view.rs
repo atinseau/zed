@@ -895,6 +895,10 @@ impl Workspace {
             ))
     }
 
+    pub(super) fn copy_destination(&self) -> String {
+        format!("Dossier · ./{}", self.directory)
+    }
+
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
@@ -964,6 +968,34 @@ impl Workspace {
             Form::Copy => "Copier",
             _ => "Créer",
         };
+        if matches!(form, Form::Copy) {
+            prompt = prompt.child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("copy-folder")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .whitespace_nowrap()
+                            .child(self.copy_destination()),
+                    )
+                    .child(button(
+                        cx,
+                        "choose-folder",
+                        "folder",
+                        "Fichiers",
+                        BLUE,
+                        |workspace, window, cx| {
+                            workspace.dismiss(window, cx);
+                            workspace.panel = Panel::Files;
+                            workspace.sidebar = true;
+                            workspace.compact_panel = true;
+                        },
+                    )),
+            );
+        }
         let mut bar = row().gap_2();
         if !matches!(form, Form::Trust(..) | Form::Close(..)) {
             use theme::ActiveTheme;

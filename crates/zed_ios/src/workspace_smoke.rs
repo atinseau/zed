@@ -108,6 +108,16 @@ fn check_documents(
         ensure!(workspace.apply(window, cx).is_err() && workspace.form.is_some());
         workspace.dismiss(window, cx);
     }
+    workspace.open_document("private/a.txt".into(), String::new(), window, cx);
+    workspace.directory = "public".into();
+    workspace.toggle(Panel::Files, window, cx);
+    workspace.activate(0, window, cx);
+    workspace.present(Form::Copy, window, cx);
+    ensure!(workspace.copy_destination() == "Dossier · ./public");
+    workspace.dismiss(window, cx);
+    workspace.directory.clear();
+    ensure!(workspace.copy_destination() == "Dossier · ./");
+    workspace.close(0, window, cx);
     workspace.open_document("a.txt".into(), "original".into(), window, cx);
     let first = workspace.tabs[0].editor.clone();
     first.update(cx, |editor, cx| editor.set_text("unsaved", window, cx));

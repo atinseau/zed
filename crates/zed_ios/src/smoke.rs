@@ -72,7 +72,13 @@ pub(super) fn check(w: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
         ensure!(
             matches!(perform(&project,"",&Operation::List,None)?,Reply::Trust(key) if key==pair.pin)
         );
-        ensure!(perform(&project, "", &Operation::List, Some("wrong".into())).is_err());
+        let Err(error) = perform(&project, "", &Operation::List, Some("wrong".into())) else {
+            anyhow::bail!("Incorrect SSH fingerprint accepted");
+        };
+        ensure!(
+            error.root_cause().to_string() == "Clé du serveur modifiée. Connexion refusée.",
+            "Unexpected SSH failure: {error:#}"
+        );
         round_trip(&project, Some(pair.pin))?;
         eprintln!("ZED_IOS_SSH_OK");
     }

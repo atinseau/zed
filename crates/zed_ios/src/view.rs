@@ -10,6 +10,13 @@ const GREEN: u32 = 0x9ac989;
 const SELECT: u32 = 0x36475d;
 const ORANGE: u32 = 0xe5ab72;
 
+// Editor consumes the bubbling mouse-down even when focus has not changed.
+fn request_keyboard(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
+    if event.button == MouseButton::Left {
+        window.request_virtual_keyboard();
+    }
+}
+
 fn row() -> gpui::Div {
     div().flex().items_center()
 }
@@ -513,7 +520,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.request_virtual_keyboard())
+                    .capture_any_mouse_down(request_keyboard)
                     .child(active.editor.clone()),
             )
             .when(show_keys, |d| {
@@ -657,7 +664,7 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(BLUE))
                     .bg(rgb(SURFACE))
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.request_virtual_keyboard())
+                    .capture_any_mouse_down(request_keyboard)
                     .child(self.input.clone()),
             );
         }

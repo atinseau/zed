@@ -238,8 +238,12 @@ impl Workspace {
                                     MUTED,
                                     move |s, _, c| {
                                         if index < s.settings.servers.len() {
-                                            s.settings.servers.remove(index);
-                                            if let Err(e) = s.settings.save() {
+                                            if let Err(e) = s.settings.change(
+                                                |settings| {
+                                                    settings.servers.remove(index);
+                                                },
+                                                Settings::save,
+                                            ) {
                                                 s.message(e.to_string(), true, c);
                                             }
                                             c.notify();

@@ -36,6 +36,7 @@ fn check_documents(
     overlapping_save(workspace, window, cx)?;
     line_endings(workspace, window, cx)?;
     unreadable_settings(workspace, window, cx)?;
+    failed_profile_write(workspace, window, cx)?;
     Ok(())
 }
 
@@ -108,5 +109,37 @@ fn unreadable_settings(
     );
     ensure!(!workspace.busy && workspace.error && workspace.notice.contains("SSH"));
     workspace.project = None;
+    Ok(())
+}
+
+fn failed_profile_write(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let remote = Remote::parse("test@example.invalid")?;
+    let mut settings = WorkspaceSettings {
+        values: Settings::default(),
+        readable: true,
+    };
+    let add = |candidate: &mut Settings| {
+        candidate.servers.push(remote.clone());
+        candidate.pins.insert(remote.endpoint(), "key".into());
+    };
+    let fail = |_: &Settings| anyhow::bail!("disk full");
+    ensure!(settings.change(add, fail).is_err());
+    ensure!(settings.servers.is_empty() && settings.pins.is_empty());
+    workspace.present(Form::Trust(remote.clone(), "key".into()), window, cx);
+    workspace.dismiss(window, cx);
+    settings.change(add, |candidate| {
+        ensure!(candidate.servers.len() == 1);
+        Ok(())
+    })?;
+    ensure!(
+        settings
+            .change(|candidate| candidate.servers.clear(), fail)
+            .is_err()
+    );
+    ensure!(settings.servers == [remote] && settings.pins.len() == 1);
     Ok(())
 }

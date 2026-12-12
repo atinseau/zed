@@ -147,6 +147,29 @@ impl WorkspaceSettings {
         );
         Ok(())
     }
+    fn snapshot(&self) -> Settings {
+        Settings {
+            servers: self.servers.clone(),
+            pins: self.pins.clone(),
+            recent: self.recent.clone(),
+            open_tabs: self.open_tabs.clone(),
+            editor_theme: self.editor_theme.clone(),
+        }
+    }
+
+    fn change(
+        &mut self,
+        edit: impl FnOnce(&mut Settings),
+        persist: impl FnOnce(&Settings) -> Result<()>,
+    ) -> Result<()> {
+        self.require_readable()?;
+        let mut candidate = self.snapshot();
+        edit(&mut candidate);
+        persist(&candidate)?;
+        self.values = candidate;
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         self.require_readable()?;
         self.values.save()
@@ -372,8 +395,10 @@ impl Workspace {
                 self.settings.require_readable()?;
                 let remote = Remote::parse(&text)?;
                 if !self.settings.servers.contains(&remote) {
-                    self.settings.servers.push(remote.clone());
-                    self.settings.save()?;
+                    self.settings.change(
+                        |settings| settings.servers.push(remote.clone()),
+                        Settings::save,
+                    )?;
                 }
                 self.dismiss(w, cx);
                 self.open_project(Project::Server(remote), w, cx);
@@ -387,8 +412,12 @@ impl Workspace {
             }
             Form::Trust(remote, key) => {
                 self.settings.require_readable()?;
-                self.settings.pins.insert(remote.endpoint(), key);
-                self.settings.save()?;
+                self.settings.change(
+                    |settings| {
+                        settings.pins.insert(remote.endpoint(), key);
+                    },
+                    Settings::save,
+                )?;
                 self.dismiss(w, cx);
                 self.open_project(Project::Server(remote), w, cx);
             }

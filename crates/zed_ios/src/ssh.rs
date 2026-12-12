@@ -202,6 +202,10 @@ async fn transfer(
         .canonicalize(configured)
         .await
         .context("Dossier distant introuvable")?;
+    ensure!(
+        server.canonical_root.get_or_init(|| root.clone()) == &root,
+        "Le dossier distant a changé. Rouvrez explicitement le projet."
+    );
     let path = if rel.is_empty() {
         root.clone()
     } else {

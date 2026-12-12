@@ -148,6 +148,17 @@ pub(crate) fn check() -> Result<()> {
                     .is_err()
             );
             ensure!(read(&session, "/project/code/file").await? == "contents");
+            let mut alias = remote.clone();
+            let mut file = create(&session,"/other/file").await?;
+            file.write_all(b"contents").await?;
+            file.shutdown().await?;
+            alias.root = "/other".into();
+            let operation = Operation::Save {base:"contents".into(),text:"edit".into()};
+            let error = transfer(&session,&alias,"file",&operation).await.err().context("alias changed")?;
+            ensure!(error.to_string().contains("dossier distant a changé"));
+            let storage::Project::Server(reopened) = storage::Project::Server(alias).for_open() else {anyhow::bail!("server missing")};
+            ensure!(reopened.canonical_root.get().is_none());
+            ensure!(remote.canonical_root.get().is_some());
             session.close().await?;
             task.abort();
             Ok(())

@@ -23,6 +23,8 @@ pub struct Remote {
     pub root: String,
     #[serde(skip)]
     paired: bool,
+    #[serde(skip)]
+    pub(super) canonical_root: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 impl Remote {
@@ -60,6 +62,7 @@ impl Remote {
             port: uri.port().unwrap_or(22),
             root: root.to_owned(),
             paired: false,
+            canonical_root: Default::default(),
         })
     }
     pub fn endpoint(&self) -> String {
@@ -82,6 +85,15 @@ pub enum Project {
     Server(Remote),
 }
 impl Project {
+    // Only an explicit project open may select a new target for an alias.
+    // Operation snapshots must share the root selected by the initial list.
+    pub fn for_open(mut self) -> Self {
+        if let Self::Server(remote) = &mut self {
+            remote.canonical_root = Default::default();
+        }
+        self
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Local(n) => n,
@@ -249,7 +261,8 @@ pub fn perform(project: &Project, rel: &str, op: &Operation, pin: Option<String>
     validate(rel)?;
     match project {
         Project::Server(server) if server.paired => {
-            let pair = current_pairing(paired(), pin.as_deref())?;
+            let mut pair = current_pairing(paired(), pin.as_deref())?;
+            pair.server.canonical_root = server.canonical_root.clone();
             ssh::perform(&pair.server, rel, op, Some(pair.pin))
         }
         Project::Server(server) => {

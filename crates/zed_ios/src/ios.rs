@@ -46,6 +46,7 @@ struct Document {
     language: Option<std::sync::Arc<language::Language>>,
     path: String,
     editor: Entity<Editor>,
+    buffer: Entity<Buffer>,
     base: String,
     dirty: bool,
     _subscription: gpui::Subscription,
@@ -524,7 +525,9 @@ impl Workspace {
             Project::Server(server) => storage::pin(server, &self.settings),
         };
         let saving = if matches!(op, Operation::Save { .. }) {
-            self.tabs.get(self.active).map(|tab| tab.editor.clone())
+            self.tabs
+                .get(self.active)
+                .map(|tab| (tab.editor.clone(), tab.buffer.read(cx).text_snapshot()))
         } else {
             None
         };
@@ -581,9 +584,9 @@ impl Workspace {
                     }
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = op
-                            && let Some(editor) = saving
+                            && let Some((editor, snapshot)) = saving
                         {
-                            this.saved(&editor, text, cx);
+                            this.saved(&editor, snapshot, text, cx);
                         }
                     }
                     Err(e) => this.message(format!("{e:#}"), true, cx),
@@ -701,45 +704,55 @@ impl Workspace {
             }
             buffer
         });
-        let editor = cx.new(|cx| Editor::for_buffer(buffer, None, w, cx));
+        let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), None, w, cx));
         let subscription = cx.subscribe_in(&editor, w, |this, ed, event: &EditorEvent, w, cx| {
-            if matches!(
-                event,
-                EditorEvent::BufferEdited
-                    | EditorEvent::Edited { .. }
-                    | EditorEvent::TransactionUndone { .. }
-            ) {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == *ed) {
-                    tab.dirty = !tab.unchanged(&tab.editor.read(cx).text(cx));
-                }
-                if this
-                    .tabs
-                    .get(this.active)
-                    .is_some_and(|t| t.editor == *ed && html::matches(&t.path))
-                {
-                    if matches!(event, EditorEvent::BufferEdited) {
-                        this.html_items.clear();
-                        this.html_generation += 1;
-                        this.html_command("auto", w, cx);
-                    }
-                }
-                cx.notify();
+            if !matches!(event, EditorEvent::BufferEdited) {
+                return;
             }
+            let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *ed) else {
+                return;
+            };
+            let buffer = tab.buffer.read(cx);
+            tab.dirty = buffer.is_dirty();
+            let auto = buffer.len() <= 64 * 1024;
+            if this
+                .tabs
+                .get(this.active)
+                .is_some_and(|tab| tab.editor == *ed && html::matches(&tab.path))
+            {
+                this.html_items.clear();
+                this.html_generation += 1;
+                if auto {
+                    this.html_command("auto", w, cx);
+                }
+            }
+            cx.notify();
         });
         self.tabs.push(Document {
             language,
             path,
             editor,
+            buffer,
             base: text,
             dirty: false,
             _subscription: subscription,
         });
         self.activate(self.tabs.len() - 1, w, cx);
     }
-    fn saved(&mut self, editor: &Entity<Editor>, text: String, cx: &mut Context<Self>) {
+    fn saved(
+        &mut self,
+        editor: &Entity<Editor>,
+        snapshot: language::TextBufferSnapshot,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.editor == *editor) {
             tab.base = text;
-            tab.dirty = !tab.unchanged(&tab.editor.read(cx).text(cx));
+            // Mark only the version sent to storage. Later edits must stay dirty.
+            tab.buffer.update(cx, |buffer, cx| {
+                buffer.did_save(snapshot.version().clone(), None, cx)
+            });
+            tab.dirty = tab.buffer.read(cx).is_dirty();
             let notice = if tab.dirty {
                 format!("{} · Modifications récentes non enregistrées", tab.path)
             } else {

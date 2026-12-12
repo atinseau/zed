@@ -62,15 +62,22 @@ fn overlapping_save(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     let editor = workspace.tabs[0].editor.clone();
+    let snapshot = workspace.tabs[0].buffer.read(cx).text_snapshot();
+    editor.update(cx, |editor, cx| {
+        editor.finalize_last_transaction(cx);
+        editor.replace_text_in_range(None, "!", window, cx);
+    });
     workspace.busy = true;
     workspace.save(window, cx);
     ensure!(workspace.busy && workspace.error && workspace.notice.contains("Réessayez"));
     workspace.open_document("other.txt".into(), String::new(), window, cx);
     workspace.busy = false;
-    workspace.saved(&editor, "earlier".into(), cx);
-    ensure!(workspace.tabs[0].dirty && workspace.tabs[0].base == "earlier");
+    workspace.saved(&editor, snapshot, "unsaved".into(), cx);
+    ensure!(workspace.tabs[0].dirty && workspace.tabs[0].base == "unsaved");
     ensure!(workspace.error && workspace.notice.contains("a.txt"));
     ensure!(workspace.tabs[1].base.is_empty());
+    editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+    ensure!(!workspace.tabs[0].buffer.read(cx).is_dirty());
     Ok(())
 }
 

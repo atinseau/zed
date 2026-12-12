@@ -501,7 +501,9 @@ impl Workspace {
                             .border_r_1()
                             .border_color(rgb(LINE))
                             .child(item.label.clone())
-                            .on_click(cx.listener(move |s, _, w, c| s.apply_html(&item, w, c))),
+                            .on_click(
+                                cx.listener(move |s, _, w, c| s.choose_html_item(&item, w, c)),
+                            ),
                     );
                 }
                 content = content.child(

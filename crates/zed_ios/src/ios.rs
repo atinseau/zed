@@ -252,6 +252,21 @@ impl Workspace {
             query: String::new(),
         }
     }
+    fn choose_html_item(&mut self, item: &html::Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_html(item, window, cx);
+        // Only reveal the selection accepted by the HTML handler. Item offsets
+        // may refer to a superseded request.
+        if item.insert.is_none()
+            && let Some(tab) = self.tabs.get(self.active)
+        {
+            tab.editor.update(cx, |editor, cx| {
+                let range = editor.selections.newest_anchor().range();
+                editor.unfold_ranges(&[range], false, false, cx);
+                editor.request_autoscroll(Autoscroll::center(), cx);
+            });
+        }
+    }
+
     fn focus(&self, w: &mut Window, cx: &mut App) {
         if let Some(tab) = self.tabs.get(self.active) {
             w.focus(&tab.editor.focus_handle(cx), cx);
@@ -388,14 +403,15 @@ impl Workspace {
                 let editor = tab.editor.read(cx);
                 let selection = editor
                     .selections
-                    .newest::<usize>(&editor.display_snapshot(cx))
+                    .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
                     .range();
-                let start =
-                    if text == self.query && full.get(selection.clone()) == Some(text.as_str()) {
-                        selection.end
-                    } else {
-                        0
-                    };
+                let start = if text == self.query
+                    && full.get(selection.start.0..selection.end.0) == Some(text.as_str())
+                {
+                    selection.end.0
+                } else {
+                    0
+                };
                 let offset = full
                     .get(start..)
                     .and_then(|s| s.find(&text))
@@ -405,11 +421,12 @@ impl Workspace {
                 self.query = text;
                 tab.editor.update(cx, |editor, cx| {
                     editor.change_selections(
-                        editor::SelectionEffects::scroll(Autoscroll::center()),
+                        editor::SelectionEffects::scroll(Autoscroll::center()).unfold(),
                         w,
                         cx,
                         |selections| {
-                            selections.select_ranges([offset..offset + self.query.len()]);
+                            selections.select_ranges([editor::MultiBufferOffset(offset)
+                                ..editor::MultiBufferOffset(offset + self.query.len())]);
                         },
                     );
                 });

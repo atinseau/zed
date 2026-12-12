@@ -43,6 +43,7 @@ fn check_documents(
     unreadable_settings(workspace, window, cx)?;
     failed_profile_write(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
+    folded_targets(workspace, window, cx)?;
     Ok(())
 }
 
@@ -179,6 +180,39 @@ fn literal_find(
                     == Some(expected)
             );
         }
+    }
+    Ok(())
+}
+
+fn folded_targets(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    use editor::MultiBufferOffset;
+    workspace.open_document("fold.html".into(), "a hidden z".into(), window, cx);
+    let editor = workspace.tabs[workspace.active].editor.clone();
+    for diagnostic in [false, true] {
+        editor.update(cx, |editor, cx| {
+            editor.fold_ranges(
+                vec![MultiBufferOffset(1)..MultiBufferOffset(9)],
+                false,
+                window,
+                cx,
+            )
+        });
+        ensure!(!editor.read(cx).display_text(cx).contains("hidden"));
+        if diagnostic {
+            let item = serde_json::from_str(r#"{"label":"diagnostic","start":2,"end":8}"#)?;
+            workspace.choose_html_item(&item, window, cx);
+        } else {
+            workspace.present(Form::Find, window, cx);
+            workspace
+                .input
+                .update(cx, |field, cx| field.set_text("hidden", window, cx));
+            workspace.apply(window, cx)?;
+        }
+        ensure!(editor.read(cx).display_text(cx).contains("hidden"));
     }
     Ok(())
 }

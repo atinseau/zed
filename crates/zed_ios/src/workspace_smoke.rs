@@ -6,6 +6,22 @@ pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
         ensure!(take_return(&mut text)? && text == "main.rs" && !take_return(&mut text)?);
     }
     ensure!(take_return(&mut "a\nb\nc".to_owned()).is_err());
+    for (path, expected) in [
+        ("rs", "Texte"),
+        ("src/rs", "Texte"),
+        ("src.rs/README", "Texte"),
+        (".rs", "Texte"),
+        ("test.cjs", "JavaScript"),
+        ("nested/test.mts", "TypeScript"),
+        ("types.cts", "TypeScript"),
+        ("types.pyi", "Python"),
+        ("flake.lock", "JSON"),
+        ("folder/.clangd", "YAML"),
+        ("file.h", "C"),
+        ("x.json.dist", "JSON"),
+    ] {
+        ensure!(languages::name(path) == expected, "language for {path}");
+    }
     let rust = languages::load("first.rs", cx)?.context("Rust")?;
     let other = languages::load("second.rs", cx)?.context("Rust")?;
     ensure!(std::sync::Arc::ptr_eq(&rust, &other));

@@ -33,11 +33,17 @@ fn label(text: impl Into<SharedString>) -> gpui::Div {
     div().min_w_0().flex_1().truncate().child(text.into())
 }
 fn file_icon(name: &str) -> gpui::Svg {
-    match name.rsplit('.').next().unwrap_or("") {
+    match languages::suffix(name) {
         "rs" => icon("file_rust", ORANGE),
         "toml" => icon("file_toml", 0xd98b94),
         "md" => icon("file_markdown", BLUE),
-        "js" | "json" | "py" | "yaml" | "yml" => icon("file_code", 0xe5c07b),
+        _ if matches!(
+            languages::name(name),
+            "JavaScript" | "TypeScript" | "TSX" | "JSON" | "Python" | "YAML"
+        ) =>
+        {
+            icon("file_code", 0xe5c07b)
+        }
         _ => icon("file_code", BLUE),
     }
 }

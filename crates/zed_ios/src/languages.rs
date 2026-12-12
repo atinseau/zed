@@ -3,18 +3,35 @@ use language::{Language, LanguageQueries};
 use std::sync::Arc;
 use theme::ActiveTheme;
 
+pub fn suffix(file: &str) -> &str {
+    let path = std::path::Path::new(file);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match name {
+        "flake.lock" | "deno.lock" | ".prettierrc" => "json",
+        "pixi.lock" | ".clang-format" | ".clangd" => "yaml",
+        _ if name.ends_with(".json.dist") => "json",
+        _ => path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default(),
+    }
+}
+
 pub fn name(file: &str) -> &'static str {
-    match file.rsplit('.').next().unwrap_or("") {
+    match suffix(file) {
         "rs" => "Rust",
-        "js" | "jsx" | "mjs" => "JavaScript",
-        "ts" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "ts" | "cts" | "mts" => "TypeScript",
         "tsx" => "TSX",
-        "py" => "Python",
+        "py" | "pyi" | "mpy" => "Python",
         "go" => "Go",
         "c" | "h" => "C",
-        "json" => "JSON",
-        "css" => "CSS",
-        "yml" | "yaml" => "YAML",
+        "json" | "geojson" | "topojson" | "prettierrc" => "JSON",
+        "css" | "postcss" | "pcss" => "CSS",
+        "yml" | "yaml" | "clang-format" | "clangd" | "bst" => "YAML",
         _ => "Texte",
     }
 }

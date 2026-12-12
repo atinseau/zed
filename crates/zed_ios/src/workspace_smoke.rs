@@ -31,6 +31,8 @@ fn check_documents(
     let first = workspace.tabs[0].editor.clone();
     first.update(cx, |editor, cx| editor.set_text("unsaved", window, cx));
     workspace.tabs[0].dirty = true;
+    ensure!(workspace.sidebar && workspace.header_title(true, true) == "● a.txt");
+    ensure!(workspace.header_title(true, false) == "Zed");
     // Files may have removed the path even though its editor is still alive.
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);

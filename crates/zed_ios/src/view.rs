@@ -70,6 +70,23 @@ fn button(
         .into_any_element()
 }
 impl Workspace {
+    pub(super) fn header_title(&self, tiny: bool, file_visible: bool) -> String {
+        if tiny
+            && file_visible
+            && let Some(tab) = self.tabs.get(self.active)
+        {
+            let filename = leaf(&tab.path);
+            return if tab.dirty {
+                format!("● {filename}")
+            } else {
+                filename.to_owned()
+            };
+        }
+        self.project
+            .as_ref()
+            .map_or("Zed", Project::name)
+            .to_owned()
+    }
     pub(super) fn wide(window: &Window) -> bool {
         window.viewport_size().width
             - window.insets().safe_area.left
@@ -921,19 +938,7 @@ impl Render for Workspace {
                     },
                     BLUE,
                 ))
-                .child(label(
-                    if tiny
-                        && !show_panel
-                        && let Some(tab) = self.tabs.get(self.active)
-                    {
-                        tab.path.clone()
-                    } else {
-                        self.project
-                            .as_ref()
-                            .map_or("Zed", Project::name)
-                            .to_owned()
-                    },
-                )),
+                .child(label(self.header_title(tiny, file_visible))),
         );
         if let Some(tab) = self.tabs.get(self.active)
             && file_visible

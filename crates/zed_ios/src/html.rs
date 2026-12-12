@@ -131,6 +131,42 @@ impl Origin {
     }
 }
 
+fn edit_html(
+    editor: &mut Editor,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+    caret: Option<usize>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Result<()> {
+    ensure!(
+        editor.marked_text_range(window, cx).is_none(),
+        "Terminez la saisie puis réessayez"
+    );
+    ensure!(!editor.read_only(cx), "Document en lecture seule");
+    let snapshot = editor.buffer().read(cx).read(cx);
+    let offset = |index: usize| -> Result<_> {
+        let utf16 = editor::MultiBufferOffsetUtf16::default() + index;
+        ensure!(
+            snapshot.clip_offset_utf16(utf16, editor::Bias::Left) == utf16,
+            "Position HTML invalide"
+        );
+        Ok(snapshot.offset_utf16_to_offset(utf16))
+    };
+    let bytes = offset(range.start)?..offset(range.end)?;
+    drop(snapshot);
+    editor.finalize_last_transaction(cx);
+    editor.transact(window, cx, |editor, window, cx| {
+        editor.edit([(bytes, replacement)], cx);
+        if let Some(delta) = caret {
+            let position = range.start + delta;
+            editor.set_selected_text_range(position..position, window, cx);
+        }
+    });
+    editor.finalize_last_transaction(cx);
+    Ok(())
+}
+
 impl Workspace {
     pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
         self.html_items.clear();
@@ -211,14 +247,18 @@ impl Workspace {
                     Ok(mut reply) => {
                         if let Some(formatted) = reply.formatted {
                             if formatted != source {
-                                editor.update(c, |ed, c| {
-                                    ed.replace_text_in_range(
-                                        Some(0..source.encode_utf16().count()),
+                                if let Err(error) = editor.update(c, |editor, cx| {
+                                    edit_html(
+                                        editor,
+                                        0..source.encode_utf16().count(),
                                         &formatted,
+                                        None,
                                         w,
-                                        c,
+                                        cx,
                                     )
-                                });
+                                }) {
+                                    s.message(error.to_string(), true, c);
+                                }
                             }
                         } else if reply.items.is_empty() && op != "auto" {
                             s.message(
@@ -259,16 +299,19 @@ impl Workspace {
             return;
         }
         self.focus(w, cx);
-        tab.editor.update(cx, |ed, c| {
+        let result = tab.editor.update(cx, |editor, cx| {
             if let Some(text) = &item.insert {
-                ed.replace_text_in_range(Some(item.start..item.end), text, w, c);
-                let pos = item.start + item.caret.unwrap_or_else(|| text.encode_utf16().count());
-                ed.set_selected_text_range(pos..pos, w, c);
+                let caret = item.caret.unwrap_or_else(|| text.encode_utf16().count());
+                edit_html(editor, item.start..item.end, text, Some(caret), w, cx)
             } else {
-                ed.set_selected_text_range(item.start..item.end, w, c);
-                ed.request_autoscroll(Autoscroll::center(), c);
+                editor.set_selected_text_range(item.start..item.end, w, cx);
+                editor.request_autoscroll(Autoscroll::center(), cx);
+                Ok(())
             }
         });
+        if let Err(error) = result {
+            self.message(error.to_string(), true, cx);
+        }
         self.html_generation += 1;
         self.html_items.clear();
         cx.notify();
@@ -320,4 +363,27 @@ pub(super) fn check_selection(
         ensure!(editor.read(cx).text(cx) == "<section>");
     }
     Ok(())
+}
+
+#[cfg(target_env = "sim")]
+pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
+    let source = "<div><div><pre> 🦀\n    a</pre></div></div>";
+    let formatted = request("format", source, 0)?.formatted.context("format")?;
+    ensure!(formatted == "<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>");
+    let buffer = cx.new(|cx| Buffer::local(source, cx));
+    let editor = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+    editor.update(cx, |editor, cx| {
+        let range = 0..source.encode_utf16().count();
+        edit_html(editor, range.clone(), &formatted, None, window, cx)?;
+        ensure!(editor.text(cx) == formatted);
+        editor.undo(&Undo, window, cx);
+        ensure!(editor.text(cx) == source);
+        editor.redo(&Redo, window, cx);
+        ensure!(editor.text(cx) == formatted);
+        editor.replace_and_mark_text_in_range(Some(1..2), "あ", Some(1..1), window, cx);
+        let marked = editor.text(cx);
+        ensure!(edit_html(editor, range, &formatted, None, window, cx).is_err());
+        ensure!(editor.text(cx) == marked);
+        Ok(())
+    })
 }

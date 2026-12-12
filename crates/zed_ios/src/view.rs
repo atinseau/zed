@@ -19,6 +19,23 @@ fn request_keyboard(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut A
     }
 }
 
+pub(super) fn suggestion_page(
+    width: f32,
+    count: usize,
+    first: usize,
+    label_width: f32,
+) -> std::ops::Range<usize> {
+    // Reserve the close button and, when needed, both navigation targets.
+    let room = if count as f32 * label_width <= width - 40. {
+        width - 40.
+    } else {
+        width - 120.
+    };
+    let capacity = ((room / label_width) as usize).max(1);
+    let start = first.min(count.saturating_sub(1)) / capacity * capacity;
+    start..(start + capacity).min(count)
+}
+
 fn row() -> gpui::Div {
     div().flex().items_center()
 }
@@ -403,7 +420,8 @@ impl Workspace {
         available: gpui::Pixels,
         show_keys: bool,
         tiny: bool,
-        cx: &Cx,
+        window: &mut Window,
+        cx: &mut Cx,
     ) -> gpui::Div {
         use theme::ActiveTheme;
         let colors = cx.theme().colors();
@@ -543,48 +561,93 @@ impl Workspace {
             ));
         }
         let mut content = if tiny { body } else { body.child(tabs) };
-        if is_html {
-            if !self.html_items.is_empty() {
-                let mut results = row()
-                    .id("html-items")
-                    .overflow_x_scroll()
-                    .flex_1()
-                    .min_w_0();
-                for (index, item) in self.html_items.iter().cloned().enumerate() {
-                    results = results.child(
-                        row()
-                            .id(("html-choice", index))
-                            .px_3()
-                            .flex_none()
-                            .h(px(38.))
-                            .border_r_1()
-                            .border_color(rgb(LINE))
-                            .child(item.label.clone())
-                            .on_click(cx.listener(move |workspace, _, window, cx| {
-                                workspace.choose_html_item(&item, window, cx)
-                            })),
-                    );
-                }
-                content = content.child(
+        if is_html && !self.html_items.is_empty() {
+            let first =
+                window.use_keyed_state(("html-page", self.html_generation as usize), cx, |_, _| {
+                    0usize
+                });
+            let longest = self
+                .html_items
+                .iter()
+                .map(|item| item.label.chars().count())
+                .max()
+                .unwrap_or_default();
+            let page = suggestion_page(
+                f32::from(available),
+                self.html_items.len(),
+                *first.read(cx),
+                (longest as f32 * 9. + 24.).max(80.),
+            );
+            let mut results = row().id("html-items").flex_1().min_w_0();
+            if page.start > 0 {
+                let first = first.clone();
+                let previous = page.start - 1;
+                results = results.child(button(
+                    cx,
+                    "previous-html",
+                    "chevron_left",
+                    "",
+                    BLUE,
+                    move |_, _, cx| {
+                        first.update(cx, |index, cx| {
+                            *index = previous;
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            for index in page.clone() {
+                let item = self.html_items[index].clone();
+                results = results.child(
                     row()
-                        .h(px(40.))
-                        .flex_none()
-                        .bg(rgb(SELECT))
-                        .text_color(rgb(TEXT))
-                        .child(results)
-                        .child(button(
-                            cx,
-                            "hide-html",
-                            "close",
-                            "",
-                            TEXT,
-                            |workspace, _, cx| {
-                                workspace.html_items.clear();
-                                cx.notify();
-                            },
-                        )),
+                        .id(("html-choice", index))
+                        .px_2()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(38.))
+                        .border_r_1()
+                        .border_color(rgb(LINE))
+                        .child(label(item.label.clone()))
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.choose_html_item(&item, window, cx)
+                        })),
                 );
             }
+            if page.end < self.html_items.len() {
+                let next = page.end;
+                results = results.child(button(
+                    cx,
+                    "next-html",
+                    "chevron_right",
+                    "",
+                    BLUE,
+                    move |_, _, cx| {
+                        first.update(cx, |index, cx| {
+                            *index = next;
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            content = content.child(
+                row()
+                    .h(px(40.))
+                    .flex_none()
+                    .bg(rgb(SELECT))
+                    .text_color(rgb(TEXT))
+                    .child(results)
+                    .child(button(
+                        cx,
+                        "hide-html",
+                        "close",
+                        "",
+                        TEXT,
+                        |workspace, _, cx| {
+                            workspace.html_items.clear();
+                            cx.notify();
+                        },
+                    )),
+            );
         }
         let field = div();
         #[cfg(target_env = "sim")]
@@ -1022,6 +1085,7 @@ impl Render for Workspace {
                     },
                 show_keys,
                 tiny,
+                window,
                 cx,
             ));
         }

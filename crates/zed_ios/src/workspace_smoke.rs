@@ -1,6 +1,17 @@
 use super::*;
 
 pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
+    for width in [180., 320., 390., 650., 900.] {
+        let mut start = 0;
+        while start < 48 {
+            let page = view::suggestion_page(width, 48, start, 96.);
+            ensure!(page.start == start && !page.is_empty() && page.end <= 48);
+            if start > 0 {
+                ensure!(view::suggestion_page(width, 48, start - 1, 96.).end == start);
+            }
+            start = page.end;
+        }
+    }
     for input in ["\nmain.rs", "main\n.rs", "main.rs\n"] {
         let mut text = input.to_owned();
         ensure!(take_return(&mut text)? && text == "main.rs" && !take_return(&mut text)?);

@@ -74,6 +74,16 @@ fn check_documents(
     failed_profile_write(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
     folded_targets(workspace, window, cx)?;
+    workspace.locals = vec!["known".into()];
+    workspace.projects_listed(Err(anyhow::anyhow!("inaccessible")), cx);
+    workspace.activate(0, window, cx);
+    ensure!(
+        workspace.locals == ["known"]
+            && workspace.error
+            && workspace.notice.contains("inaccessible")
+    );
+    workspace.tabs[0].path = "fallback.rs".into();
+    ensure!(workspace.tabs[0].language_name().as_ref() == "Texte");
     Ok(())
 }
 

@@ -385,10 +385,7 @@ impl Workspace {
                         Panel::Files => {
                             workspace.choose(workspace.directory.clone(), true, window, cx)
                         }
-                        Panel::Projects => match storage::local_projects() {
-                            Ok(projects) => workspace.locals = projects,
-                            Err(error) => workspace.message(error.to_string(), true, cx),
-                        },
+                        Panel::Projects => workspace.refresh_projects(cx),
                         Panel::Extensions => {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
@@ -979,11 +976,7 @@ impl Render for Workspace {
             );
         }
         if file_visible && let Some(tab) = self.tabs.get(self.active) {
-            let language = if html_active {
-                "HTML"
-            } else {
-                languages::name(&tab.path)
-            };
+            let language = tab.language_name();
             let color = if self.file_menu_open { BLUE } else { TEXT };
             top = top.child(
                 row()

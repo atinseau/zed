@@ -52,6 +52,13 @@ struct Document {
     _subscription: gpui::Subscription,
 }
 impl Document {
+    fn language_name(&self) -> SharedString {
+        self.language
+            .as_ref()
+            .map(|language| language.name().into())
+            .unwrap_or_else(|| "Texte".into())
+    }
+
     fn unchanged(&self, text: &str) -> bool {
         let mut original = self.base.clone();
         language::LineEnding::normalize(&mut original);
@@ -126,7 +133,7 @@ impl Session {
     fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
         let project = Project::Local(name);
         let mut directory = parent(&active).to_owned();
-        let list = |path| storage::perform(&project, path, &Operation::List, None);
+        let list = |path: &str| storage::perform(&project, path, &Operation::List, None);
         let listing = list(&directory).or_else(|error| {
             if directory.is_empty() {
                 return Err(error);
@@ -180,6 +187,7 @@ struct Workspace {
     profiles: Profiles,
     project: Option<Project>,
     locals: Vec<String>,
+    project_refresh: Option<gpui::Task<()>>,
     panel: Panel,
     sidebar: bool,
     compact_panel: bool,
@@ -217,10 +225,6 @@ impl Workspace {
             notice = format!("Réglages : {error}");
             WorkspaceSettings::default()
         });
-        let locals = storage::local_projects().unwrap_or_else(|error| {
-            notice = error.to_string();
-            Vec::new()
-        });
         let input = cx.new(|cx| Editor::single_line(window, cx));
         Self {
             settings,
@@ -231,7 +235,8 @@ impl Workspace {
             menu_open: false,
             file_menu_open: false,
             project: None,
-            locals,
+            locals: Vec::new(),
+            project_refresh: None,
             panel: Panel::Projects,
             sidebar: true,
             compact_panel: false,
@@ -374,7 +379,7 @@ impl Workspace {
             Form::Project => {
                 self.can_switch()?;
                 storage::new_project(&text)?;
-                self.locals = storage::local_projects()?;
+                self.refresh_projects(cx);
                 self.dismiss(window, cx);
                 self.open_project(Project::Local(text), window, cx);
             }
@@ -723,7 +728,11 @@ impl Workspace {
                 .map(|support| support.language.clone())
         } else {
             languages::load(&path, cx).unwrap_or_else(|error| {
-                self.message(format!("Grammaire : {error}"), true, cx);
+                self.message(
+                    format!("{path} · Texte sans coloration · {error}"),
+                    true,
+                    cx,
+                );
                 None
             })
         };
@@ -798,7 +807,7 @@ impl Workspace {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             self.message(
-                "Transfert en cours · Réessayez tab’enregistrer ensuite",
+                "Transfert en cours · Réessayez d’enregistrer ensuite",
                 true,
                 cx,
             );
@@ -814,14 +823,32 @@ impl Workspace {
             self.execute(path, Operation::Save { base, text }, window, cx);
         }
     }
+    fn refresh_projects(&mut self, cx: &mut Context<Self>) {
+        let listing = cx.background_spawn(async { storage::local_projects() });
+        self.project_refresh = Some(cx.spawn(async move |workspace, cx| {
+            let result = listing.await;
+            if let Err(error) =
+                workspace.update(cx, |workspace, cx| workspace.projects_listed(result, cx))
+            {
+                eprintln!("Projects: {error}");
+            }
+        }));
+    }
+
+    fn projects_listed(&mut self, result: Result<Vec<String>>, cx: &mut Context<Self>) {
+        match result {
+            Ok(projects) => self.locals = projects,
+            Err(error) => self.message(format!("Projets · {error:#}"), true, cx),
+        }
+        cx.notify();
+    }
+
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() {
             self.dismiss(window, cx);
         }
-        if panel == Panel::Projects
-            && let Ok(locals) = storage::local_projects()
-        {
-            self.locals = locals;
+        if panel == Panel::Projects {
+            self.refresh_projects(cx);
         }
         self.menu_open = false;
         self.file_menu_open = false;
@@ -962,6 +989,7 @@ pub fn run() -> Result<()> {
                         }
                         return;
                     }
+                    this.refresh_projects(cx);
                     this.restore(window, cx);
                     #[cfg(target_env = "sim")]
                     smoke::market_test(this, window, cx);

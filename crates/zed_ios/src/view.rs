@@ -813,7 +813,7 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn edit(&mut self, action: &str, window: &mut Window, cx: &mut Cx) {
+    pub(super) fn edit(&mut self, action: &str, window: &mut Window, cx: &mut Cx) {
         if let Some(tab) = self.tabs.get(self.active) {
             self.focus(window, cx);
             tab.editor.update(cx, |editor, cx| match action {

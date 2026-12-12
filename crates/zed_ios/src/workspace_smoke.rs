@@ -491,8 +491,17 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
                         editor.selected_text_range(false, window, cx)
                     });
                     assert_eq!(selection.map(|selection| selection.range), Some(3..7));
-                    eprintln!("ZED_IOS_WORKSPACE_OK");
-                    eprintln!("ZED_IOS_WINDOW_OK");
+                    window
+                        .spawn(cx, async move |cx| {
+                            match save_and_close_on_disk(workspace.downgrade(), cx).await {
+                                Ok(()) => {
+                                    eprintln!("ZED_IOS_WORKSPACE_OK");
+                                    eprintln!("ZED_IOS_WINDOW_OK");
+                                }
+                                Err(error) => eprintln!("Smoke failed: {error:#}"),
+                            }
+                        })
+                        .detach();
                 });
             });
         }
@@ -523,4 +532,69 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
             });
         }
     })
+}
+
+async fn save_and_close_on_disk(
+    view: gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    // Recreate only the disposable session's deleted folder, exclusively.
+    let Some(Project::Local(name)) =
+        view.read_with(cx, |workspace, _| workspace.project.clone())?
+    else {
+        anyhow::bail!("Missing local session")
+    };
+    ensure!(name.starts_with("Workspace-"));
+    storage::new_project(&name)?;
+    let directory = storage::projects().join(name);
+    let result = async {
+        let path = directory.join("a.txt");
+        view.update_in(cx, |workspace, window, cx| {
+            workspace.edit("draft", window, cx);
+        })?;
+        for (replacement, edit, expected, draft) in [
+            (Some("external"), false, "external", Some("🦀 draft")),
+            (Some("🦀 text"), true, "🦀 draft", Some("🦀 draft!")),
+            (None, false, "🦀 draft!", None),
+        ] {
+            if let Some(text) = replacement {
+                std::fs::write(&path, text)?;
+            }
+            view.update_in(cx, |workspace, window, cx| -> Result<()> {
+                ensure!(workspace.tabs.first().is_some_and(|tab| tab.dirty));
+                workspace.close(0, window, cx);
+                ensure!(matches!(workspace.form, Some(Form::Close(..))));
+                workspace.save_and_close(window, cx);
+                ensure!(workspace.busy && workspace.tabs.len() == 1);
+                if edit {
+                    workspace.edit("!", window, cx);
+                }
+                Ok(())
+            })??;
+            for _ in 0..200 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(10))
+                    .await;
+                if !view.read_with(cx, |workspace, _| workspace.busy)? {
+                    break;
+                }
+            }
+            ensure!(std::fs::read_to_string(&path)? == expected);
+            view.read_with(cx, |workspace, cx| -> Result<()> {
+                ensure!(!workspace.busy);
+                if let Some(draft) = draft {
+                    let tab = workspace.tabs.first().context("lost draft")?;
+                    ensure!(workspace.error && tab.dirty);
+                    ensure!(tab.editor.read(cx).text(cx) == draft);
+                } else {
+                    ensure!(!workspace.error && workspace.tabs.is_empty());
+                }
+                Ok(())
+            })??;
+        }
+        Ok(())
+    }
+    .await;
+    std::fs::remove_dir_all(directory)?;
+    result
 }

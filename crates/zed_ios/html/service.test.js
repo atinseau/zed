@@ -46,3 +46,13 @@ test("reject unsavable formatted output", () => {
     const source = "<div>".repeat(90) + "<hr>".repeat(12500) + "</div>".repeat(90)
     assert.match(request("format", source).error, /2 Mio/)
 })
+
+test("French diagnostics keep the parse5 code and UTF-16 position", () => {
+    const text = "🦀\n<title"
+    const issue = request("check", text).items.find(item => item.code === "eof-in-tag")
+    assert.equal(issue.label, "L2 · Balise incomplète en fin de fichier")
+    assert.equal(issue.start, text.length)
+    const duplicate = request("check", "<img src='a' src='b'>").items[0]
+    assert.equal(duplicate.label, "L1 · Attribut en double")
+    assert.equal(duplicate.code, "duplicate-attribute")
+})

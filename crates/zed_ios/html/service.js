@@ -51,6 +51,40 @@ function fits(text, limit) {
     return true
 }
 
+const diagnostics = new Map(Object.entries({
+    "eof-in-tag": "Balise incomplète en fin de fichier",
+    "eof-before-tag-name": "Nom de balise manquant après « < »",
+    "missing-end-tag-name": "Nom manquant après « </ »",
+    "invalid-first-character-of-tag-name": "Le nom de balise commence par un caractère invalide",
+    "end-tag-with-attributes": "Supprimez les attributs de la balise fermante",
+    "end-tag-without-matching-open-element": "Balise fermante sans balise ouvrante",
+    "closing-of-element-with-open-child-elements": "Fermez d’abord les balises imbriquées",
+    "end-tag-with-trailing-solidus": "Supprimez le « / » final de la balise fermante",
+    "unexpected-solidus-in-tag": "« / » inattendu dans la balise",
+    "non-void-html-element-start-tag-with-trailing-solidus": "Utilisez une balise fermante au lieu de « /> »",
+    "unexpected-question-mark-instead-of-tag-name": "Nom de balise attendu à la place de « ? »",
+    "duplicate-attribute": "Attribut en double",
+    "missing-attribute-value": "Valeur d’attribut manquante",
+    "missing-whitespace-between-attributes": "Séparez les attributs par une espace",
+    "unexpected-equals-sign-before-attribute-name": "« = » inattendu avant le nom de l’attribut",
+    "unexpected-character-in-attribute-name": "Caractère invalide dans le nom de l’attribut",
+    "unexpected-character-in-unquoted-attribute-value": "Entourez la valeur de l’attribut de guillemets",
+    "unknown-named-character-reference": "Entité HTML inconnue",
+    "missing-semicolon-after-character-reference": "Terminez l’entité HTML par « ; »",
+    "eof-in-comment": "Commentaire non fermé en fin de fichier",
+    "nested-comment": "Commentaire imbriqué",
+    "incorrectly-opened-comment": "Commencez le commentaire par « <!-- »",
+    "incorrectly-closed-comment": "Terminez le commentaire par « --> »",
+}))
+
+function diagnostic(code) {
+    if (diagnostics.has(code)) return diagnostics.get(code)
+    if (code.includes("doctype")) return "Déclaration DOCTYPE incorrecte"
+    if (code.includes("character")) return "Caractère HTML invalide"
+    if (code.startsWith("eof-")) return "Élément incomplet en fin de fichier"
+    return "Vérifiez la syntaxe HTML à cet endroit"
+}
+
 function run({op,text,cursor}){
     const doc=TextDocument.create("file:///index.html","html",1,text)
     if (op === "format") {
@@ -64,12 +98,12 @@ function run({op,text,cursor}){
     const html=service.parseHTMLDocument(doc)
     if(op==="check"){
         const issues=[]
-        function report(offset,label){
+        function report(offset,label,code){
             if(issues.length>=40)return
             const line=doc.positionAt(offset).line+1
-            issues.push({start:offset,end:offset,label:"L"+line+" · "+label})
+            issues.push({start:offset,end:offset,code,label:"L"+line+" · "+label})
         }
-        parseFragment(text,{onParseError:e=>report(e.startOffset,e.code)})
+        parseFragment(text,{onParseError:e=>report(e.startOffset,diagnostic(e.code),e.code)})
         const nodes=[...html.roots]
         while(nodes.length && issues.length<40){
             const node=nodes.pop()

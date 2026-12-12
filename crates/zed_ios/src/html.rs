@@ -57,6 +57,7 @@ pub(super) struct Item {
     #[serde(skip)]
     origin: Option<Origin>,
     pub label: String,
+    pub code: Option<String>,
     pub start: usize,
     pub end: usize,
     pub insert: Option<String>,

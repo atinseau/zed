@@ -19,7 +19,11 @@ impl russh_sftp::server::Handler for Files {
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
         Ok(Name {
             id,
-            files: vec![File::dummy(path)],
+            files: vec![File::dummy(if path == "." {
+                "/project".into()
+            } else {
+                path
+            })],
         })
     }
     async fn open(
@@ -128,10 +132,12 @@ pub(crate) fn check() -> Result<()> {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, Files::default()));
             let session = SftpSession::new(client).await?;
-            let remote = Remote::parse("test@host/project")?;
+            ensure!(home_relative("/home/user", "~/code/zed") == "/home/user/code/zed");
+            ensure!(home_relative("/", "~") == "/");
+            let remote:Remote = serde_json::from_value(serde_json::json!({"label":"import","host":"host","user":"test","port":22,"root":"~/code"}))?;
             let copy = Operation::Copy("contents".into());
             ensure!(transfer(&session, &remote, "file", &copy).await.is_err());
-            ensure!(!session.try_exists("/project/file").await?);
+            ensure!(!session.try_exists("/project/code/file").await?);
             ensure!(matches!(
                 transfer(&session, &remote, "file", &copy).await?,
                 Reply::Created
@@ -141,7 +147,7 @@ pub(crate) fn check() -> Result<()> {
                     .await
                     .is_err()
             );
-            ensure!(read(&session, "/project/file").await? == "contents");
+            ensure!(read(&session, "/project/code/file").await? == "contents");
             session.close().await?;
             task.abort();
             Ok(())

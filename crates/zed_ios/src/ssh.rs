@@ -174,14 +174,32 @@ async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>
     }
     result
 }
+fn home_relative(home: &str, configured: &str) -> String {
+    let relative = configured.trim_start_matches('~').trim_start_matches('/');
+    if relative.is_empty() {
+        home.to_owned()
+    } else {
+        format!("{}/{relative}", home.trim_end_matches('/'))
+    }
+}
+
 async fn transfer(
     session: &SftpSession,
     server: &Remote,
     rel: &str,
     op: &Operation,
 ) -> Result<Reply> {
+    let configured = if server.root == "~" || server.root.starts_with("~/") {
+        let home = session
+            .canonicalize(".")
+            .await
+            .context("Dossier personnel distant introuvable")?;
+        home_relative(&home, &server.root)
+    } else {
+        server.root.clone()
+    };
     let root = session
-        .canonicalize(server.root.as_str())
+        .canonicalize(configured)
         .await
         .context("Dossier distant introuvable")?;
     let path = if rel.is_empty() {

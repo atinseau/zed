@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
+
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         for file in ["service.m", "service.js", "build.mjs", "package-lock.json"] {

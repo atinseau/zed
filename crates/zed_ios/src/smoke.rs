@@ -2,10 +2,10 @@ use super::*;
 use storage::perform;
 
 fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
-    let run = |path: &str, op: Operation| perform(project, path, &op, pin.clone());
-    let dir = format!("test-{}", uuid::Uuid::new_v4());
-    run(&dir, Operation::NewFolder)?;
-    let path = join(&dir, "été.rs");
+    let run = |path: &str, operation: Operation| perform(project, path, &operation, pin.clone());
+    let directory = format!("test-{}", uuid::Uuid::new_v4());
+    run(&directory, Operation::NewFolder)?;
+    let path = join(&directory, "été.rs");
     let source = "// édition depuis iOS 🦀\nfn main() {}\n".to_string();
     ensure!(matches!(run(&path, Operation::NewFile)?, Reply::Created));
     ensure!(run(&path, Operation::NewFile).is_err());
@@ -15,44 +15,52 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     };
     ensure!(matches!(run(&path, save.clone())?, Reply::Saved));
     ensure!(run(&path, save).is_err());
-    ensure!(matches!(run(&path,Operation::Read)?,Reply::Document(t) if t==source));
-    let copy = join(&dir, "copie.rs");
+    ensure!(matches!(run(&path, Operation::Read)?, Reply::Document(text) if text == source));
+    let copy = join(&directory, "copie.rs");
     run(&copy, Operation::Copy(source.clone()))?;
-    ensure!(matches!(run(&copy,Operation::Read)?,Reply::Document(t) if t==source));
-    ensure!(matches!(run(&dir,Operation::List)?,Reply::Entries(v) if v.len()==2));
+    ensure!(matches!(run(&copy, Operation::Read)?, Reply::Document(text) if text == source));
+    ensure!(
+        matches!(run(&directory, Operation::List)?, Reply::Entries(entries) if entries.len() == 2)
+    );
     ensure!(run("../outside", Operation::Read).is_err());
     Ok(())
 }
-pub(super) fn check(w: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
+
+pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
     for (_, name) in view::COMMANDS {
         if !name.is_empty() {
             view::editor_action(name, cx)?;
         }
     }
     eprintln!("ZED_IOS_COMMANDS_OK");
-    for ext in [
+    for extension in [
         "rs", "c", "py", "go", "js", "ts", "tsx", "yaml", "json", "css",
     ] {
-        ensure!(languages::load(&format!("code.{ext}"), cx)?.is_some());
+        ensure!(languages::load(&format!("code.{extension}"), cx)?.is_some());
     }
     eprintln!("ZED_IOS_LANGUAGES_OK");
     let text = "fn main() {}\n";
-    let buf = cx.new(|cx| Buffer::local(text, cx));
-    let editor = cx.new(|cx| Editor::for_buffer(buf, None, w, cx));
-    editor.update(cx, |ed, cx| {
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let editor = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+    editor.update(cx, |editor, cx| {
         let marker = "// iOS 🦀\n";
-        ed.replace_text_in_range(None, marker, w, cx);
-        let len = marker.encode_utf16().count();
-        assert_eq!(ed.text_length_utf16(w, cx), Some(text.len() + len));
-        ed.set_selected_text_range(0..len, w, cx);
+        editor.replace_text_in_range(None, marker, window, cx);
+        let marker_length = marker.encode_utf16().count();
         assert_eq!(
-            ed.selected_text_range(false, w, cx).map(|s| s.range),
-            Some(0..len)
+            editor.text_length_utf16(window, cx),
+            Some(text.len() + marker_length)
         );
-        ed.undo(&Undo, w, cx);
-        assert_eq!(ed.text(cx), text);
-        ed.redo(&Redo, w, cx);
-        assert_eq!(ed.text(cx), format!("{marker}{text}"));
+        editor.set_selected_text_range(0..marker_length, window, cx);
+        assert_eq!(
+            editor
+                .selected_text_range(false, window, cx)
+                .map(|selection| selection.range),
+            Some(0..marker_length)
+        );
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), text);
+        editor.redo(&Redo, window, cx);
+        assert_eq!(editor.text(cx), format!("{marker}{text}"));
     });
     eprintln!("ZED_IOS_EDIT_UNDO_OK");
     let name = format!("Local-{}", uuid::Uuid::new_v4());
@@ -70,7 +78,7 @@ pub(super) fn check(w: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
         let pair = storage::paired().context("missing local pairing")?;
         let project = Project::Server(pair.server);
         ensure!(
-            matches!(perform(&project,"",&Operation::List,None)?,Reply::Trust(key) if key==pair.pin)
+            matches!(perform(&project, "", &Operation::List, None)?, Reply::Trust(key) if key == pair.pin)
         );
         let Err(error) = perform(&project, "", &Operation::List, Some("wrong".into())) else {
             anyhow::bail!("Incorrect SSH fingerprint accepted");
@@ -85,7 +93,7 @@ pub(super) fn check(w: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>) {
+pub(super) fn market_test(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     use theme::ActiveTheme;
     let Ok(stage) = std::env::var("ZED_IOS_MARKET_CHECK") else {
         return;
@@ -93,19 +101,19 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
     if stage == "verify" {
         let result = (|| -> Result<()> {
             for id in ["catppuccin", "tokyo-night"] {
-                let ext = this
+                let extension = this
                     .market
                     .installed
                     .get(id)
                     .context("Extension non restaurée")?;
-                for name in &ext.variants {
+                for name in &extension.variants {
                     theme::ThemeRegistry::global(cx).get(name)?;
                 }
                 eprintln!(
                     "RESTORED {} {} · {} variants",
                     id,
-                    ext.version,
-                    ext.variants.len()
+                    extension.version,
+                    extension.variants.len()
                 );
             }
             ensure!(
@@ -116,21 +124,21 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
             eprintln!("ZED_MARKET_RESTART_OK");
             Ok(())
         })();
-        if let Err(e) = result {
-            eprintln!("MARKET_FAILED {e:#}");
+        if let Err(error) = result {
+            eprintln!("MARKET_FAILED {error:#}");
         }
         return;
     }
     if stage == "remove-test" {
         let result = (|| -> Result<()> {
             for id in ["html", "tokyo-night", "catppuccin"] {
-                if let Some(ext) = this.market.installed.get(id) {
-                    let names = ext.variants.clone();
+                if let Some(extension) = this.market.installed.get(id) {
+                    let names = extension.variants.clone();
                     this.remove_extension(id, cx)?;
                     ensure!(
                         names
                             .iter()
-                            .all(|n| theme::ThemeRegistry::global(cx).get(n).is_err())
+                            .all(|name| theme::ThemeRegistry::global(cx).get(name).is_err())
                     );
                     ensure!(
                         !storage::data()
@@ -145,13 +153,13 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
             eprintln!("ZED_MARKET_REMOVE_OK");
             Ok(())
         })();
-        if let Err(e) = result {
-            eprintln!("MARKET_FAILED {e:#}");
+        if let Err(error) = result {
+            eprintln!("MARKET_FAILED {error:#}");
         }
         return;
     }
     if stage == "view" {
-        this.toggle(Panel::Extensions, w, cx);
+        this.toggle(Panel::Extensions, window, cx);
         this.market.expanded = Some("tokyo-night".to_owned());
         return;
     }
@@ -162,7 +170,7 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
     if only_html {
         this.refresh_extensions("html".into(), cx);
     } else {
-        this.toggle(Panel::Extensions, w, cx);
+        this.toggle(Panel::Extensions, window, cx);
     }
     cx.spawn(async move |view, cx| {
         let result = async {
@@ -186,7 +194,7 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
                                 .market
                                 .items
                                 .iter()
-                                .find(|i| i.id.as_ref() == id)
+                                .find(|item| item.id.as_ref() == id)
                                 .context("Extension absente du catalogue")?
                                 .clone();
                             ensure!(market::supported(&item));
@@ -199,7 +207,7 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
                                 ("catppuccin", "Catppuccin Mocha"),
                                 ("tokyo-night", "Tokyo Night"),
                             ] {
-                                let ext = this
+                                let extension = this
                                     .market
                                     .installed
                                     .get(id)
@@ -207,8 +215,8 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
                                 eprintln!(
                                     "INSTALLED {} {} · {} variants",
                                     id,
-                                    ext.version,
-                                    ext.variants.len()
+                                    extension.version,
+                                    extension.variants.len()
                                 );
                                 this.choose_theme(name, cx)?;
                                 ensure!(cx.theme().name.as_ref() == name);
@@ -221,7 +229,7 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
                                 .market
                                 .items
                                 .iter()
-                                .find(|i| i.id.as_ref() == "html")
+                                .find(|item| item.id.as_ref() == "html")
                                 .context("HTML absent")?
                                 .clone();
                             ensure!(market::supported(&html));
@@ -245,8 +253,8 @@ pub(super) fn market_test(this: &mut Workspace, w: &mut Window, cx: &mut Context
             anyhow::bail!("Délai dépassé")
         }
         .await;
-        if let Err(e) = result {
-            eprintln!("MARKET_FAILED {e:#}");
+        if let Err(error) = result {
+            eprintln!("MARKET_FAILED {error:#}");
         }
     })
     .detach();
@@ -261,15 +269,15 @@ fn check_html(this: &Workspace) -> Result<()> {
     ensure!(
         items
             .iter()
-            .any(|i| i.label == "div" && i.start == text.encode_utf16().count() - 2)
+            .any(|item| item.label == "div" && item.start == text.encode_utf16().count() - 2)
     );
-    let attrs = html::request("complete", "<img sr", 7)?.items;
-    ensure!(attrs.iter().any(|i| i.label == "src"));
+    let attributes = html::request("complete", "<img sr", 7)?.items;
+    ensure!(attributes.iter().any(|item| item.label == "src"));
     ensure!(
         html::request("complete", "<section>", 9)?
             .items
             .iter()
-            .any(|i| i.label == "</section>")
+            .any(|item| item.label == "</section>")
     );
     let formatted = html::request("format", "<html><body><p>Hi</p></body></html>", 0)?
         .formatted
@@ -279,9 +287,9 @@ fn check_html(this: &Workspace) -> Result<()> {
     ensure!(
         issues
             .iter()
-            .any(|i| i.label.contains("duplicate-attribute"))
+            .any(|item| item.label.contains("duplicate-attribute"))
     );
-    ensure!(issues.iter().any(|i| i.label.contains("non fermée")));
+    ensure!(issues.iter().any(|item| item.label.contains("non fermée")));
     ensure!(
         html::request("check", "<section><p>Hi</p></section>", 0)?
             .items

@@ -1,0 +1,280 @@
+use crate::storage::{self, Entry, Operation, Remote, Reply};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use russh::{
+    client,
+    keys::{
+        PrivateKey, PrivateKeyWithHashAlg, PublicKeyBase64, PublicKeyOrCertificate,
+        ssh_key::private::Ed25519Keypair,
+    },
+};
+use russh_sftp::{
+    client::SftpSession,
+    protocol::{FileAttributes, OpenFlags},
+};
+use security_framework::passwords::{get_generic_password, set_generic_password};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroizing;
+
+fn identity() -> Result<PrivateKey> {
+    let service = "org.local.zed.ios.ssh";
+    let seed = match get_generic_password(service, "ed25519") {
+        Ok(value) => Zeroizing::new(value),
+        Err(error) if error.code() == -25300 => {
+            let value = Zeroizing::new(rand::random::<[u8; 32]>().to_vec());
+            set_generic_password(service, "ed25519", &value).context("Trousseau indisponible")?;
+            value
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Ed25519Keypair::from_seed(seed.as_slice().try_into()?).into())
+}
+pub fn public_key() -> Result<String> {
+    Ok(identity()?.public_key().to_openssh()?)
+}
+
+struct CheckHost {
+    closed: Arc<tokio::sync::Notify>,
+    pin: Option<String>,
+    observed: Arc<OnceLock<String>>,
+}
+impl client::Handler for CheckHost {
+    type Error = russh::Error;
+    async fn channel_close(
+        &mut self,
+        _: russh::ChannelId,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.closed.notify_one();
+        Ok(())
+    }
+    async fn check_server_key(
+        &mut self,
+        server: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server else {
+            return Ok(false);
+        };
+        let digest = Sha256::digest(key.public_key_bytes());
+        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(digest));
+        self.observed.get_or_init(|| fingerprint.clone());
+        Ok(self.pin.as_ref() == Some(&fingerprint))
+    }
+}
+
+pub fn perform(server: &Remote, path: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), request(server, path, op, pin))
+            .await
+            .context("Délai SSH dépassé")?
+    })
+}
+
+async fn read(session: &SftpSession, path: &str) -> Result<String> {
+    let attrs = session.symlink_metadata(path).await?;
+    ensure!(
+        attrs.is_regular() && attrs.len() <= storage::MAX,
+        "Fichier non standard ou supérieur à 2 Mio"
+    );
+    let mut bytes = Vec::new();
+    session
+        .open(path)
+        .await?
+        .take(storage::MAX + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    storage::decode(bytes)
+}
+
+async fn create(session: &SftpSession, path: &str) -> Result<russh_sftp::client::fs::File> {
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(0o600);
+    Ok(session
+        .open_with_flags_and_attributes(
+            path,
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            attrs,
+        )
+        .await?)
+}
+
+async fn request(server: &Remote, rel: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
+    let observed = Arc::new(OnceLock::new());
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let check = CheckHost {
+        closed: closed.clone(),
+        pin: pin.clone(),
+        observed: observed.clone(),
+    };
+    let result = client::connect(
+        Arc::new(client::Config::default()),
+        (server.host.as_str(), server.port),
+        check,
+    )
+    .await;
+    if let Some(fp) = observed.get() {
+        match pin {
+            None => return Ok(Reply::Trust(fp.clone())),
+            Some(expected) if expected != *fp => {
+                bail!("Clé du serveur modifiée. Connexion refusée.")
+            }
+            _ => {}
+        }
+    }
+    let mut ssh = result.context("Connexion SSH impossible")?;
+    let key = PrivateKeyWithHashAlg::new(Arc::new(identity()?), None);
+    ensure!(
+        ssh.authenticate_publickey(server.user.clone(), key)
+            .await?
+            .success(),
+        "Clé refusée. Autorisez la clé publique de cet iPhone."
+    );
+    let channel = ssh.channel_open_session().await?;
+    channel.request_subsystem(true, "sftp").await?;
+    let session = SftpSession::new(channel.into_stream())
+        .await
+        .context("Service SFTP indisponible")?;
+    let result = transfer(&session, server, rel, op).await;
+    if let Err(e) = session.close().await {
+        eprintln!("SFTP close: {e}");
+    }
+    // A peer may close the transport on SFTP EOF. On a shared SSH
+    // service only the channel closes. Bound the wait for either event.
+    tokio::select! {
+        outcome=&mut ssh=>{
+            if let Err(error)=outcome && !matches!(error,russh::Error::Disconnect){
+                eprintln!("SSH end: {error}");
+            }
+            return result
+        }
+        _=closed.notified()=>{},
+        _=tokio::time::sleep(Duration::from_millis(80))=>{},
+    }
+    if !ssh.is_closed()
+        && let Err(e) = ssh
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await
+    {
+        eprintln!("SSH close: {e}");
+    }
+    // disconnect() only enqueues the request. Let russh drain it before
+    // this operation drops its current-thread Tokio runtime.
+    match tokio::time::timeout(Duration::from_millis(500), ssh).await {
+        Ok(Ok(()) | Err(russh::Error::Disconnect)) => {}
+        Ok(Err(e)) => eprintln!("SSH disconnect: {e}"),
+        Err(_) => eprintln!("SSH disconnect timed out"),
+    }
+    result
+}
+async fn transfer(
+    session: &SftpSession,
+    server: &Remote,
+    rel: &str,
+    op: &Operation,
+) -> Result<Reply> {
+    let root = session
+        .canonicalize(server.root.as_str())
+        .await
+        .context("Dossier distant introuvable")?;
+    let path = if rel.is_empty() {
+        root.clone()
+    } else {
+        format!("{}/{rel}", root.trim_end_matches('/'))
+    };
+    let checked = if matches!(
+        op,
+        Operation::NewFile | Operation::NewFolder | Operation::Copy(_)
+    ) {
+        storage::parent(&path)
+    } else {
+        &path
+    };
+    let real = session
+        .canonicalize(if checked.is_empty() { "/" } else { checked })
+        .await?;
+    ensure!(
+        real == root || real.starts_with(&format!("{}/", root.trim_end_matches('/'))),
+        "Chemin en dehors du projet"
+    );
+    match op {
+        Operation::List => {
+            let entries = session
+                .read_dir(path)
+                .await?
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let attrs = entry.metadata();
+                    (storage::valid(&name)
+                        && !name.starts_with(".zed-")
+                        && (attrs.is_regular() || attrs.is_dir()))
+                    .then(|| Entry {
+                        name,
+                        folder: attrs.is_dir(),
+                    })
+                })
+                .collect();
+            Ok(Reply::Entries(storage::sorted(entries)))
+        }
+        Operation::Read => Ok(Reply::Document(read(session, &path).await?)),
+        Operation::NewFile => {
+            create(session, &path).await?.shutdown().await?;
+            Ok(Reply::Created)
+        }
+        Operation::Copy(text) => {
+            let mut file = create(session, &path).await?;
+            file.write_all(text.as_bytes()).await?;
+            file.flush().await?;
+            file.shutdown().await?;
+            ensure!(&read(session, &path).await? == text, "Copie incomplète");
+            Ok(Reply::Created)
+        }
+        Operation::NewFolder => {
+            session.create_dir(path).await?;
+            Ok(Reply::Created)
+        }
+        Operation::Save { base, text } => {
+            ensure!(
+                &read(session, &path).await? == base,
+                "Conflit de versions. Enregistrez une copie."
+            );
+            let mode = session.metadata(&path).await?.permissions;
+            let temp = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
+            let mut file = create(session, &temp).await?;
+            let result = async {
+                file.write_all(text.as_bytes()).await?;
+                file.flush().await?;
+                if let Some(mode) = mode {
+                    let mut attrs = FileAttributes::empty();
+                    attrs.permissions = Some(mode & 0o777);
+                    file.set_metadata(attrs).await?;
+                }
+                file.shutdown().await?;
+                ensure!(&read(session, &temp).await? == text, "Écriture incomplète");
+                ensure!(
+                    &read(session, &path).await? == base,
+                    "Fichier modifié pendant le transfert"
+                );
+                ensure!(
+                    session.posix_rename(&temp, &path).await?,
+                    "Le serveur ne permet pas le remplacement atomique"
+                );
+                Ok(Reply::Saved)
+            }
+            .await;
+            if result.is_err()
+                && let Err(error) = session.remove_file(temp).await
+            {
+                eprintln!("SFTP cleanup: {error}");
+            }
+            result
+        }
+    }
+}

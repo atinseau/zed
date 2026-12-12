@@ -1,0 +1,59 @@
+use anyhow::Result;
+use language::{Language, LanguageQueries};
+use std::sync::Arc;
+use theme::ActiveTheme;
+
+pub fn name(file: &str) -> &'static str {
+    match file.rsplit('.').next().unwrap_or("") {
+        "rs" => "Rust",
+        "js" | "jsx" | "mjs" => "JavaScript",
+        "ts" => "TypeScript",
+        "tsx" => "TSX",
+        "py" => "Python",
+        "go" => "Go",
+        "c" | "h" => "C",
+        "json" => "JSON",
+        "css" => "CSS",
+        "yml" | "yaml" => "YAML",
+        _ => "Texte",
+    }
+}
+
+pub fn load(file: &str, cx: &gpui::App) -> Result<Option<Arc<Language>>> {
+    macro_rules! grammar {
+        ($dir:literal,$grammar:expr) => {{
+            let config = toml::from_str(include_str!(concat!(
+                "../../grammars/src/",
+                $dir,
+                "/config.toml"
+            )))?;
+            Language::new(config, Some($grammar.into())).with_queries(LanguageQueries {
+                highlights: Some(
+                    include_str!(concat!("../../grammars/src/", $dir, "/highlights.scm")).into(),
+                ),
+                brackets: Some(
+                    include_str!(concat!("../../grammars/src/", $dir, "/brackets.scm")).into(),
+                ),
+                overrides: Some(
+                    include_str!(concat!("../../grammars/src/", $dir, "/overrides.scm")).into(),
+                ),
+                ..Default::default()
+            })?
+        }};
+    }
+    let lang = match name(file) {
+        "Rust" => grammar!("rust", tree_sitter_rust::LANGUAGE),
+        "JavaScript" => grammar!("javascript", tree_sitter_typescript::LANGUAGE_TSX),
+        "TypeScript" => grammar!("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "TSX" => grammar!("tsx", tree_sitter_typescript::LANGUAGE_TSX),
+        "Python" => grammar!("python", tree_sitter_python::LANGUAGE),
+        "Go" => grammar!("go", tree_sitter_go::LANGUAGE),
+        "C" => grammar!("c", tree_sitter_c::LANGUAGE),
+        "JSON" => grammar!("json", tree_sitter_json::LANGUAGE),
+        "CSS" => grammar!("css", tree_sitter_css::LANGUAGE),
+        "YAML" => grammar!("yaml", tree_sitter_yaml::LANGUAGE),
+        _ => return Ok(None),
+    };
+    lang.set_theme(cx.theme().syntax());
+    Ok(Some(Arc::new(lang)))
+}

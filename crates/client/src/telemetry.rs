@@ -113,6 +113,10 @@ static DOTNET_PROJECT_FILES_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     expect(unused_variables)
 )]
 pub fn os_name(cx: &App) -> String {
+    #[cfg(target_os = "ios")]
+    {
+        "iOS".to_string()
+    }
     #[cfg(target_os = "macos")]
     {
         "macOS".to_string()
@@ -137,6 +141,10 @@ pub fn os_name(cx: &App) -> String {
 /// Prefer [`os_name`] once an [`App`] exists; the platform may connect to a
 /// different display server than the environment suggests.
 pub fn guessed_os_name() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        "iOS".to_string()
+    }
     #[cfg(target_os = "macos")]
     {
         "macOS".to_string()
@@ -177,7 +185,7 @@ pub fn os_version() -> String {
            // MacOS branch in particular is quite slow, hence we ought to "avoid" it in tests.
            "test binary".to_owned()
        }
-       target_os = "macos" => {
+       any(target_os = "macos", target_os = "ios") => {
            static MACOS_VERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
                Regex::new(r"(\s*\(Build [^)]*[0-9]\))").unwrap()
            });

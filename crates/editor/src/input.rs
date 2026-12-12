@@ -2787,6 +2787,31 @@ fn list_delimiter_for_newline(
 }
 
 impl EntityInputHandler for Editor {
+    // UIKit needs a finite editable document range before it will accept keyboard input.
+    #[cfg(target_os = "ios")]
+    fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let snapshot = self.buffer.read(cx).read(cx);
+        Some(snapshot.offset_to_offset_utf16(snapshot.len()).0.0)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).read(cx);
+        let start = snapshot
+            .clip_offset_utf16(MultiBufferOffsetUtf16(OffsetUtf16(range.start)), Bias::Left);
+        let end =
+            snapshot.clip_offset_utf16(MultiBufferOffsetUtf16(OffsetUtf16(range.end)), Bias::Right);
+        drop(snapshot);
+        self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([start..end]);
+        });
+    }
+
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,

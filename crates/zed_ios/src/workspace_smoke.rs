@@ -1,0 +1,37 @@
+use super::*;
+
+pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
+    let fixture = cx.new(|cx| Workspace::new(window, cx));
+    fixture.update(cx, |workspace, cx| check_documents(workspace, window, cx))
+}
+
+fn check_documents(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.open_document("a.txt".into(), "original".into(), window, cx);
+    let first = workspace.tabs[0].editor.clone();
+    first.update(cx, |editor, cx| editor.set_text("unsaved", window, cx));
+    workspace.tabs[0].dirty = true;
+    // Files may have removed the path even though its editor is still alive.
+    for form in [Form::File, Form::Copy, Form::Folder] {
+        workspace.present(form, window, cx);
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text("a.txt", window, cx));
+        ensure!(workspace.apply(window, cx).is_err());
+        workspace.dismiss(window, cx);
+    }
+    workspace.open_document("a.txt".into(), "recreated".into(), window, cx);
+    ensure!(workspace.tabs.len() == 1 && first.read(cx).text(cx) == "unsaved");
+    workspace.open_document("b.txt".into(), String::new(), window, cx);
+    workspace.tabs[1].dirty = true;
+    workspace.close(1, window, cx);
+    workspace.tabs.swap(0, 1);
+    workspace.apply(window, cx)?;
+    ensure!(
+        workspace.tabs.len() == 1 && workspace.tabs[0].editor == first && workspace.tabs[0].dirty
+    );
+    Ok(())
+}

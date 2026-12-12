@@ -26,6 +26,9 @@ mod market;
 mod smoke;
 #[path = "view.rs"]
 mod view;
+#[cfg(target_env = "sim")]
+#[path = "workspace_smoke.rs"]
+mod workspace_smoke;
 
 actions!(
     zed_mobile,
@@ -75,7 +78,7 @@ enum Form {
     Address,
     Find,
     Trust(Remote, String),
-    Discard(String),
+    Discard(Entity<Editor>, String),
     Copy,
 }
 
@@ -178,7 +181,7 @@ impl Workspace {
             Form::Project => "Nom du projet",
             Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
             Form::Folder => "Nom du dossier",
-            Form::Trust(..) | Form::Discard(_) => "",
+            Form::Trust(..) | Form::Discard(..) => "",
         };
         self.input = cx.new(|cx| {
             let mut field = Editor::single_line(w, cx);
@@ -189,7 +192,7 @@ impl Workspace {
             field
         });
         self.input_events = None;
-        if !matches!(form, Form::Trust(..) | Form::Discard(_)) {
+        if !matches!(form, Form::Trust(..) | Form::Discard(..)) {
             self.input_events =
                 Some(
                     cx.subscribe_in(&self.input, w, |this, ed, event: &EditorEvent, w, c| {
@@ -246,7 +249,11 @@ impl Workspace {
             }
             Form::File | Form::Folder | Form::Copy => {
                 ensure!(storage::valid(&text), "Nom non valide");
-                self.dismiss(w, cx);
+                let path = join(&self.dir, &text);
+                ensure!(
+                    !self.tabs.iter().any(|tab| tab.path == path),
+                    "Fichier déjà ouvert"
+                );
                 let op = if matches!(form, Form::Folder) {
                     Operation::NewFolder
                 } else if matches!(form, Form::Copy) {
@@ -259,7 +266,8 @@ impl Workspace {
                 } else {
                     Operation::NewFile
                 };
-                self.execute(join(&self.dir, &text), op, w, cx);
+                self.dismiss(w, cx);
+                self.execute(path, op, w, cx);
             }
             Form::Find => {
                 ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
@@ -295,9 +303,9 @@ impl Workspace {
                 self.dismiss(w, cx);
                 self.open_project(Project::Server(remote), w, cx);
             }
-            Form::Discard(path) => {
+            Form::Discard(editor, _) => {
                 self.dismiss(w, cx);
-                if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+                if let Some(i) = self.tabs.iter().position(|tab| tab.editor == editor) {
                     self.tabs[i].dirty = false;
                     self.close(i, w, cx);
                 }
@@ -356,6 +364,11 @@ impl Workspace {
             Project::Local(_) => None,
             Project::Server(server) => storage::pin(server, &self.settings),
         };
+        let saving = if matches!(op, Operation::Save { .. }) {
+            self.tabs.get(self.active).map(|tab| tab.editor.clone())
+        } else {
+            None
+        };
         let request = (project.clone(), path.clone(), op.clone());
         let job = cx.background_spawn(async move {
             storage::perform(&request.0, &request.1, &request.2, pin)
@@ -409,7 +422,8 @@ impl Workspace {
                     }
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = op
-                            && let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path)
+                            && let Some(editor) = saving
+                            && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == editor)
                         {
                             tab.base = text;
                             tab.dirty = tab.contents(cx) != tab.base;
@@ -461,7 +475,14 @@ impl Workspace {
             return;
         }
         if self.tabs[index].dirty {
-            self.present(Form::Discard(self.tabs[index].path.clone()), w, cx);
+            self.present(
+                Form::Discard(
+                    self.tabs[index].editor.clone(),
+                    self.tabs[index].path.clone(),
+                ),
+                w,
+                cx,
+            );
             return;
         }
         self.html_generation += 1;
@@ -501,6 +522,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+            self.activate(index, w, cx);
+            return;
+        }
         let language = if html::matches(&path) {
             self.market.html.as_ref().map(|h| h.language.clone())
         } else {
@@ -672,7 +697,9 @@ pub fn run() -> Result<()> {
                     }
                     #[cfg(target_env = "sim")]
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {
-                        if let Err(e) = smoke::check(window, cx) {
+                        if let Err(e) = smoke::check(window, cx)
+                            .and_then(|()| workspace_smoke::check(window, cx))
+                        {
                             eprintln!("Smoke failed: {e:#}");
                         }
                     }

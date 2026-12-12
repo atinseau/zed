@@ -622,7 +622,7 @@ impl Workspace {
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
-            Form::Discard(path) => {
+            Form::Discard(_, path) => {
                 prompt = prompt.child(format!(
                     "Fermer {} sans enregistrer les modifications ?",
                     leaf(path)
@@ -647,7 +647,7 @@ impl Workspace {
             _ => "Créer",
         };
         let mut bar = row().gap_2();
-        if !matches!(form, Form::Trust(..) | Form::Discard(_)) {
+        if !matches!(form, Form::Trust(..) | Form::Discard(..)) {
             bar = bar.child(
                 div()
                     .flex_1()
@@ -977,7 +977,8 @@ impl Render for Workspace {
                         return;
                     }
                 }
-                if s.form.is_some() && !matches!(s.form, Some(Form::Discard(_) | Form::Trust(..))) {
+                if s.form.is_some() && !matches!(s.form, Some(Form::Discard(..) | Form::Trust(..)))
+                {
                     match e.keystroke.key.as_str() {
                         "enter" => {
                             c.stop_propagation();

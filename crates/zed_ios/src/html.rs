@@ -316,9 +316,7 @@ impl Workspace {
             let (source, result) = job.await;
             if let Err(error) = view.update_in(cx, |workspace, window, cx| {
                 workspace.market.service.running = false;
-                if origin.current(workspace, cx) {
-                    workspace.publish_html(op, origin, source, result, window, cx);
-                }
+                workspace.publish_html(op, origin, source, result, window, cx);
                 workspace.run_html(window, cx);
             }) {
                 eprintln!("HTML: {error}");
@@ -336,6 +334,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !origin.current(self, cx) {
+            return;
+        }
         let Some(editor) = self.tabs.get(self.active).map(|tab| tab.editor.clone()) else {
             return;
         };
@@ -471,6 +472,17 @@ pub(super) fn check_selection(
             editor.set_selected_text_range(range, window, cx)
         });
         ensure!(!origin.current(workspace, cx));
+        workspace.html_items.clear();
+        workspace.publish_html(
+            "complete",
+            origin,
+            "<section>".into(),
+            request("complete", "<section>", 9),
+            window,
+            cx,
+        );
+        ensure!(workspace.html_items.is_empty());
+        workspace.html_items.push(item.clone());
         ensure!(
             Origin {
                 selection: None,
@@ -507,4 +519,138 @@ pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
         ensure!(editor.text(cx) == marked);
         Ok(())
     })
+}
+
+#[cfg(target_env = "sim")]
+impl Workspace {
+    pub(super) fn check_html_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<()>> {
+        const SOURCE: &str = "<div><div><pre> 🦀\\n    a</pre></div></div>";
+        const FORMATTED: &str = "<div>\\n  <div>\\n    <pre> 🦀\\n    a</pre>\\n  </div>\\n</div>";
+        let fixture = cx.new(|cx| Workspace::new(window, cx));
+        fixture.update(cx, |workspace, cx| {
+            workspace.open_document("fixture.html".into(), "<section>".into(), window, cx);
+        });
+        let package = cx.background_spawn(async { market::installed_html() });
+        cx.spawn_in(window, async move |view, cx| {
+            let package = package.await?;
+            cx.update(|window, cx| {
+                fixture.update(cx, |workspace, cx| -> Result<()> {
+                    ensure!(
+                        workspace
+                            .tabs
+                            .first()
+                            .is_some_and(|tab| tab.language.is_none())
+                    );
+                    workspace.activate_package(package, cx);
+                    let tab = workspace.tabs.first().context("missing tab")?;
+                    let buffer = tab
+                        .editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .context("missing buffer")?;
+                    ensure!(tab.language.is_some() && buffer.read(cx).language().is_some());
+                    check_selection(workspace, window, cx)?;
+                    workspace.open_document("unicode.html".into(), "🦀<di".into(), window, cx);
+                    let editor = workspace
+                        .tabs
+                        .last()
+                        .context("missing editor")?
+                        .editor
+                        .clone();
+                    editor.update(cx, |editor, cx| {
+                        editor.set_selected_text_range(5..5, window, cx)
+                    });
+                    workspace.fixture_command("complete", window, cx)?;
+                    let item = workspace
+                        .html_items
+                        .iter()
+                        .find(|item| item.label == "div")
+                        .context("missing div")?
+                        .clone();
+                    workspace.apply_html(&item, window, cx);
+                    ensure!(editor.read(cx).text(cx) == "🦀<div");
+                    editor.update(cx, |editor, cx| {
+                        ensure!(Selection::read(editor, cx).head == 6);
+                        editor.undo(&Undo, window, cx);
+                        ensure!(editor.text(cx) == "🦀<di");
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                    workspace.open_document("format.html".into(), SOURCE.into(), window, cx);
+                    workspace.fixture_command("format", window, cx)?;
+                    Ok(())
+                })
+            })??;
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(20))
+                    .await;
+                let done = cx.update(|window, cx| {
+                    fixture.update(cx, |workspace, cx| -> Result<bool> {
+                        let editor = workspace
+                            .tabs
+                            .last()
+                            .context("missing editor")?
+                            .editor
+                            .clone();
+                        let buffer = editor
+                            .read(cx)
+                            .buffer()
+                            .read(cx)
+                            .as_singleton()
+                            .context("missing buffer")?;
+                        if buffer.read(cx).is_parsing() {
+                            return Ok(false);
+                        }
+                        editor.update(cx, |editor, cx| {
+                            ensure!(editor.text(cx) == FORMATTED);
+                            editor.undo(&Undo, window, cx);
+                            ensure!(editor.text(cx) == SOURCE);
+                            editor.redo(&Redo, window, cx);
+                            ensure!(editor.text(cx) == FORMATTED);
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                        workspace.unregister("html", &[], cx);
+                        ensure!(workspace.tabs.iter().all(|tab| tab.language.is_none()));
+                        ensure!(buffer.read(cx).language().is_none());
+                        Ok(true)
+                    })
+                })??;
+                if done {
+                    view.update_in(cx, |workspace, window, cx| workspace.focus(window, cx))?;
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("HTML parse timeout")
+        })
+    }
+
+    // Hold the worker busy so the test controls when the real service response
+    // arrives without needing to render the isolated workspace.
+    fn fixture_command(
+        &mut self,
+        op: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.market.service.running = true;
+        self.html_command(op, window, cx);
+        self.market.service.running = false;
+        let job = self
+            .market
+            .service
+            .queued
+            .take()
+            .context("missing HTML command")?;
+        let text = job.snapshot.text();
+        let cursor = job.origin.selection.map_or(0, |selection| selection.head);
+        let response = request(job.op, &text, cursor)?;
+        self.publish_html(job.op, job.origin, text, Ok(response), window, cx);
+        Ok(())
+    }
 }

@@ -124,7 +124,7 @@ fn file(id: &str) -> Result<PathBuf> {
     Ok(directory().join(format!("{id}.tgz")))
 }
 
-struct Package {
+pub(super) struct Package {
     html: Option<html::Support>,
     bytes: Vec<u8>,
     manifest: ExtensionManifest,
@@ -546,7 +546,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn activate_package(&mut self, package: Package, cx: &mut Context<Self>) {
+    pub(super) fn activate_package(&mut self, package: Package, cx: &mut Context<Self>) {
         let html = package.html.is_some();
         self.market
             .warnings
@@ -749,7 +749,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn unregister(&mut self, id: &str, names: &[SharedString], cx: &mut Context<Self>) {
+    pub(super) fn unregister(&mut self, id: &str, names: &[SharedString], cx: &mut Context<Self>) {
         ThemeRegistry::global(cx).remove_user_themes(names);
         self.market.installed.remove(id);
         if id == "html" {
@@ -859,4 +859,46 @@ fn check_partial_results(root: &std::path::Path) -> Result<()> {
         ensure!(package.is_ok() == (id == "test"));
     }
     Ok(())
+}
+
+#[cfg(target_env = "sim")]
+pub(super) fn installed_html() -> Result<Package> {
+    unpack("html", read_archive(&file("html")?)?)
+}
+
+#[cfg(target_env = "sim")]
+pub(super) fn check_fixtures(cx: &App) -> Result<()> {
+    check_capacity()?;
+    check_variant_limit()?;
+    check_pending_search()?;
+    ensure!(unpack("html", vec![0]).is_err());
+    ensure!(html_wasm::start(b"invalid component").is_err());
+    ensure!(unpack("test", vec![0; LIMIT as usize + 1]).is_err());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::copy(&mut std::io::repeat(0).take(EXPANDED + 1), &mut encoder)?;
+    let oversized = unpack("test", encoder.finish()?)
+        .err()
+        .context("expanded archive accepted")?;
+    ensure!(oversized.to_string().contains("trop volumineuse"));
+    ensure!(unpack("test", theme_archive("Test", Some("unexpected.js"))?).is_err());
+    ensure!(unpack("test", theme_archive("Test", Some("themes/test.json"))?).is_err());
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root)?;
+    let result = (|| -> Result<()> {
+        check_partial_results(&root)?;
+        let registry = ThemeRegistry::global(cx);
+        let before = registry.list_names();
+        let collision = unpack("test", theme_archive("One Dark", None)?)?;
+        let path = root.join("collision.tgz");
+        ensure!(collision.persist(&registry, MAX_VARIANTS, &path).is_err());
+        ensure!(!path.try_exists()?);
+        let package = unpack("test", theme_archive("Zed iOS fixture", None)?)?;
+        package.validate(&registry, MAX_VARIANTS)?;
+        let missing = root.join("missing").join("test.tgz");
+        ensure!(package.persist(&registry, MAX_VARIANTS, &missing).is_err());
+        ensure!(!missing.try_exists()? && registry.list_names() == before);
+        Ok(())
+    })();
+    fs::remove_dir_all(root)?;
+    result
 }

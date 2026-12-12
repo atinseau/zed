@@ -71,10 +71,18 @@ impl client::Handler for CheckHost {
 }
 
 pub fn perform(server: &Remote, path: &str, op: &Operation, pin: Option<String>) -> Result<Reply> {
+    run_request(request(server, path, op, pin))
+}
+
+fn run_request<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(request(server, path, op, pin))
+    let result = runtime.block_on(request);
+    // Name resolution can outlive its cancelled future on Tokio's blocking
+    // pool. Dropping the runtime synchronously would wait for that lookup.
+    runtime.shutdown_background();
+    result
 }
 
 async fn read(session: &SftpSession, path: &str) -> Result<String> {

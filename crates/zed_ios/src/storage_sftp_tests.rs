@@ -147,6 +147,20 @@ async fn transfer(
 }
 
 pub(crate) fn check() -> Result<()> {
+    let (release, blocked) = std::sync::mpsc::channel();
+    run_request(async {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let resolver = tokio::task::spawn_blocking(move || {
+            if started.send(()).is_ok() {
+                return blocked.recv_timeout(Duration::from_secs(2)).is_ok();
+            }
+            false
+        });
+        ready.await?;
+        ensure!(timeout(Duration::from_millis(5), resolver).await.is_err());
+        Ok(())
+    })?;
+    release.send(())?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

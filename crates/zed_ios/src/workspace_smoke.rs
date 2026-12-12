@@ -34,6 +34,7 @@ fn check_documents(
         workspace.tabs.len() == 1 && workspace.tabs[0].editor == first && workspace.tabs[0].dirty
     );
     overlapping_save(workspace, window, cx)?;
+    line_endings(workspace, window, cx)?;
     Ok(())
 }
 
@@ -52,5 +53,34 @@ fn overlapping_save(
     ensure!(workspace.tabs[0].dirty && workspace.tabs[0].base == "earlier");
     ensure!(workspace.error && workspace.notice.contains("a.txt"));
     ensure!(workspace.tabs[1].base.is_empty());
+    Ok(())
+}
+
+fn line_endings(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    for (index, raw) in ["a\nb\r\n", "a\rb\r", "a\r\nb\r\n", "a\nb\n"]
+        .into_iter()
+        .enumerate()
+    {
+        workspace.open_document(format!("end{index}"), raw.into(), window, cx);
+        let document = &workspace.tabs[workspace.active];
+        ensure!(document.contents(false, cx)? == raw && document.contents(true, cx)? == raw);
+        document.editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "!", window, cx)
+        });
+        if index == 0 {
+            ensure!(document.contents(false, cx).is_err());
+            ensure!(document.contents(true, cx)? == "!a\nb\n");
+        } else {
+            ensure!(document.contents(false, cx)? == format!("!{raw}"));
+        }
+        document
+            .editor
+            .update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+        ensure!(document.contents(false, cx)? == raw);
+    }
     Ok(())
 }

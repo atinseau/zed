@@ -51,12 +51,38 @@ struct Document {
     _subscription: gpui::Subscription,
 }
 impl Document {
-    fn contents(&self, cx: &App) -> String {
+    fn unchanged(&self, text: &str) -> bool {
+        let mut original = self.base.clone();
+        language::LineEnding::normalize(&mut original);
+        original == text
+    }
+
+    fn mixed_endings(&self) -> bool {
+        let crlf = self.base.matches("\r\n").count();
+        let cr = self.base.matches('\r').count() - crlf;
+        let lf = self.base.matches('\n').count() - crlf;
+        [crlf, cr, lf]
+            .into_iter()
+            .filter(|count| *count > 0)
+            .count()
+            > 1
+    }
+
+    fn contents(&self, copy: bool, cx: &App) -> Result<String> {
         let text = self.editor.read(cx).text(cx);
+        if self.unchanged(&text) {
+            return Ok(self.base.clone());
+        }
+        if self.mixed_endings() {
+            ensure!(copy, "Fins de ligne mixtes · Enregistrez une copie en LF");
+            return Ok(text);
+        }
         if self.base.contains("\r\n") {
-            text.replace('\n', "\r\n")
+            Ok(text.replace('\n', "\r\n"))
+        } else if self.base.contains('\r') {
+            Ok(text.replace('\n', "\r"))
         } else {
-            text
+            Ok(text)
         }
     }
 }
@@ -261,7 +287,7 @@ impl Workspace {
                         self.tabs
                             .get(self.active)
                             .context("Aucun fichier")?
-                            .contents(cx),
+                            .contents(true, cx)?,
                     )
                 } else {
                     Operation::NewFile
@@ -550,7 +576,7 @@ impl Workspace {
                     | EditorEvent::TransactionUndone { .. }
             ) {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == *ed) {
-                    tab.dirty = tab.contents(cx) != tab.base;
+                    tab.dirty = !tab.unchanged(&tab.editor.read(cx).text(cx));
                 }
                 if this
                     .tabs
@@ -579,7 +605,7 @@ impl Workspace {
     fn saved(&mut self, editor: &Entity<Editor>, text: String, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.editor == *editor) {
             tab.base = text;
-            tab.dirty = tab.contents(cx) != tab.base;
+            tab.dirty = !tab.unchanged(&tab.editor.read(cx).text(cx));
             let notice = if tab.dirty {
                 format!("{} · Modifications récentes non enregistrées", tab.path)
             } else {
@@ -600,7 +626,10 @@ impl Workspace {
         }
         if let Some(tab) = self.tabs.get(self.active) {
             let path = tab.path.clone();
-            let text = tab.contents(cx);
+            let text = match tab.contents(false, cx) {
+                Ok(text) => text,
+                Err(error) => return self.message(error.to_string(), true, cx),
+            };
             let base = tab.base.clone();
             self.execute(path, Operation::Save { base, text }, w, cx);
         }

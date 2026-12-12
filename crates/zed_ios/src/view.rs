@@ -650,6 +650,14 @@ impl Workspace {
             Form::Address => "Connexion",
             Form::Find => "Suivant",
             Form::Extensions => "Chercher",
+            Form::Copy
+                if self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|tab| tab.dirty && tab.mixed_endings()) =>
+            {
+                "Copier en LF"
+            }
             Form::Copy => "Copier",
             _ => "Créer",
         };

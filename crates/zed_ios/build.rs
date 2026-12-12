@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+#[cfg(not(test))]
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         for file in ["service.m", "service.js", "build.mjs", "package-lock.json"] {
@@ -24,8 +25,23 @@ fn main() {
     if std::env::var("TARGET").is_ok_and(|t| t.ends_with("-ios-sim")) {
         let root = env!("CARGO_MANIFEST_DIR");
         println!("cargo:rerun-if-changed=simulator.plist");
-        println!(
-            "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__entitlements,{root}/simulator.plist"
-        );
+        for argument in simulator_link_args(root) {
+            println!("cargo:rustc-link-arg={argument}");
+        }
     }
+}
+
+fn simulator_link_args(root: &str) -> [String; 3] {
+    // Clang splits -Wl arguments at every comma, including those in the checkout path.
+    [
+        "-Wl,-sectcreate,__TEXT,__entitlements".into(),
+        "-Xlinker".into(),
+        format!("{root}/simulator.plist"),
+    ]
+}
+
+#[test]
+fn simulator_entitlements_path_is_one_linker_argument() {
+    let arguments = simulator_link_args("/tmp/Code, Duo");
+    assert!(arguments.ends_with(&["-Xlinker".into(), "/tmp/Code, Duo/simulator.plist".into()]));
 }

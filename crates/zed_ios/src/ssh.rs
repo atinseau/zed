@@ -10,7 +10,7 @@ use russh::{
 };
 use russh_sftp::{
     client::SftpSession,
-    protocol::{FileAttributes, OpenFlags},
+    protocol::{FileAttributes, OpenFlags, SftpString},
 };
 use security_framework::passwords::{get_generic_password, set_generic_password};
 use sha2::{Digest, Sha256};
@@ -200,6 +200,20 @@ async fn finish(result: Result<Reply>, close: impl Future<Output = ()>) -> Resul
     result
 }
 
+fn protocol_path(path: SftpString) -> Result<String> {
+    let path = String::from_utf8(path.into_bytes()).context("Chemin distant non UTF-8")?;
+    // Without russh-sftp's raw-string feature, deserialization has already
+    // replaced bad bytes. Neither spelling can be selected unambiguously.
+    if std::any::TypeId::of::<SftpString>() == std::any::TypeId::of::<String>() {
+        ensure!(
+            !path.contains(char::REPLACEMENT_CHARACTER),
+            "Chemin SFTP ambigu"
+        );
+    }
+    ensure!(!path.contains('\0'), "Chemin SFTP non valide");
+    Ok(path)
+}
+
 fn home_relative(home: &str, configured: &str) -> String {
     let relative = configured.trim_start_matches('~').trim_start_matches('/');
     if relative.is_empty() {
@@ -275,19 +289,22 @@ async fn transfer(
     op: &Operation,
     pending: &mut PendingWrite,
 ) -> Result<Reply> {
+    protocol_path(rel.into())?;
     let configured = if server.root == "~" || server.root.starts_with("~/") {
         let home = session
             .canonicalize(".")
             .await
             .context("Dossier personnel distant introuvable")?;
-        home_relative(&home, &server.root)
+        home_relative(&protocol_path(home)?, &server.root)
     } else {
         server.root.clone()
     };
-    let root = session
-        .canonicalize(configured)
-        .await
-        .context("Dossier distant introuvable")?;
+    let root = protocol_path(
+        session
+            .canonicalize(configured)
+            .await
+            .context("Dossier distant introuvable")?,
+    )?;
     ensure!(
         server.canonical_root.get_or_init(|| root.clone()) == &root,
         "Le dossier distant a changé. Rouvrez explicitement le projet."
@@ -305,9 +322,11 @@ async fn transfer(
     } else {
         &path
     };
-    let real = session
-        .canonicalize(if checked.is_empty() { "/" } else { checked })
-        .await?;
+    let real = protocol_path(
+        session
+            .canonicalize(if checked.is_empty() { "/" } else { checked })
+            .await?,
+    )?;
     ensure!(
         real == root || real.starts_with(&format!("{}/", root.trim_end_matches('/'))),
         "Chemin en dehors du projet"
@@ -318,7 +337,7 @@ async fn transfer(
                 .read_dir(path)
                 .await?
                 .filter_map(|entry| {
-                    let name = entry.file_name();
+                    let name = protocol_path(entry.file_name()).ok()?;
                     let attrs = entry.metadata();
                     (storage::valid(&name) && (attrs.is_regular() || attrs.is_dir())).then(|| {
                         Entry {

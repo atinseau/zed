@@ -147,6 +147,18 @@ async fn transfer(
 }
 
 pub(crate) fn check() -> Result<()> {
+    let malformed = [0xffu8];
+    let literal = "�";
+    let wire_path = |bytes: &[u8]| -> Result<SftpString> {
+        let mut bytes = russh_sftp::ser::to_bytes(&bytes.to_vec())?;
+        Ok(russh_sftp::de::from_bytes(&mut bytes)?)
+    };
+    ensure!(protocol_path(wire_path(&malformed)?).is_err());
+    let decoded = protocol_path(wire_path(literal.as_bytes())?);
+    ensure!(
+        decoded.is_ok()
+            == (std::any::TypeId::of::<SftpString>() != std::any::TypeId::of::<String>())
+    );
     let (release, blocked) = std::sync::mpsc::channel();
     run_request(async {
         let (started, ready) = tokio::sync::oneshot::channel();

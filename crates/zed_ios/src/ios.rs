@@ -115,7 +115,7 @@ use workspace_settings::{Profiles, WorkspaceSettings};
 
 struct Session {
     project: Project,
-    dir: String,
+    directory: String,
     entries: Vec<Entry>,
     documents: Vec<(String, String)>,
     skipped: Vec<String>,
@@ -125,14 +125,14 @@ struct Session {
 impl Session {
     fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
         let project = Project::Local(name);
-        let mut dir = parent(&active).to_owned();
+        let mut directory = parent(&active).to_owned();
         let list = |path| storage::perform(&project, path, &Operation::List, None);
-        let listing = list(&dir).or_else(|error| {
-            if dir.is_empty() {
+        let listing = list(&directory).or_else(|error| {
+            if directory.is_empty() {
                 return Err(error);
             }
-            dir.clear();
-            list(&dir)
+            directory.clear();
+            list(&directory)
         })?;
         let Reply::Entries(entries) = listing else {
             anyhow::bail!("Dossier inaccessible")
@@ -161,7 +161,7 @@ impl Session {
         }
         Ok(Self {
             project,
-            dir,
+            directory,
             entries,
             documents,
             skipped,
@@ -186,7 +186,7 @@ struct Workspace {
     pending_command: Option<(Entity<Editor>, Box<dyn gpui::Action>)>,
     #[cfg(target_env = "sim")]
     touch_test: bool,
-    dir: String,
+    directory: String,
     entries: Vec<Entry>,
     tabs: Vec<Document>,
     skipped: Vec<String>,
@@ -213,12 +213,12 @@ fn take_return(text: &mut String) -> Result<bool> {
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut notice = String::new();
-        let settings = WorkspaceSettings::load().unwrap_or_else(|e| {
-            notice = format!("Réglages : {e}");
+        let settings = WorkspaceSettings::load().unwrap_or_else(|error| {
+            notice = format!("Réglages : {error}");
             WorkspaceSettings::default()
         });
-        let locals = storage::local_projects().unwrap_or_else(|e| {
-            notice = e.to_string();
+        let locals = storage::local_projects().unwrap_or_else(|error| {
+            notice = error.to_string();
             Vec::new()
         });
         let input = cx.new(|cx| Editor::single_line(window, cx));
@@ -238,7 +238,7 @@ impl Workspace {
             pending_command: None,
             #[cfg(target_env = "sim")]
             touch_test: false,
-            dir: String::new(),
+            directory: String::new(),
             entries: vec![],
             tabs: vec![],
             skipped: vec![],
@@ -268,9 +268,9 @@ impl Workspace {
         }
     }
 
-    fn focus(&self, w: &mut Window, cx: &mut App) {
+    fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some(tab) = self.tabs.get(self.active) {
-            w.focus(&tab.editor.focus_handle(cx), cx);
+            window.focus(&tab.editor.focus_handle(cx), cx);
         }
     }
     fn message(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -291,7 +291,7 @@ impl Workspace {
         });
         cx.notify();
     }
-    fn present(&mut self, form: Form, w: &mut Window, cx: &mut Context<Self>) {
+    fn present(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -306,52 +306,53 @@ impl Workspace {
             Form::Trust(..) | Form::Discard(..) => "",
         };
         self.input = cx.new(|cx| {
-            let mut field = Editor::single_line(w, cx);
-            field.set_placeholder_text(hint, w, cx);
+            let mut field = Editor::single_line(window, cx);
+            field.set_placeholder_text(hint, window, cx);
             if matches!(form, Form::Find) {
-                field.set_text(self.query.clone(), w, cx);
+                field.set_text(self.query.clone(), window, cx);
             }
             field
         });
         self.input_events = None;
         if !matches!(form, Form::Trust(..) | Form::Discard(..)) {
-            self.input_events =
-                Some(
-                    cx.subscribe_in(&self.input, w, |this, ed, event: &EditorEvent, w, c| {
-                        if matches!(event, EditorEvent::BufferEdited) && ed == &this.input {
-                            let mut text = ed.read(c).text(c);
-                            match take_return(&mut text) {
-                                Ok(true) => {}
-                                Ok(false) => return,
-                                Err(error) => return this.message(error.to_string(), true, c),
-                            }
-                            ed.update(c, |ed, c| ed.set_text(text, w, c));
-                            this.submit(w, c);
+            self.input_events = Some(cx.subscribe_in(
+                &self.input,
+                window,
+                |this, editor, event: &EditorEvent, window, cx| {
+                    if matches!(event, EditorEvent::BufferEdited) && editor == &this.input {
+                        let mut text = editor.read(cx).text(cx);
+                        match take_return(&mut text) {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(error) => return this.message(error.to_string(), true, cx),
                         }
-                    }),
-                );
-            w.focus(&self.input.focus_handle(cx), cx);
-            w.request_virtual_keyboard();
+                        editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+                        this.submit(window, cx);
+                    }
+                },
+            ));
+            window.focus(&self.input.focus_handle(cx), cx);
+            window.request_virtual_keyboard();
         }
         self.menu_open = false;
         self.file_menu_open = false;
         self.form = Some(form);
         cx.notify();
     }
-    fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
         self.input_events = None;
         self.notice.clear();
-        self.focus(w, cx);
-        w.dismiss_virtual_keyboard();
+        self.focus(window, cx);
+        window.dismiss_virtual_keyboard();
         cx.notify();
     }
-    fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.apply(w, cx) {
-            self.message(format!("{e:#}"), true, cx);
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.apply(window, cx) {
+            self.message(format!("{error:#}"), true, cx);
         }
     }
-    fn apply(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let Some(form) = self.form.clone() else {
             return Ok(());
         };
@@ -367,27 +368,27 @@ impl Workspace {
         }
         match form {
             Form::Extensions => {
-                self.dismiss(w, cx);
+                self.dismiss(window, cx);
                 self.refresh_extensions(text, cx);
             }
             Form::Project => {
                 self.can_switch()?;
                 storage::new_project(&text)?;
                 self.locals = storage::local_projects()?;
-                self.dismiss(w, cx);
-                self.open_project(Project::Local(text), w, cx);
+                self.dismiss(window, cx);
+                self.open_project(Project::Local(text), window, cx);
             }
             Form::File | Form::Folder | Form::Copy => {
                 ensure!(
                     storage::valid(&text) && text != ".DS_Store",
                     "Nom non valide ou réservé"
                 );
-                let path = join(&self.dir, &text);
+                let path = join(&self.directory, &text);
                 ensure!(
                     !self.tabs.iter().any(|tab| tab.path == path),
                     "Fichier déjà ouvert"
                 );
-                let op = if matches!(form, Form::Folder) {
+                let operation = if matches!(form, Form::Folder) {
                     Operation::NewFolder
                 } else if matches!(form, Form::Copy) {
                     Operation::Copy(
@@ -399,8 +400,8 @@ impl Workspace {
                 } else {
                     Operation::NewFile
                 };
-                self.dismiss(w, cx);
-                self.execute(path, op, w, cx);
+                self.dismiss(window, cx);
+                self.execute(path, operation, window, cx);
             }
             Form::Find => {
                 ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
@@ -421,15 +422,15 @@ impl Workspace {
                 };
                 let offset = full
                     .get(start..)
-                    .and_then(|s| s.find(&text))
-                    .map(|n| n + start)
+                    .and_then(|suffix| suffix.find(&text))
+                    .map(|offset| offset + start)
                     .or_else(|| full.find(&text))
                     .context("Aucun résultat")?;
                 self.query = text;
                 tab.editor.update(cx, |editor, cx| {
                     editor.change_selections(
                         editor::SelectionEffects::scroll(Autoscroll::center()).unfold(),
-                        w,
+                        window,
                         cx,
                         |selections| {
                             selections.select_ranges([editor::MultiBufferOffset(offset)
@@ -437,7 +438,7 @@ impl Workspace {
                         },
                     );
                 });
-                self.dismiss(w, cx);
+                self.dismiss(window, cx);
             }
             Form::Address => {
                 self.settings.require_readable()?;
@@ -449,14 +450,14 @@ impl Workspace {
                     )?;
                     self.refresh_profiles(cx);
                 }
-                self.dismiss(w, cx);
-                self.open_project(Project::Server(remote), w, cx);
+                self.dismiss(window, cx);
+                self.open_project(Project::Server(remote), window, cx);
             }
             Form::Discard(editor, _) => {
-                self.dismiss(w, cx);
-                if let Some(i) = self.tabs.iter().position(|tab| tab.editor == editor) {
-                    self.tabs[i].dirty = false;
-                    self.close(i, w, cx);
+                self.dismiss(window, cx);
+                if let Some(index) = self.tabs.iter().position(|tab| tab.editor == editor) {
+                    self.tabs[index].dirty = false;
+                    self.close(index, window, cx);
                 }
             }
             Form::Trust(remote, key) => {
@@ -467,8 +468,8 @@ impl Workspace {
                     },
                     Settings::save,
                 )?;
-                self.dismiss(w, cx);
-                self.open_project(Project::Server(remote), w, cx);
+                self.dismiss(window, cx);
+                self.open_project(Project::Server(remote), window, cx);
             }
         }
         Ok(())
@@ -476,29 +477,35 @@ impl Workspace {
     fn can_switch(&self) -> Result<()> {
         ensure!(!self.busy, "Transfert en cours");
         ensure!(
-            !self.tabs.iter().any(|d| d.dirty),
+            !self.tabs.iter().any(|tab| tab.dirty),
             "Enregistrez les onglets modifiés avant de changer de projet"
         );
         Ok(())
     }
-    fn open_project(&mut self, project: Project, w: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.can_switch() {
-            self.message(e.to_string(), true, cx);
+    fn open_project(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.can_switch() {
+            self.message(error.to_string(), true, cx);
             return;
         }
-        self.start(project, String::new(), Operation::List, w, cx);
+        self.start(project, String::new(), Operation::List, window, cx);
     }
-    fn execute(&mut self, path: String, op: Operation, w: &mut Window, cx: &mut Context<Self>) {
+    fn execute(
+        &mut self,
+        path: String,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(project) = self.project.clone() {
-            self.start(project, path, op, w, cx);
+            self.start(project, path, operation, window, cx);
         }
     }
     fn start(
         &mut self,
         project: Project,
         path: String,
-        op: Operation,
-        w: &mut Window,
+        operation: Operation,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
@@ -512,7 +519,7 @@ impl Workspace {
         }
         self.busy = true;
         self.message(
-            if matches!(op, Operation::Save { .. }) {
+            if matches!(operation, Operation::Save { .. }) {
                 format!("Enregistrement de {path}…")
             } else if matches!(project, Project::Server(_)) {
                 "SSH…".to_owned()
@@ -523,14 +530,14 @@ impl Workspace {
             cx,
         );
         let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
-        let saving = if matches!(op, Operation::Save { .. }) {
+        let saving = if matches!(operation, Operation::Save { .. }) {
             self.tabs
                 .get(self.active)
                 .map(|tab| (tab.editor.clone(), tab.buffer.read(cx).text_snapshot()))
         } else {
             None
         };
-        let request = (project.clone(), path.clone(), op.clone());
+        let request = (project.clone(), path.clone(), operation.clone());
         let job = cx.background_spawn(async move {
             let pin = match (&request.0, settings) {
                 (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
@@ -538,21 +545,21 @@ impl Workspace {
             };
             storage::perform(&request.0, &request.1, &request.2, pin)
         });
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let response = job.await;
-            if let Err(error) = this.update_in(cx, |this, w, cx| {
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.notice.clear();
                 match response {
                     Ok(Reply::Trust(key)) => {
                         if let Project::Server(remote) = project {
-                            this.present(Form::Trust(remote, key), w, cx);
+                            this.present(Form::Trust(remote, key), window, cx);
                         }
                     }
                     Ok(Reply::Entries(entries)) => {
                         if this.project.as_ref() != Some(&project) {
-                            if let Err(e) = this.can_switch() {
-                                this.message(e.to_string(), true, cx);
+                            if let Err(error) = this.can_switch() {
+                                this.message(error.to_string(), true, cx);
                                 return;
                             }
                             this.tabs.clear();
@@ -560,17 +567,17 @@ impl Workspace {
                             this.active = 0;
                             this.project = Some(project);
                         }
-                        this.dir = path;
+                        this.directory = path;
                         this.entries = entries;
                         this.panel = Panel::Files;
                         this.sidebar = true;
                         this.compact_panel = true;
                         this.remember(cx);
                     }
-                    Ok(Reply::Document(text)) => this.open_document(path, text, w, cx),
+                    Ok(Reply::Document(text)) => this.open_document(path, text, window, cx),
                     Ok(Reply::Created) => {
-                        let folder = matches!(op, Operation::NewFolder);
-                        if !this.entries.iter().any(|e| e.name == leaf(&path)) {
+                        let folder = matches!(operation, Operation::NewFolder);
+                        if !this.entries.iter().any(|entry| entry.name == leaf(&path)) {
                             this.entries.push(Entry {
                                 name: leaf(&path).into(),
                                 folder,
@@ -578,22 +585,22 @@ impl Workspace {
                             this.entries = storage::sorted(std::mem::take(&mut this.entries));
                         }
                         if !folder {
-                            let text = if let Operation::Copy(data) = op {
+                            let text = if let Operation::Copy(data) = operation {
                                 data
                             } else {
                                 String::new()
                             };
-                            this.open_document(path, text, w, cx);
+                            this.open_document(path, text, window, cx);
                         }
                     }
                     Ok(Reply::Saved) => {
-                        if let Operation::Save { text, .. } = op
+                        if let Operation::Save { text, .. } = operation
                             && let Some((editor, snapshot)) = saving
                         {
                             this.saved(&editor, snapshot, text, cx);
                         }
                     }
-                    Err(e) => this.message(format!("{e:#}"), true, cx),
+                    Err(error) => this.message(format!("{error:#}"), true, cx),
                 }
                 cx.notify();
             }) {
@@ -618,13 +625,13 @@ impl Workspace {
                 name.clone(),
                 self.tabs
                     .get(self.active)
-                    .map(|t| t.path.clone())
+                    .map(|tab| tab.path.clone())
                     .unwrap_or_default(),
             ));
             self.settings.checkpoint(cx);
         }
     }
-    fn activate(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
@@ -634,14 +641,14 @@ impl Workspace {
         self.file_menu_open = false;
         self.active = index;
         self.compact_panel = false;
-        self.focus(w, cx);
+        self.focus(window, cx);
         if !self.busy && !self.error {
             self.notice.clear();
         }
         self.remember(cx);
         cx.notify();
     }
-    fn close(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || index >= self.tabs.len() {
             return;
         }
@@ -651,7 +658,7 @@ impl Workspace {
                     self.tabs[index].editor.clone(),
                     self.tabs[index].path.clone(),
                 ),
-                w,
+                window,
                 cx,
             );
             return;
@@ -666,13 +673,13 @@ impl Workspace {
             self.panel = Panel::Files;
             self.sidebar = true;
         }
-        self.focus(w, cx);
+        self.focus(window, cx);
         self.remember(cx);
         cx.notify();
     }
-    fn choose(&mut self, path: String, folder: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if !folder && let Some(i) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.activate(i, w, cx);
+    fn choose(&mut self, path: String, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !folder && let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+            self.activate(index, window, cx);
             return;
         }
         self.execute(
@@ -682,7 +689,7 @@ impl Workspace {
             } else {
                 Operation::Read
             },
-            w,
+            window,
             cx,
         );
     }
@@ -690,24 +697,33 @@ impl Workspace {
         &mut self,
         path: String,
         text: String,
-        w: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.activate(index, w, cx);
+            self.activate(index, window, cx);
             return;
         }
         self.skipped.retain(|skipped| skipped != &path);
-        self.add_document(path, text, w, cx);
-        self.activate(self.tabs.len() - 1, w, cx);
+        self.add_document(path, text, window, cx);
+        self.activate(self.tabs.len() - 1, window, cx);
     }
 
-    fn add_document(&mut self, path: String, text: String, w: &mut Window, cx: &mut Context<Self>) {
+    fn add_document(
+        &mut self,
+        path: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let language = if html::matches(&path) {
-            self.market.html.as_ref().map(|h| h.language.clone())
+            self.market
+                .html
+                .as_ref()
+                .map(|support| support.language.clone())
         } else {
-            languages::load(&path, cx).unwrap_or_else(|err| {
-                self.message(format!("Grammaire : {err}"), true, cx);
+            languages::load(&path, cx).unwrap_or_else(|error| {
+                self.message(format!("Grammaire : {error}"), true, cx);
                 None
             })
         };
@@ -718,30 +734,34 @@ impl Workspace {
             }
             buffer
         });
-        let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), None, w, cx));
-        let subscription = cx.subscribe_in(&editor, w, |this, ed, event: &EditorEvent, w, cx| {
-            if !matches!(event, EditorEvent::BufferEdited) {
-                return;
-            }
-            let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *ed) else {
-                return;
-            };
-            let buffer = tab.buffer.read(cx);
-            tab.dirty = buffer.is_dirty();
-            let auto = buffer.len() <= 64 * 1024;
-            if this
-                .tabs
-                .get(this.active)
-                .is_some_and(|tab| tab.editor == *ed && html::matches(&tab.path))
-            {
-                this.html_items.clear();
-                this.html_generation += 1;
-                if auto {
-                    this.html_command("auto", w, cx);
+        let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), None, window, cx));
+        let subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &EditorEvent, window, cx| {
+                if !matches!(event, EditorEvent::BufferEdited) {
+                    return;
                 }
-            }
-            cx.notify();
-        });
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *editor) else {
+                    return;
+                };
+                let buffer = tab.buffer.read(cx);
+                tab.dirty = buffer.is_dirty();
+                let auto = buffer.len() <= 64 * 1024;
+                if this
+                    .tabs
+                    .get(this.active)
+                    .is_some_and(|tab| tab.editor == *editor && html::matches(&tab.path))
+                {
+                    this.html_items.clear();
+                    this.html_generation += 1;
+                    if auto {
+                        this.html_command("auto", window, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
         self.tabs.push(Document {
             language,
             path,
@@ -775,10 +795,10 @@ impl Workspace {
             self.message(notice, dirty, cx);
         }
     }
-    fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             self.message(
-                "Transfert en cours · Réessayez d’enregistrer ensuite",
+                "Transfert en cours · Réessayez tab’enregistrer ensuite",
                 true,
                 cx,
             );
@@ -791,12 +811,12 @@ impl Workspace {
                 Err(error) => return self.message(error.to_string(), true, cx),
             };
             let base = tab.base.clone();
-            self.execute(path, Operation::Save { base, text }, w, cx);
+            self.execute(path, Operation::Save { base, text }, window, cx);
         }
     }
-    fn toggle(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
+    fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() {
-            self.dismiss(w, cx);
+            self.dismiss(window, cx);
         }
         if panel == Panel::Projects
             && let Ok(locals) = storage::local_projects()
@@ -806,14 +826,14 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         let same = self.panel == panel;
-        if Self::wide(w) {
+        if Self::wide(window) {
             self.sidebar = !same || !self.sidebar;
         } else {
             self.compact_panel = !same || !self.compact_panel;
         }
         self.panel = panel;
         if panel == Panel::Servers
-            && (if Self::wide(w) {
+            && (if Self::wide(window) {
                 self.sidebar
             } else {
                 self.compact_panel
@@ -827,7 +847,7 @@ impl Workspace {
         if !self.busy && !self.error {
             self.notice.clear();
         }
-        w.dismiss_virtual_keyboard();
+        window.dismiss_virtual_keyboard();
         cx.notify();
     }
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -857,7 +877,7 @@ impl Workspace {
     fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.project = Some(session.project);
         self.panel = Panel::Files;
-        self.dir = session.dir;
+        self.directory = session.directory;
         self.entries = session.entries;
         self.skipped = session.skipped;
         // The persisted session is already the checkpoint. Rewriting it while
@@ -924,31 +944,34 @@ pub fn run() -> Result<()> {
                 ]);
                 let view = cx.new(|cx| Workspace::new(window, cx));
                 view.update(cx, |this, cx| {
-                    if let Err(e) = this.market.restore(cx) {
-                        this.message(format!("Extensions · {e}"), true, cx);
+                    if let Err(error) = this.market.restore(cx) {
+                        this.message(format!("Extensions · {error}"), true, cx);
                     }
                     if let Some(name) = this.settings.editor_theme.clone()
-                        && let Err(e) = this.choose_theme(&name, cx)
+                        && let Err(error) = this.choose_theme(&name, cx)
                     {
-                        this.message(format!("Thème · {e}"), true, cx);
+                        this.message(format!("Thème · {error}"), true, cx);
                     }
                     #[cfg(target_env = "sim")]
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {
-                        if let Err(e) = smoke::check(window, cx)
+                        if let Err(error) = smoke::check(window, cx)
                             .and_then(|()| workspace_smoke::check(window, cx))
                             .and_then(|()| workspace_smoke::start_touch_test(this, window, cx))
                         {
-                            eprintln!("Smoke failed: {e:#}");
+                            eprintln!("Smoke failed: {error:#}");
                         }
                         return;
                     }
                     this.restore(window, cx);
                     #[cfg(target_env = "sim")]
                     smoke::market_test(this, window, cx);
-                    if let Err(e) = ssh::public_key().and_then(|s| {
-                        storage::atomic(&storage::data().join("id_ed25519.pub"), s.as_bytes())
+                    if let Err(error) = ssh::public_key().and_then(|public_key| {
+                        storage::atomic(
+                            &storage::data().join("id_ed25519.pub"),
+                            public_key.as_bytes(),
+                        )
                     }) {
-                        this.message(format!("SSH : {e:#}"), true, cx);
+                        this.message(format!("SSH : {error:#}"), true, cx);
                     }
                 });
                 view

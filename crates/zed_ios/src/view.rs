@@ -59,17 +59,22 @@ fn button(
         .gap_1()
         .flex_none()
         .rounded_md()
-        .hover(|s| s.bg(rgb(0x414753)))
-        .active(|s| s.bg(rgb(SELECT)))
+        .hover(|style| style.bg(rgb(0x414753)))
+        .active(|style| style.bg(rgb(SELECT)))
         .text_color(rgb(tint))
-        .on_click(cx.listener(move |this, _, w, cx| action(this, w, cx)))
-        .when(!glyph.is_empty(), |el| el.child(icon(glyph, tint)))
-        .when(!title.is_empty(), |el| el.child(title))
+        .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        .when(!glyph.is_empty(), |element| {
+            element.child(icon(glyph, tint))
+        })
+        .when(!title.is_empty(), |element| element.child(title))
         .into_any_element()
 }
 impl Workspace {
-    pub(super) fn wide(w: &Window) -> bool {
-        w.viewport_size().width - w.insets().safe_area.left - w.insets().safe_area.right >= px(650.)
+    pub(super) fn wide(window: &Window) -> bool {
+        window.viewport_size().width
+            - window.insets().safe_area.left
+            - window.insets().safe_area.right
+            >= px(650.)
     }
     fn copy_key(&mut self, cx: &mut Cx) {
         match ssh::public_key() {
@@ -77,7 +82,7 @@ impl Workspace {
                 cx.write_to_clipboard(ClipboardItem::new_string(key));
                 self.message("Clé publique copiée", false, cx);
             }
-            Err(e) => self.message(e.to_string(), true, cx),
+            Err(error) => self.message(error.to_string(), true, cx),
         }
     }
     fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
@@ -101,15 +106,16 @@ impl Workspace {
             .bg(rgb(PANEL))
             .border_r_1()
             .border_color(rgb(LINE))
-            .when(wide, |d| {
-                d.w(px(if self.panel == Panel::Extensions {
-                    270.
-                } else {
-                    214.
-                }))
-                .flex_none()
+            .when(wide, |element| {
+                element
+                    .w(px(if self.panel == Panel::Extensions {
+                        270.
+                    } else {
+                        214.
+                    }))
+                    .flex_none()
             })
-            .when(!wide, |d| d.flex_1().min_w_0());
+            .when(!wide, |element| element.flex_1().min_w_0());
         match self.panel {
             Panel::Extensions => {
                 header = header.child(label("Extensions")).child(button(
@@ -118,13 +124,13 @@ impl Workspace {
                     "magnifying_glass",
                     "",
                     BLUE,
-                    |s, w, c| s.present(Form::Extensions, w, c),
+                    |workspace, window, cx| workspace.present(Form::Extensions, window, cx),
                 ));
                 list = self.extension_list(list, cx);
             }
             Panel::Actions => {
                 header = header.child(label("Commandes"));
-                for (i, &(caption, name)) in COMMANDS.iter().enumerate() {
+                for (index, &(caption, name)) in COMMANDS.iter().enumerate() {
                     if name.is_empty() {
                         list = list.child(
                             div()
@@ -144,32 +150,34 @@ impl Workspace {
                         };
                         list = list.child(
                             command
-                                .id(("command", i))
+                                .id(("command", index))
                                 .px_3()
                                 .h(px(39.))
-                                .hover(|d| d.bg(rgb(SELECT)))
+                                .hover(|element| element.bg(rgb(SELECT)))
                                 .child(label(caption))
-                                .on_click(cx.listener(move |s, _, w, c| s.command(name, w, c))),
+                                .on_click(cx.listener(move |workspace, _, window, cx| {
+                                    workspace.command(name, window, cx)
+                                })),
                         );
                     }
                 }
             }
             Panel::Projects => {
                 header = header.child(label("Sur mon iPhone"));
-                for (i, name) in self.locals.iter().cloned().enumerate() {
+                for (index, name) in self.locals.iter().cloned().enumerate() {
                     let selected = self.project.as_ref() == Some(&Project::Local(name.clone()));
                     list = list.child(
                         row()
-                            .id(("project", i))
+                            .id(("project", index))
                             .px_3()
                             .h(px(42.))
                             .gap_2()
-                            .when(selected, |d| d.bg(rgb(SELECT)))
+                            .when(selected, |element| element.bg(rgb(SELECT)))
                             .child(icon("folder", BLUE))
                             .child(label(name.clone()))
                             .child(icon("chevron_right", MUTED))
-                            .on_click(cx.listener(move |s, _, w, c| {
-                                s.open_project(Project::Local(name.clone()), w, c)
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.open_project(Project::Local(name.clone()), window, cx)
                             })),
                     );
                 }
@@ -179,23 +187,23 @@ impl Workspace {
                     "plus",
                     "Nouveau projet",
                     BLUE,
-                    |s, w, c| s.present(Form::Project, w, c),
+                    |workspace, window, cx| workspace.present(Form::Project, window, cx),
                 ));
             }
             Panel::Servers => {
                 header = header.child(label("Serveurs SSH"));
-                for (i, (r, local)) in self.profiles.rows.iter().cloned().enumerate() {
-                    let selected = self.project.as_ref() == Some(&Project::Server(r.clone()));
+                for (index, (remote, local)) in self.profiles.rows.iter().cloned().enumerate() {
+                    let selected = self.project.as_ref() == Some(&Project::Server(remote.clone()));
                     let detail = format!(
                         "{}@{}:{}{}",
-                        r.user,
-                        r.host,
-                        r.port,
-                        if r.root == "." { "" } else { &r.root }
+                        remote.user,
+                        remote.host,
+                        remote.port,
+                        if remote.root == "." { "" } else { &remote.root }
                     );
-                    let saved = r.clone();
+                    let saved = remote.clone();
                     let item = row()
-                        .id(("remote", i))
+                        .id(("remote", index))
                         .flex_1()
                         .min_w_0()
                         .h(px(57.))
@@ -205,7 +213,7 @@ impl Workspace {
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .child(div().truncate().child(r.label.clone()))
+                                .child(div().truncate().child(remote.label.clone()))
                                 .child(
                                     div()
                                         .truncate()
@@ -214,19 +222,19 @@ impl Workspace {
                                         .child(detail),
                                 ),
                         )
-                        .on_click(cx.listener(move |s, _, w, c| {
-                            s.open_project(Project::Server(r.clone()), w, c)
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.open_project(Project::Server(remote.clone()), window, cx)
                         }));
                     list = list.child(
                         row()
                             .pl_3()
                             .pr_1()
-                            .when(selected, |d| d.bg(rgb(SELECT)))
+                            .when(selected, |element| element.bg(rgb(SELECT)))
                             .child(item)
                             .when(local, |element| {
                                 element.child(button(
                                     cx,
-                                    ("forget", i),
+                                    ("forget", index),
                                     "close",
                                     "",
                                     MUTED,
@@ -242,7 +250,7 @@ impl Workspace {
                         "plus",
                         "Ajouter un serveur",
                         BLUE,
-                        |s, w, c| s.present(Form::Address, w, c),
+                        |workspace, window, cx| workspace.present(Form::Address, window, cx),
                     ))
                     .child(button(
                         cx,
@@ -250,54 +258,81 @@ impl Workspace {
                         "copy",
                         "Copier la clé publique",
                         TEXT,
-                        |s, _, c| s.copy_key(c),
+                        |workspace, _, cx| workspace.copy_key(cx),
                     ));
             }
             Panel::Files => {
-                if !self.dir.is_empty() {
-                    header = header.child(button(cx, "up", "arrow_left", "", TEXT, |s, w, c| {
-                        s.choose(parent(&s.dir).to_owned(), true, w, c)
-                    }));
+                if !self.directory.is_empty() {
+                    header = header.child(button(
+                        cx,
+                        "up",
+                        "arrow_left",
+                        "",
+                        TEXT,
+                        |workspace, window, cx| {
+                            workspace.choose(
+                                parent(&workspace.directory).to_owned(),
+                                true,
+                                window,
+                                cx,
+                            )
+                        },
+                    ));
                 }
                 header = header
                     .child(label(
-                        if self.dir.is_empty() {
+                        if self.directory.is_empty() {
                             "Fichiers"
                         } else {
-                            leaf(&self.dir)
+                            leaf(&self.directory)
                         }
                         .to_owned(),
                     ))
-                    .child(button(cx, "file", "plus", "", BLUE, |s, w, c| {
-                        s.present(Form::File, w, c)
-                    }))
-                    .child(button(cx, "folder", "folder_add", "", MUTED, |s, w, c| {
-                        s.present(Form::Folder, w, c)
-                    }));
-                for (i, e) in self.entries.iter().enumerate() {
-                    let folder = e.folder;
-                    let path = join(&self.dir, &e.name);
-                    let selected = self.tabs.get(self.active).is_some_and(|t| t.path == path);
-                    let dirty = self.tabs.iter().any(|t| t.dirty && t.path == path);
+                    .child(button(
+                        cx,
+                        "file",
+                        "plus",
+                        "",
+                        BLUE,
+                        |workspace, window, cx| workspace.present(Form::File, window, cx),
+                    ))
+                    .child(button(
+                        cx,
+                        "folder",
+                        "folder_add",
+                        "",
+                        MUTED,
+                        |workspace, window, cx| workspace.present(Form::Folder, window, cx),
+                    ));
+                for (index, entry) in self.entries.iter().enumerate() {
+                    let folder = entry.folder;
+                    let path = join(&self.directory, &entry.name);
+                    let selected = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.path == path);
+                    let dirty = self.tabs.iter().any(|tab| tab.dirty && tab.path == path);
                     list = list.child(
                         row()
-                            .id(("entry", i))
+                            .id(("entry", index))
                             .h(px(if wide { 35. } else { 44. }))
                             .gap_2()
                             .pr_3()
                             .pl(px(if folder { 9. } else { 34. }))
-                            .when(selected, |d| d.bg(rgb(SELECT)))
-                            .when(folder, |d| d.child(icon("chevron_right", MUTED)))
+                            .when(selected, |element| element.bg(rgb(SELECT)))
+                            .when(folder, |element| {
+                                element.child(icon("chevron_right", MUTED))
+                            })
                             .child(if folder {
                                 icon("folder", MUTED)
                             } else {
-                                file_icon(&e.name)
+                                file_icon(&entry.name)
                             })
-                            .child(label(e.name.clone()))
-                            .when(dirty, |d| d.child("•"))
-                            .on_click(
-                                cx.listener(move |s, _, w, c| s.choose(path.clone(), folder, w, c)),
-                            ),
+                            .child(label(entry.name.clone()))
+                            .when(dirty, |element| element.child("•"))
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.choose(path.clone(), folder, window, cx)
+                            })),
                     );
                 }
                 if self.entries.is_empty() {
@@ -307,7 +342,7 @@ impl Workspace {
                         "plus",
                         "Créer un fichier",
                         BLUE,
-                        |s, w, c| s.present(Form::File, w, c),
+                        |workspace, window, cx| workspace.present(Form::File, window, cx),
                     ));
                 }
             }
@@ -322,18 +357,22 @@ impl Workspace {
                 "refresh_title",
                 "",
                 MUTED,
-                |s, w, c| {
-                    match s.panel {
-                        Panel::Files => s.choose(s.dir.clone(), true, w, c),
+                |workspace, window, cx| {
+                    match workspace.panel {
+                        Panel::Files => {
+                            workspace.choose(workspace.directory.clone(), true, window, cx)
+                        }
                         Panel::Projects => match storage::local_projects() {
-                            Ok(v) => s.locals = v,
-                            Err(e) => s.message(e.to_string(), true, c),
+                            Ok(projects) => workspace.locals = projects,
+                            Err(error) => workspace.message(error.to_string(), true, cx),
                         },
-                        Panel::Extensions => s.refresh_extensions(s.market.query.clone(), c),
-                        Panel::Servers => s.refresh_profiles(c),
+                        Panel::Extensions => {
+                            workspace.refresh_extensions(workspace.market.query.clone(), cx)
+                        }
+                        Panel::Servers => workspace.refresh_profiles(cx),
                         Panel::Actions => {}
                     }
-                    c.notify();
+                    cx.notify();
                 },
             ));
         }
@@ -368,14 +407,14 @@ impl Workspace {
                             .to_owned(),
                     ),
                 )
-                .when(self.project.is_some(), |d| {
-                    d.child(button(
+                .when(self.project.is_some(), |element| {
+                    element.child(button(
                         cx,
                         "welcome-file",
                         "file",
                         "Nouveau fichier",
                         BLUE,
-                        |s, w, c| s.present(Form::File, w, c),
+                        |workspace, window, cx| workspace.present(Form::File, window, cx),
                     ))
                 })
                 .child(button(
@@ -384,7 +423,7 @@ impl Workspace {
                     "folder_add",
                     "Créer un projet",
                     BLUE,
-                    |s, w, c| s.present(Form::Project, w, c),
+                    |workspace, window, cx| workspace.present(Form::Project, window, cx),
                 ))
                 .child(button(
                     cx,
@@ -392,7 +431,7 @@ impl Workspace {
                     "server",
                     "Connexion SSH",
                     TEXT,
-                    |s, w, c| s.present(Form::Address, w, c),
+                    |workspace, window, cx| workspace.present(Form::Address, window, cx),
                 ));
         };
         let mut tabs = row()
@@ -401,8 +440,8 @@ impl Workspace {
             .h(px(43.))
             .flex_none()
             .bg(rgb(PANEL));
-        for (i, t) in self.tabs.iter().enumerate() {
-            let current = i == self.active;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let current = index == self.active;
             tabs = tabs.child(
                 row()
                     .h_full()
@@ -416,7 +455,7 @@ impl Workspace {
                     .border_color(rgb(LINE))
                     .child(
                         row()
-                            .id(("tab", i))
+                            .id(("tab", index))
                             .pl_3()
                             .h_full()
                             .gap_2()
@@ -426,17 +465,19 @@ impl Workspace {
                             } else {
                                 rgb(MUTED).into()
                             })
-                            .child(file_icon(&t.path))
-                            .child(div().truncate().child(leaf(&t.path).to_owned()))
-                            .on_click(cx.listener(move |s, _, w, c| s.activate(i, w, c))),
+                            .child(file_icon(&tab.path))
+                            .child(div().truncate().child(leaf(&tab.path).to_owned()))
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.activate(index, window, cx)
+                            })),
                     )
                     .child(button(
                         cx,
-                        ("close", i),
-                        if t.dirty { "" } else { "close" },
-                        if t.dirty { "●" } else { "" },
-                        if t.dirty { BLUE } else { MUTED },
-                        move |s, w, c| s.close(i, w, c),
+                        ("close", index),
+                        if tab.dirty { "" } else { "close" },
+                        if tab.dirty { "●" } else { "" },
+                        if tab.dirty { BLUE } else { MUTED },
+                        move |workspace, window, cx| workspace.close(index, window, cx),
                     )),
             );
         }
@@ -446,12 +487,22 @@ impl Workspace {
             .bg(rgb(TITLE))
             .justify_between()
             .px_1()
-            .child(button(cx, "undo", "undo", "", TEXT, |s, w, c| {
-                s.edit("undo", w, c)
-            }))
-            .child(button(cx, "redo", "forward_arrow", "", TEXT, |s, w, c| {
-                s.edit("redo", w, c)
-            }));
+            .child(button(
+                cx,
+                "undo",
+                "undo",
+                "",
+                TEXT,
+                |workspace, window, cx| workspace.edit("undo", window, cx),
+            ))
+            .child(button(
+                cx,
+                "redo",
+                "forward_arrow",
+                "",
+                TEXT,
+                |workspace, window, cx| workspace.edit("redo", window, cx),
+            ));
         let is_html = html::matches(&active.path) && self.market.html.is_some();
         let keys = if is_html {
             ["⇥", "<", ">", "/", "=", "\"", "{", "}", ";"]
@@ -462,9 +513,14 @@ impl Workspace {
             .into_iter()
             .take((((f32::from(available) - 12.) / 42.) as usize).saturating_sub(3))
         {
-            tools = tools.child(button(cx, key, "", key, TEXT, move |s, w, c| {
-                s.edit(key, w, c)
-            }));
+            tools = tools.child(button(
+                cx,
+                key,
+                "",
+                key,
+                TEXT,
+                move |workspace, window, cx| workspace.edit(key, window, cx),
+            ));
         }
         let mut content = if tiny { body } else { body.child(tabs) };
         if is_html {
@@ -474,19 +530,19 @@ impl Workspace {
                     .overflow_x_scroll()
                     .flex_1()
                     .min_w_0();
-                for (i, item) in self.html_items.iter().cloned().enumerate() {
+                for (index, item) in self.html_items.iter().cloned().enumerate() {
                     results = results.child(
                         row()
-                            .id(("html-choice", i))
+                            .id(("html-choice", index))
                             .px_3()
                             .flex_none()
                             .h(px(38.))
                             .border_r_1()
                             .border_color(rgb(LINE))
                             .child(item.label.clone())
-                            .on_click(
-                                cx.listener(move |s, _, w, c| s.choose_html_item(&item, w, c)),
-                            ),
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.choose_html_item(&item, window, cx)
+                            })),
                     );
                 }
                 content = content.child(
@@ -496,10 +552,17 @@ impl Workspace {
                         .bg(rgb(SELECT))
                         .text_color(rgb(TEXT))
                         .child(results)
-                        .child(button(cx, "hide-html", "close", "", TEXT, |s, _, c| {
-                            s.html_items.clear();
-                            c.notify();
-                        })),
+                        .child(button(
+                            cx,
+                            "hide-html",
+                            "close",
+                            "",
+                            TEXT,
+                            |workspace, _, cx| {
+                                workspace.html_items.clear();
+                                cx.notify();
+                            },
+                        )),
                 );
             }
         }
@@ -519,12 +582,15 @@ impl Workspace {
                     .capture_any_mouse_down(request_keyboard)
                     .child(active.editor.clone()),
             )
-            .when(show_keys, |d| {
-                d.child(
-                    tools.child(button(cx, "keyboard", "keyboard", "", MUTED, |_, w, _| {
-                        w.dismiss_virtual_keyboard()
-                    })),
-                )
+            .when(show_keys, |element| {
+                element.child(tools.child(button(
+                    cx,
+                    "keyboard",
+                    "keyboard",
+                    "",
+                    MUTED,
+                    |_, window, _| window.dismiss_virtual_keyboard(),
+                )))
             })
     }
 
@@ -547,7 +613,7 @@ impl Workspace {
             .border_color(rgb(SELECT))
             .shadow_lg()
             .p_1();
-        if let Some(t) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get(self.active) {
             menu = menu.child(
                 div()
                     .px_3()
@@ -555,14 +621,19 @@ impl Workspace {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child(t.path.clone()),
+                    .child(tab.path.clone()),
             );
         }
         let mut commands = Vec::new();
         if html {
             commands.push(("complete", "code", "Compléter"));
             commands.push(("check", "check", "Vérifier"));
-            if self.market.html.as_ref().is_some_and(|h| h.formatter) {
+            if self
+                .market
+                .html
+                .as_ref()
+                .is_some_and(|support| support.formatter)
+            {
                 commands.push(("format", "text_wrap", "Formater"));
             }
         }
@@ -579,48 +650,48 @@ impl Workspace {
                     .gap_3()
                     .h(px(44.))
                     .rounded_md()
-                    .when(command == "copy-as" && html, |r| {
-                        r.border_t_1().border_color(rgb(SELECT))
+                    .when(command == "copy-as" && html, |element| {
+                        element.border_t_1().border_color(rgb(SELECT))
                     })
-                    .hover(|d| d.bg(rgb(SELECT)))
-                    .active(|d| d.bg(rgb(SELECT)))
+                    .hover(|element| element.bg(rgb(SELECT)))
+                    .active(|element| element.bg(rgb(SELECT)))
                     .child(icon(glyph, if command == "complete" { BLUE } else { TEXT }))
                     .child(caption)
-                    .on_click(cx.listener(move |s, _, w, c| {
-                        s.file_menu_open = false;
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        workspace.file_menu_open = false;
                         match command {
-                            "copy-as" => s.present(Form::Copy, w, c),
-                            "undo" | "redo" => s.edit(command, w, c),
-                            _ => s.html_command(command, w, c),
+                            "copy-as" => workspace.present(Form::Copy, window, cx),
+                            "undo" | "redo" => workspace.edit(command, window, cx),
+                            _ => workspace.html_command(command, window, cx),
                         }
-                        c.notify();
+                        cx.notify();
                     })),
             );
         }
         menu
     }
-    fn command(&mut self, name: &str, w: &mut Window, cx: &mut Cx) {
+    fn command(&mut self, name: &str, window: &mut Window, cx: &mut Cx) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
         let hidden = self.compact_panel;
         self.compact_panel = false;
-        self.focus(w, cx);
+        self.focus(window, cx);
         match editor_action(name, cx) {
             Ok(action) if hidden => self.pending_command = Some((tab.editor.clone(), action)),
-            Ok(action) => w.dispatch_action(action, cx),
-            Err(e) => self.message(e.to_string(), true, cx),
+            Ok(action) => window.dispatch_action(action, cx),
+            Err(error) => self.message(error.to_string(), true, cx),
         }
         cx.notify();
     }
-    fn edit(&mut self, action: &str, w: &mut Window, cx: &mut Cx) {
-        if let Some(t) = self.tabs.get(self.active) {
-            self.focus(w, cx);
-            t.editor.update(cx, |ed, c| match action {
-                "undo" => ed.undo(&Undo, w, c),
-                "redo" => ed.redo(&Redo, w, c),
-                "⇥" => ed.tab(&Tab, w, c),
-                _ => ed.replace_text_in_range(None, action, w, c),
+    fn edit(&mut self, action: &str, window: &mut Window, cx: &mut Cx) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.focus(window, cx);
+            tab.editor.update(cx, |editor, cx| match action {
+                "undo" => editor.undo(&Undo, window, cx),
+                "redo" => editor.redo(&Redo, window, cx),
+                "⇥" => editor.tab(&Tab, window, cx),
+                _ => editor.replace_text_in_range(None, action, window, cx),
             });
         }
     }
@@ -675,12 +746,22 @@ impl Workspace {
             );
         }
         prompt.child(
-            bar.child(button(cx, "ok", "check", confirm, BLUE, |s, w, c| {
-                s.submit(w, c)
-            }))
-            .child(button(cx, "cancel", "close", "", MUTED, |s, w, c| {
-                s.dismiss(w, c)
-            })),
+            bar.child(button(
+                cx,
+                "ok",
+                "check",
+                confirm,
+                BLUE,
+                |workspace, window, cx| workspace.submit(window, cx),
+            ))
+            .child(button(
+                cx,
+                "cancel",
+                "close",
+                "",
+                MUTED,
+                |workspace, window, cx| workspace.dismiss(window, cx),
+            )),
         )
     }
     fn navigation(
@@ -728,22 +809,24 @@ impl Workspace {
                     .h(px(if short { 48. } else { 54. }))
                     .text_size(px(11.))
                     .text_color(rgb(if selected { BLUE } else { MUTED }))
-                    .when(selected, |d| d.bg(rgb(SELECT)))
+                    .when(selected, |element| element.bg(rgb(SELECT)))
                     .child(icon(glyph, if selected { BLUE } else { TEXT }))
                     .child(text)
-                    .on_click(cx.listener(move |s, _, w, c| s.toggle(page, w, c))),
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        workspace.toggle(page, window, cx)
+                    })),
             );
         }
         strip
     }
 }
 impl Render for Workspace {
-    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let safe = w.insets().safe_area;
-        let keyboard = keyboard_area(w);
-        let width = w.viewport_size().width - safe.left - safe.right;
-        let height = w.viewport_size().height - safe.top - safe.bottom.max(keyboard);
-        let wide = Self::wide(w);
+    fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let safe = window.insets().safe_area;
+        let keyboard = keyboard_area(window);
+        let width = window.viewport_size().width - safe.left - safe.right;
+        let height = window.viewport_size().height - safe.top - safe.bottom.max(keyboard);
+        let wide = Self::wide(window);
         #[cfg(target_env = "sim")]
         let wide = wide && !self.touch_test;
         let show_panel = if wide {
@@ -767,7 +850,7 @@ impl Render for Workspace {
             && self
                 .tabs
                 .get(self.active)
-                .is_some_and(|t| html::matches(&t.path));
+                .is_some_and(|tab| html::matches(&tab.path));
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.
         if let Some((editor, action)) = self.pending_command.take()
@@ -777,7 +860,7 @@ impl Render for Workspace {
                 .get(self.active)
                 .is_some_and(|tab| tab.editor == editor)
         {
-            w.on_next_frame(move |window, cx| {
+            window.on_next_frame(move |window, cx| {
                 let focus = editor.focus_handle(cx);
                 if focus.is_focused(window) {
                     focus.dispatch_action(action.as_ref(), window, cx);
@@ -802,10 +885,10 @@ impl Render for Workspace {
                 if self.menu_open { "close" } else { "menu" },
                 "",
                 TEXT,
-                |s, w, c| {
-                    s.menu_open = !s.menu_open;
-                    w.dismiss_virtual_keyboard();
-                    c.notify();
+                |workspace, window, cx| {
+                    workspace.menu_open = !workspace.menu_open;
+                    window.dismiss_virtual_keyboard();
+                    cx.notify();
                 },
             ));
         }
@@ -816,11 +899,11 @@ impl Render for Workspace {
                 "arrow_left",
                 "Éditeur",
                 BLUE,
-                |s, w, c| {
-                    s.compact_panel = false;
-                    s.menu_open = false;
-                    s.focus(w, c);
-                    c.notify();
+                |workspace, window, cx| {
+                    workspace.compact_panel = false;
+                    workspace.menu_open = false;
+                    workspace.focus(window, cx);
+                    cx.notify();
                 },
             ));
         }
@@ -841,9 +924,9 @@ impl Render for Workspace {
                 .child(label(
                     if tiny
                         && !show_panel
-                        && let Some(t) = self.tabs.get(self.active)
+                        && let Some(tab) = self.tabs.get(self.active)
                     {
-                        t.path.clone()
+                        tab.path.clone()
                     } else {
                         self.project
                             .as_ref()
@@ -852,7 +935,7 @@ impl Render for Workspace {
                     },
                 )),
         );
-        if let Some(t) = self.tabs.get(self.active)
+        if let Some(tab) = self.tabs.get(self.active)
             && file_visible
         {
             top = top
@@ -862,15 +945,15 @@ impl Render for Workspace {
                     "magnifying_glass",
                     if width >= px(540.) { "Chercher" } else { "" },
                     TEXT,
-                    |s, w, c| s.present(Form::Find, w, c),
+                    |workspace, window, cx| workspace.present(Form::Find, window, cx),
                 ))
                 .child(button(
                     cx,
                     "write",
-                    if t.dirty { "download" } else { "check" },
+                    if tab.dirty { "download" } else { "check" },
                     if width >= px(540.) { "Enregistrer" } else { "" },
-                    if t.dirty && !self.busy { BLUE } else { MUTED },
-                    |s, w, c| s.save(w, c),
+                    if tab.dirty && !self.busy { BLUE } else { MUTED },
+                    |workspace, window, cx| workspace.save(window, cx),
                 ));
         }
         let inline_notice = !self.error && width >= px(800.) && self.form.is_none();
@@ -884,11 +967,11 @@ impl Render for Workspace {
                     .child(self.notice.clone()),
             );
         }
-        if file_visible && let Some(t) = self.tabs.get(self.active) {
+        if file_visible && let Some(tab) = self.tabs.get(self.active) {
             let language = if html_active {
                 "HTML"
             } else {
-                languages::name(&t.path)
+                languages::name(&tab.path)
             };
             let color = if self.file_menu_open { BLUE } else { TEXT };
             top = top.child(
@@ -899,7 +982,7 @@ impl Render for Workspace {
                     .h(px(40.))
                     .flex_none()
                     .rounded_md()
-                    .when(self.file_menu_open, |d| d.bg(rgb(SELECT)))
+                    .when(self.file_menu_open, |element| element.bg(rgb(SELECT)))
                     .text_color(rgb(color))
                     .child(language)
                     .child(icon(
@@ -910,10 +993,10 @@ impl Render for Workspace {
                         },
                         color,
                     ))
-                    .on_click(cx.listener(|s, _, _, c| {
-                        s.menu_open = false;
-                        s.file_menu_open = !s.file_menu_open;
-                        c.notify();
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        workspace.menu_open = false;
+                        workspace.file_menu_open = !workspace.file_menu_open;
+                        cx.notify();
                     })),
             );
         }
@@ -983,46 +1066,59 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
-            .on_action(cx.listener(|s, _: &SaveFile, w, c| s.save(w, c)))
-            .on_action(cx.listener(|s, _: &FindText, w, c| s.present(Form::Find, w, c)))
-            .on_action(cx.listener(|s, _: &NewFile, w, c| {
-                s.present(
-                    if s.project.is_some() {
+            .on_action(
+                cx.listener(|workspace, _: &SaveFile, window, cx| workspace.save(window, cx)),
+            )
+            .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
+                workspace.present(Form::Find, window, cx)
+            }))
+            .on_action(cx.listener(|workspace, _: &NewFile, window, cx| {
+                workspace.present(
+                    if workspace.project.is_some() {
                         Form::File
                     } else {
                         Form::Project
                     },
-                    w,
-                    c,
+                    window,
+                    cx,
                 )
             }))
-            .on_action(cx.listener(|s, _: &ShowProjects, w, c| s.toggle(Panel::Projects, w, c)))
-            .on_action(cx.listener(|s, _: &ShowActions, w, c| s.toggle(Panel::Actions, w, c)))
-            .on_action(cx.listener(|s, _: &ShowServers, w, c| s.toggle(Panel::Servers, w, c)))
-            .capture_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, w, c| {
-                if s.file_menu_open {
-                    s.file_menu_open = false;
-                    c.notify();
-                    if e.keystroke.key == "escape" {
-                        c.stop_propagation();
-                        return;
-                    }
-                }
-                if s.form.is_some() && !matches!(s.form, Some(Form::Discard(..) | Form::Trust(..)))
-                {
-                    match e.keystroke.key.as_str() {
-                        "enter" => {
-                            c.stop_propagation();
-                            s.submit(w, c)
-                        }
-                        "escape" => {
-                            c.stop_propagation();
-                            s.dismiss(w, c)
-                        }
-                        _ => {}
-                    }
-                }
+            .on_action(cx.listener(|workspace, _: &ShowProjects, window, cx| {
+                workspace.toggle(Panel::Projects, window, cx)
             }))
+            .on_action(cx.listener(|workspace, _: &ShowActions, window, cx| {
+                workspace.toggle(Panel::Actions, window, cx)
+            }))
+            .on_action(cx.listener(|workspace, _: &ShowServers, window, cx| {
+                workspace.toggle(Panel::Servers, window, cx)
+            }))
+            .capture_key_down(
+                cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                    if workspace.file_menu_open {
+                        workspace.file_menu_open = false;
+                        cx.notify();
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    if workspace.form.is_some()
+                        && !matches!(workspace.form, Some(Form::Discard(..) | Form::Trust(..)))
+                    {
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                cx.stop_propagation();
+                                workspace.submit(window, cx)
+                            }
+                            "escape" => {
+                                cx.stop_propagation();
+                                workspace.dismiss(window, cx)
+                            }
+                            _ => {}
+                        }
+                    }
+                }),
+            )
             .child(if left_rail {
                 self.navigation(Some(safe.left), show_panel, height < px(470.), cx)
             } else {
@@ -1041,9 +1137,9 @@ impl Render for Workspace {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .on_click(cx.listener(|s, _, _, c| {
-                            s.file_menu_open = false;
-                            c.notify();
+                        .on_click(cx.listener(|workspace, _, _, cx| {
+                            workspace.file_menu_open = false;
+                            cx.notify();
                         })),
                 )
                 .child(
@@ -1064,13 +1160,13 @@ impl Render for Workspace {
 
 // On a Duo fold UIKit can report a keyboard notification for the outgoing
 // display. The input guide belongs to our actual view, in its own coordinates.
-fn keyboard_area(w: &Window) -> gpui::Pixels {
+fn keyboard_area(window: &Window) -> gpui::Pixels {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(w) else {
-        return w.insets().ime.bottom;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return window.insets().ime.bottom;
     };
     let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
-        return w.insets().ime.bottom;
+        return window.insets().ime.bottom;
     };
     // SAFETY: GPUI lends its UIView to the render callback on the main thread.
     // The reference never escapes this function or outlives the window.
@@ -1136,16 +1232,16 @@ impl Workspace {
                 .pr_1()
                 .gap_1()
                 .child(label(active.clone()).text_color(rgb(BLUE)))
-                .when(active.as_ref() != "One Dark", |d| {
-                    d.child(button(
+                .when(active.as_ref() != "One Dark", |element| {
+                    element.child(button(
                         cx,
                         "default-theme",
                         "undo",
                         "One Dark",
                         MUTED,
-                        |s, _, c| {
-                            if let Err(e) = s.choose_theme("One Dark", c) {
-                                s.message(e.to_string(), true, c);
+                        |workspace, _, cx| {
+                            if let Err(error) = workspace.choose_theme("One Dark", cx) {
+                                workspace.message(error.to_string(), true, cx);
                             }
                         },
                     ))
@@ -1164,12 +1260,12 @@ impl Workspace {
         if !market.installed.is_empty() {
             list = list.child(heading(format!("Installées · {}", market.installed.len())));
         }
-        for (i, (id, ext)) in market.installed.iter().enumerate() {
+        for (index, (id, extension)) in market.installed.iter().enumerate() {
             let expanded = market.expanded.as_ref() == Some(id);
             let name = id.clone();
             list = list.child(
                 row()
-                    .id(("installed", i))
+                    .id(("installed", index))
                     .px_2()
                     .h(px(43.))
                     .gap_1()
@@ -1181,34 +1277,37 @@ impl Workspace {
                         },
                         MUTED,
                     ))
-                    .child(label(ext.name.clone()))
+                    .child(label(extension.name.clone()))
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(ext.version.clone()),
+                            .child(extension.version.clone()),
                     )
-                    .on_click(cx.listener(move |s, _, _, c| {
-                        s.market.expanded = if expanded { None } else { Some(name.clone()) };
-                        c.notify();
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        workspace.market.expanded =
+                            if expanded { None } else { Some(name.clone()) };
+                        cx.notify();
                     })),
             );
             if expanded {
-                for (j, variant) in ext.variants.iter().enumerate() {
+                for (variant_index, variant) in extension.variants.iter().enumerate() {
                     let current = active == variant;
                     let name = variant.clone();
                     list = list.child(
                         row()
-                            .id(("variant", j))
+                            .id(("variant", variant_index))
                             .pl_3()
                             .pr_2()
                             .h(px(38.))
                             .gap_1()
-                            .when(current, |d| d.bg(rgb(SELECT)).child(icon("check", GREEN)))
+                            .when(current, |element| {
+                                element.bg(rgb(SELECT)).child(icon("check", GREEN))
+                            })
                             .child(label(name.clone()).text_size(px(13.)))
-                            .on_click(cx.listener(move |s, _, _, c| {
-                                if let Err(e) = s.choose_theme(&name, c) {
-                                    s.message(e.to_string(), true, c);
+                            .on_click(cx.listener(move |workspace, _, _, cx| {
+                                if let Err(error) = workspace.choose_theme(&name, cx) {
+                                    workspace.message(error.to_string(), true, cx);
                                 }
                             })),
                     );
@@ -1230,9 +1329,9 @@ impl Workspace {
                     "trash",
                     "Désinstaller",
                     MUTED,
-                    move |s, _, c| {
-                        if let Err(e) = s.remove_extension(&name, c) {
-                            s.message(e.to_string(), true, c);
+                    move |workspace, _, cx| {
+                        if let Err(error) = workspace.remove_extension(&name, cx) {
+                            workspace.message(error.to_string(), true, cx);
                         }
                     },
                 ));
@@ -1245,7 +1344,7 @@ impl Workspace {
                 "arrow_left",
                 "Catalogue Zed",
                 BLUE,
-                |s, _, c| s.refresh_extensions(String::new(), c),
+                |workspace, _, cx| workspace.refresh_extensions(String::new(), cx),
             ));
         }
         let title = if market.query.is_empty() {
@@ -1254,7 +1353,7 @@ impl Workspace {
             market.query.as_str()
         };
         list = list.child(heading(format!("{title} · {}", market.items.len())));
-        for (i, item) in market.items.iter().take(market.shown).enumerate() {
+        for (index, item) in market.items.iter().take(market.shown).enumerate() {
             if market.installed.contains_key(item.id.as_ref()) {
                 continue;
             }
@@ -1292,11 +1391,11 @@ impl Workspace {
                 let item = item.clone();
                 cell = cell.child(button(
                     cx,
-                    ("install", i),
+                    ("install", index),
                     "download",
                     "Installer",
                     if market.pending { MUTED } else { BLUE },
-                    move |s, _, c| s.install_extension(item.clone(), c),
+                    move |workspace, _, cx| workspace.install_extension(item.clone(), cx),
                 ));
             }
             list = list.child(cell);
@@ -1308,9 +1407,9 @@ impl Workspace {
                 "chevron_down",
                 "Afficher la suite",
                 BLUE,
-                |s, _, c| {
-                    s.market.shown += 20;
-                    c.notify();
+                |workspace, _, cx| {
+                    workspace.market.shown += 20;
+                    cx.notify();
                 },
             ));
         }

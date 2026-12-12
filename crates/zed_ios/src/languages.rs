@@ -29,12 +29,12 @@ pub fn load(file: &str, cx: &gpui::App) -> Result<Option<Arc<Language>>> {
 
 pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
     macro_rules! grammar {
-        ($dir:literal,$grammar:expr) => {{
+        ($directory:literal,$grammar:expr) => {{
             static LANGUAGE: std::sync::LazyLock<Result<Arc<Language>>> =
                 std::sync::LazyLock::new(|| {
                     let config = toml::from_str(include_str!(concat!(
                         "../../grammars/src/",
-                        $dir,
+                        $directory,
                         "/config.toml"
                     )))?;
                     Language::new(config, Some($grammar.into()))
@@ -42,19 +42,23 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
                             highlights: Some(
                                 include_str!(concat!(
                                     "../../grammars/src/",
-                                    $dir,
+                                    $directory,
                                     "/highlights.scm"
                                 ))
                                 .into(),
                             ),
                             brackets: Some(
-                                include_str!(concat!("../../grammars/src/", $dir, "/brackets.scm"))
-                                    .into(),
+                                include_str!(concat!(
+                                    "../../grammars/src/",
+                                    $directory,
+                                    "/brackets.scm"
+                                ))
+                                .into(),
                             ),
                             overrides: Some(
                                 include_str!(concat!(
                                     "../../grammars/src/",
-                                    $dir,
+                                    $directory,
                                     "/overrides.scm"
                                 ))
                                 .into(),
@@ -69,7 +73,7 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
                 .clone()
         }};
     }
-    let lang = match name(file) {
+    let language = match name(file) {
         "Rust" => grammar!("rust", tree_sitter_rust::LANGUAGE),
         "JavaScript" => grammar!("javascript", tree_sitter_typescript::LANGUAGE_TSX),
         "TypeScript" => grammar!("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -82,5 +86,5 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
         "YAML" => grammar!("yaml", tree_sitter_yaml::LANGUAGE),
         _ => return Ok(None),
     };
-    Ok(Some(lang))
+    Ok(Some(language))
 }

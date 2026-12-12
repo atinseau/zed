@@ -13,6 +13,8 @@ use theme::{ActiveTheme, GlobalTheme, ThemeRegistry};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const EXPANDED: u64 = 12 * 1024 * 1024;
+const MAX_PACKAGES: usize = 32;
+const MAX_INSTALLED_VARIANTS: usize = 512;
 const API: &str = "https://api.zed.dev/extensions";
 
 #[derive(Default)]
@@ -24,6 +26,7 @@ pub(super) struct Market {
     pub query: String,
     pub status: String,
     pub pending: bool,
+    restoring: bool,
     queued_search: Option<String>,
     pub expanded: Option<String>,
     pub shown: usize,
@@ -101,7 +104,7 @@ struct Package {
     html: Option<html::Support>,
     bytes: Vec<u8>,
     manifest: ExtensionManifest,
-    families: Vec<theme_settings::ThemeFamilyContent>,
+    families: Vec<theme::ThemeFamily>,
 }
 fn download(item: &ExtensionMetadata) -> Result<Package> {
     ensure!(supported(item), "Extension incompatible avec le moteur iOS");
@@ -258,7 +261,10 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     let mut remaining = MAX_VARIANTS;
     for path in &manifest.themes {
         let data = files.remove(path.as_unix_str()).context("Thème absent")?;
-        families.push(read_family(&data, &mut remaining)?);
+        families.push(theme_settings::refine_theme_family(read_family(
+            &data,
+            &mut remaining,
+        )?));
     }
     Ok(Package {
         html: None,
@@ -284,11 +290,118 @@ impl Market {
         self.queued_search.take()
     }
 
-    fn register(&mut self, package: Package, persist: bool, cx: &mut App) -> Result<()> {
-        let registry = ThemeRegistry::global(cx);
+    fn capacity(&self) -> Result<usize> {
+        ensure!(
+            self.installed.len() < MAX_PACKAGES,
+            "Limite de 32 extensions atteinte"
+        );
+        let used = self
+            .installed
+            .values()
+            .map(|package| package.variants.len())
+            .sum::<usize>();
+        Ok(MAX_INSTALLED_VARIANTS.saturating_sub(used))
+    }
+
+    fn register(&mut self, package: Package, cx: &mut App) {
+        let variants = package
+            .families
+            .iter()
+            .flat_map(|family| &family.themes)
+            .map(|theme| theme.name.clone())
+            .collect();
+        if let Some(html) = package.html {
+            self.html = Some(html);
+        }
+        ThemeRegistry::global(cx).insert_theme_families(package.families);
+        self.installed.insert(
+            package.manifest.id.to_string(),
+            Installed {
+                name: package.manifest.name,
+                version: package.manifest.version.to_string(),
+                variants,
+            },
+        );
+    }
+
+    pub(super) fn restore(&mut self, cx: &mut Context<Workspace>) -> Result<()> {
+        ensure!(!self.pending, "Opération en cours");
+        self.pending = true;
+        self.restoring = true;
+        self.status = "Restauration des extensions…".into();
+        let scan = cx.background_spawn(async { scan_cache(&directory()) });
+        cx.spawn(async move |view, cx| {
+            let result = async {
+                let cache = scan.await?;
+                for id in cache.ids {
+                    let budget = view.read_with(cx, |workspace, cx| {
+                        if workspace.market.installed.contains_key(&id) {
+                            return None;
+                        }
+                        Some((workspace.market.capacity(), ThemeRegistry::global(cx)))
+                    })?;
+                    let Some((capacity, registry)) = budget else {
+                        continue;
+                    };
+                    let package = cx
+                        .background_spawn({
+                            let id = id.clone();
+                            async move {
+                                let available = capacity?;
+                                let package = unpack(&id, read_archive(&file(&id)?)?)?;
+                                package.validate(&registry, available)?;
+                                Ok::<_, anyhow::Error>(package)
+                            }
+                        })
+                        .await;
+                    view.update(cx, |workspace, cx| {
+                        match package {
+                            Ok(package) => workspace.activate_package(package, cx),
+                            Err(error) => workspace.market.status = format!("{id} · {error}"),
+                        }
+                        cx.notify();
+                    })?;
+                }
+                Ok::<_, anyhow::Error>(cache.theme)
+            }
+            .await;
+            if let Err(error) = view.update(cx, |workspace, cx| {
+                workspace.market.restoring = false;
+                match result {
+                    Ok(saved) => {
+                        if workspace.market.status == "Restauration des extensions…" {
+                            workspace.market.status.clear();
+                        }
+                        if let Some(name) =
+                            saved.or_else(|| workspace.settings.editor_theme.clone())
+                        {
+                            match ThemeRegistry::global(cx).get(&name) {
+                                Ok(theme) => workspace.activate_theme(theme, cx),
+                                Err(_) => {
+                                    workspace.market.status = format!("Thème indisponible · {name}")
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        workspace.market.status = format!("Restauration impossible · {error}")
+                    }
+                }
+                workspace.finish_market(cx);
+            }) {
+                eprintln!("Extensions: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+}
+
+impl Package {
+    fn validate(&self, registry: &ThemeRegistry, capacity: usize) -> Result<()> {
         let mut names = BTreeSet::new();
-        let mut variants = Vec::new();
-        for entry in package.families.iter().flat_map(|f| &f.themes) {
+        for entry in self.families.iter().flat_map(|family| &family.themes) {
             ensure!(
                 !entry.name.is_empty()
                     && entry.name.len() <= 150
@@ -296,63 +409,82 @@ impl Market {
                     && registry.get(&entry.name).is_err(),
                 "Nom de thème déjà utilisé ou invalide"
             );
-            variants.push(SharedString::from(entry.name.clone()));
         }
         ensure!(
-            package.html.is_some() || (!variants.is_empty() && variants.len() <= MAX_VARIANTS),
+            self.html.is_some() || (!names.is_empty() && names.len() <= MAX_VARIANTS),
             "Nombre de thèmes invalide"
         );
-        let families = package
-            .families
-            .into_iter()
-            .map(theme_settings::refine_theme_family)
-            .collect::<Vec<_>>();
-        let id = package.manifest.id.to_string();
-        if persist {
-            storage::atomic(&file(&id)?, &package.bytes)?;
-        }
-        if let Some(html) = package.html {
-            html.language.set_theme(cx.theme().syntax());
-            self.html = Some(html);
-        }
-        registry.insert_theme_families(families);
-        self.installed.insert(
-            id,
-            Installed {
-                name: package.manifest.name,
-                version: package.manifest.version.to_string(),
-                variants,
-            },
-        );
+        ensure!(names.len() <= capacity, "Limite de 512 thèmes atteinte");
         Ok(())
     }
-    pub(super) fn restore(&mut self, cx: &mut App) -> Result<()> {
-        fs::create_dir_all(directory())?;
-        for entry in fs::read_dir(directory())? {
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type()?.is_file() || path.extension().is_none_or(|x| x != "tgz") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| valid_id(s))
-            else {
-                continue;
-            };
-            let result = (|| -> Result<()> {
-                ensure!(entry.metadata()?.len() <= LIMIT, "Archive trop volumineuse");
-                self.register(unpack(id, fs::read(path.as_path())?)?, false, cx)
-            })();
-            if let Err(e) = result {
-                self.status = format!("{id} · {e}");
-            }
-        }
-        Ok(())
+
+    fn persist(
+        self,
+        registry: &ThemeRegistry,
+        capacity: usize,
+        path: &std::path::Path,
+    ) -> Result<Self> {
+        self.validate(registry, capacity)?;
+        storage::atomic(path, &self.bytes)?;
+        Ok(self)
     }
 }
+
+struct Cache {
+    ids: BTreeSet<String>,
+    theme: Option<String>,
+}
+
+fn read_archive(path: &std::path::Path) -> Result<Vec<u8>> {
+    ensure!(fs::symlink_metadata(path)?.is_file(), "Archive invalide");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "Archive trop volumineuse");
+    Ok(bytes)
+}
+
+fn scan_cache(root: &std::path::Path) -> Result<Cache> {
+    fs::create_dir_all(root)?;
+    let mut ids = BTreeSet::new();
+    for entry in fs::read_dir(root)?.take(MAX_PACKAGES * 4) {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "tgz")
+            && let Some(id) = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .filter(|id| valid_id(id))
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    // A separate preference lets the market serialize its own writes without
+    // ever replacing a newer settings snapshot containing SSH pins or tabs.
+    let path = root.join("theme.json");
+    let theme = if path.try_exists()? {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(1024).read_to_end(&mut bytes)?;
+        Some(serde_json::from_slice(&bytes)?)
+    } else {
+        None
+    };
+    Ok(Cache { ids, theme })
+}
+
+fn save_theme(name: &str) -> Result<()> {
+    storage::atomic(&directory().join("theme.json"), &serde_json::to_vec(name)?)
+}
+
 impl Workspace {
+    fn activate_package(&mut self, package: Package, cx: &mut Context<Self>) {
+        let html = package.html.is_some();
+        self.market.register(package, cx);
+        if html {
+            self.sync_html(cx);
+        }
+    }
+
     fn finish_market(&mut self, cx: &mut Context<Self>) {
         if let Some(query) = self.market.finish() {
             self.refresh_extensions(query, cx);
@@ -394,19 +526,25 @@ impl Workspace {
             self.message("Opération en cours. Réessayez ensuite.", true, cx);
             return;
         }
+        if self.market.installed.contains_key(item.id.as_ref()) {
+            return;
+        }
+        let capacity = self.market.capacity();
+        let registry = ThemeRegistry::global(cx);
         self.market.pending = true;
         self.market.status = "Installation…".into();
         let id = item.id.to_string();
-        let job = cx.background_spawn(async move { download(&item) });
+        let job = cx.background_spawn(async move {
+            let capacity = capacity?;
+            download(&item)?.persist(&registry, capacity, &file(&item.id)?)
+        });
         cx.spawn(async move |this, cx| {
             let response = job.await;
             if let Err(e) = this.update(cx, |this, cx| {
-                match response.and_then(|pkg| this.market.register(pkg, true, cx)) {
-                    Ok(()) => {
+                match response {
+                    Ok(package) => {
+                        this.activate_package(package, cx);
                         this.market.status.clear();
-                        if id == "html" {
-                            this.sync_html(cx);
-                        }
                         this.market.expanded = Some(id);
                     }
                     Err(e) => this.market.status = format!("Installation impossible · {e}"),
@@ -420,14 +558,42 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn choose_theme(&mut self, name: &str, cx: &mut Context<Self>) -> Result<()> {
-        let theme = ThemeRegistry::global(cx).get(name)?;
-        if self.settings.editor_theme.as_deref() != Some(name) {
-            let previous = self.settings.editor_theme.replace(name.to_owned());
-            if let Err(e) = self.settings.save() {
-                self.settings.editor_theme = previous;
-                return Err(e);
-            }
+        if self.market.restoring && self.settings.editor_theme.as_deref() == Some(name) {
+            return Ok(());
         }
+        ensure!(
+            !self.market.pending,
+            "Opération en cours. Réessayez ensuite."
+        );
+        let theme = ThemeRegistry::global(cx).get(name)?;
+        self.market.pending = true;
+        self.market.status = "Application du thème…".into();
+        let name = name.to_owned();
+        let job = cx.background_spawn(async move { save_theme(&name) });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            if let Err(error) = view.update(cx, |workspace, cx| {
+                match result {
+                    Ok(()) => {
+                        workspace.activate_theme(theme, cx);
+                        workspace.market.status.clear();
+                    }
+                    Err(error) => {
+                        workspace.market.status = format!("Thème non enregistré · {error}")
+                    }
+                }
+                workspace.finish_market(cx);
+            }) {
+                eprintln!("Extensions: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn activate_theme(&mut self, theme: std::sync::Arc<theme::Theme>, cx: &mut Context<Self>) {
+        self.settings.editor_theme = Some(theme.name.to_string());
         if let Some(h) = &self.market.html {
             h.language.set_theme(theme.syntax());
         }
@@ -437,10 +603,8 @@ impl Workspace {
             }
         }
         GlobalTheme::update_theme(cx, theme);
-        self.market.status.clear();
         cx.refresh_windows();
         cx.notify();
-        Ok(())
     }
     pub(super) fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
         let names = self
@@ -450,20 +614,60 @@ impl Workspace {
             .context("Extension absente")?
             .variants
             .clone();
-        if names.contains(&cx.theme().name) {
-            self.choose_theme("One Dark", cx)?;
-        }
-        fs::remove_file(file(id)?)?;
-        ThemeRegistry::global(cx).remove_user_themes(&names);
+        ensure!(
+            !self.market.pending,
+            "Opération en cours. Réessayez ensuite."
+        );
+        let fallback = names
+            .contains(&cx.theme().name)
+            .then(|| ThemeRegistry::global(cx).get("One Dark"))
+            .transpose()?;
+        let path = file(id)?;
+        let id = id.to_owned();
+        let reset = fallback.is_some();
+        self.market.pending = true;
+        self.market.status = "Suppression…".into();
+        let job = cx.background_spawn(async move {
+            if reset {
+                save_theme("One Dark")?;
+            }
+            fs::remove_file(path)?;
+            Ok::<_, anyhow::Error>(())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            if let Err(error) = view.update(cx, |workspace, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(theme) = fallback {
+                            workspace.activate_theme(theme, cx);
+                        }
+                        workspace.unregister(&id, &names, cx);
+                        workspace.market.status.clear();
+                    }
+                    Err(error) => {
+                        workspace.market.status = format!("Suppression impossible · {error}")
+                    }
+                }
+                workspace.finish_market(cx);
+            }) {
+                eprintln!("Extensions: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn unregister(&mut self, id: &str, names: &[SharedString], cx: &mut Context<Self>) {
+        ThemeRegistry::global(cx).remove_user_themes(names);
         self.market.installed.remove(id);
         if id == "html" {
             self.market.html = None;
             self.sync_html(cx);
         }
         self.market.expanded = None;
-        self.market.status.clear();
         cx.notify();
-        Ok(())
     }
 }
 
@@ -483,5 +687,23 @@ fn check_pending_search() -> Result<()> {
         ensure!(market.submit_search(latest).as_deref() == Some("html"));
         ensure!(market.finish().is_none());
     }
+    Ok(())
+}
+
+#[cfg(target_env = "sim")]
+fn check_capacity() -> Result<()> {
+    let mut market = Market::default();
+    for index in 0..MAX_PACKAGES {
+        ensure!(market.capacity()? == MAX_INSTALLED_VARIANTS - index);
+        market.installed.insert(
+            index.to_string(),
+            Installed {
+                name: index.to_string(),
+                version: "1".into(),
+                variants: vec!["test".into()],
+            },
+        );
+    }
+    ensure!(market.capacity().is_err());
     Ok(())
 }

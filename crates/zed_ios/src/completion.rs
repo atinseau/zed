@@ -19,7 +19,12 @@ pub(super) struct Suggestion {
     span: Option<Span>,
 }
 
+#[path = "fixes.rs"]
+mod fixes;
+pub(super) use fixes::Fix;
+
 struct Provider {
+    offers: Rc<std::cell::RefCell<Option<fixes::Offers>>>,
     paired: bool,
     library: snippets::Library,
     local_only: Cell<bool>,
@@ -38,12 +43,14 @@ pub(in crate::ios) fn attach(
         paired,
         library,
         local_only: Cell::new(false),
+        offers: Default::default(),
         workspace,
         automatic: Cell::new(false),
         queue: Default::default(),
     });
     if paired {
         editor.set_signature_help_provider(provider.clone());
+        editor.set_on_demand_code_actions(provider.clone());
     }
     editor.set_completion_provider(Some(provider));
 }

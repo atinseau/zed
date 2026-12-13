@@ -195,9 +195,14 @@ impl CodeContextMenu {
                 window,
                 cx,
             ),
-            CodeContextMenu::CodeActions(menu) => {
-                menu.render(style, max_height_in_lines, window, cx)
-            }
+            CodeContextMenu::CodeActions(menu) => menu.render(
+                style,
+                max_height_in_lines,
+                #[cfg(target_os = "ios")]
+                editor_width,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -2230,6 +2235,7 @@ impl CodeActionsMenu {
         &self,
         _style: &EditorStyle,
         max_height_in_lines: u32,
+        #[cfg(target_os = "ios")] editor_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
@@ -2252,12 +2258,15 @@ impl CodeActionsMenu {
                         let colors = cx.theme().colors();
 
                         ListItem::new(item_ix)
+                            .when(cfg!(target_os = "ios"), |this| this.height(px(44.)))
                             .inset(true)
                             .toggle_state(selected)
                             .overflow_x()
                             .child(
                                 div()
-                                    .min_w(CODE_ACTION_MENU_MIN_WIDTH)
+                                    .when(!cfg!(target_os = "ios"), |this| {
+                                        this.min_w(CODE_ACTION_MENU_MIN_WIDTH)
+                                    })
                                     .max_w(CODE_ACTION_MENU_MAX_WIDTH)
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -2283,23 +2292,29 @@ impl CodeActionsMenu {
         )
         .occlude()
         .max_h(max_height_in_lines as f32 * window.line_height())
-        .track_scroll(&self.scroll_handle)
-        .with_width_from_item(
-            self.actions
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, action)| match action {
-                    CodeActionsItem::Task(_, task) => task.resolved_label.chars().count(),
-                    CodeActionsItem::CodeAction { action, .. } => {
-                        action.lsp_action.title().chars().count()
-                    }
-                    CodeActionsItem::DebugScenario(scenario) => {
-                        format!("debug: {}", scenario.label).chars().count()
-                    }
-                })
-                .map(|(ix, _)| ix),
-        )
-        .with_sizing_behavior(ListSizingBehavior::Infer);
+        .track_scroll(&self.scroll_handle);
+        #[cfg(target_os = "ios")]
+        let list = list
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .w((editor_width - px(16.)).clamp(px(1.), px(360.)));
+        #[cfg(not(target_os = "ios"))]
+        let list = list
+            .with_width_from_item(
+                self.actions
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, action)| match action {
+                        CodeActionsItem::Task(_, task) => task.resolved_label.chars().count(),
+                        CodeActionsItem::CodeAction { action, .. } => {
+                            action.lsp_action.title().chars().count()
+                        }
+                        CodeActionsItem::DebugScenario(scenario) => {
+                            format!("debug: {}", scenario.label).chars().count()
+                        }
+                    })
+                    .map(|(ix, _)| ix),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer);
 
         Popover::new().child(list).into_any_element()
     }

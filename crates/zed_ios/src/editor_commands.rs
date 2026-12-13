@@ -38,6 +38,7 @@ pub(super) enum Command {
     NextPlaceholder = 28,
     PreviousPlaceholder = 29,
     SignatureHelp = 30,
+    CodeActions = 31,
 }
 
 unsafe extern "C" {
@@ -125,7 +126,7 @@ impl EditorCommands {
             (0, false, false, false)
         };
         let signatures = document
-            .filter(|tab| !tab.editor.read(cx).has_visible_completions_menu())
+            .filter(|tab| !tab.editor.read(cx).context_menu_visible())
             .and_then(|tab| tab.editor.read(cx).signature_help_popover())
             .map_or(0, |p| p.signatures.len().min(2) as u8);
         // SAFETY: Only scalar values are copied to the retained view's container.
@@ -196,6 +197,7 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         28 => perform(Command::NextPlaceholder, editor_id),
         29 => perform(Command::PreviousPlaceholder, editor_id),
         30 => perform(Command::SignatureHelp, editor_id),
+        31 => perform(Command::CodeActions, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -213,7 +215,7 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 255,
+        25, 26, 27, 28, 29, 30, 31, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -250,6 +252,7 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::NextPlaceholder, u64::MAX - 28),
             (Command::PreviousPlaceholder, u64::MAX - 29),
             (Command::SignatureHelp, u64::MAX - 30),
+            (Command::CodeActions, u64::MAX - 31),
         ]
     );
 }

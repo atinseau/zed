@@ -1089,6 +1089,8 @@ pub struct Editor {
     hovered_link_state: Option<HoveredLinkState>,
     edit_prediction_provider: Option<RegisteredEditPredictionDelegate>,
     code_action_providers: Vec<Rc<dyn CodeActionProvider>>,
+    #[cfg(target_os = "ios")]
+    pending_code_actions: Option<Task<()>>,
     active_edit_prediction: Option<EditPredictionState>,
     /// Used to prevent flickering as the user types while the menu is open
     stale_edit_prediction_in_menu: Option<EditPredictionState>,
@@ -2449,6 +2451,8 @@ impl Editor {
             next_completion_id: 0,
             next_inlay_id: 0,
             code_action_providers,
+            #[cfg(target_os = "ios")]
+            pending_code_actions: None,
             code_actions_for_selection: CodeActionsForSelection::None,
             runnables_for_selection_toggle: Task::ready(()),
             quick_selection_highlight_task: None,
@@ -4973,6 +4977,8 @@ impl Editor {
     ) -> Option<CodeContextMenu> {
         cx.notify();
         self.completion_tasks.clear();
+        #[cfg(target_os = "ios")]
+        self.pending_code_actions.take();
         let context_menu = self.context_menu.borrow_mut().take();
         self.stale_edit_prediction_in_menu.take();
         self.update_visible_edit_prediction(window, cx);

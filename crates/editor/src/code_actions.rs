@@ -1,6 +1,78 @@
 use super::*;
 
 impl Editor {
+    /// Paired servers are short-lived. A cursor movement should never start a server.
+    #[cfg(target_os = "ios")]
+    pub fn set_on_demand_code_actions(&mut self, provider: Rc<dyn CodeActionProvider>) {
+        assert!(self.project.is_none());
+        self.code_action_providers = vec![provider];
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn has_visible_code_actions_menu(&self) -> bool {
+        matches!(
+            self.context_menu.borrow().as_ref(),
+            Some(CodeContextMenu::CodeActions(_))
+        )
+    }
+
+    #[cfg(target_os = "ios")]
+    fn request_code_actions(
+        &mut self,
+        provider: Rc<dyn CodeActionProvider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_code_actions.take().is_some() || self.read_only(cx) {
+            return;
+        }
+        self.hide_context_menu(window, cx);
+        self.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
+        let selection = self.selections.newest_anchor().head();
+        let Some((buffer, position)) = self.buffer.read(cx).text_anchor_for_position(selection, cx)
+        else {
+            return;
+        };
+        let task = provider.code_actions(&buffer, position..position, window, cx);
+        self.pending_code_actions = Some(cx.spawn_in(window, async move |editor, cx| {
+            let fixes = task.await.log_err().unwrap_or_default();
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    editor.pending_code_actions.take();
+                    if fixes.is_empty()
+                        || editor.read_only(cx)
+                        || !editor.focus_handle.is_focused(window)
+                        || editor.selections.newest_anchor().head() != selection
+                    {
+                        return;
+                    }
+                    editor.hide_context_menu(window, cx);
+                    let actions = fixes
+                        .into_iter()
+                        .map(|action| AvailableCodeAction {
+                            action,
+                            provider: provider.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    *editor.context_menu.borrow_mut() =
+                        Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                            buffer,
+                            actions: CodeActionContents::new(
+                                None,
+                                Some(actions.into()),
+                                vec![],
+                                Default::default(),
+                            ),
+                            selected_item: 0,
+                            scroll_handle: Default::default(),
+                            deployed_from: None,
+                        }));
+                    cx.notify();
+                })
+                .log_err();
+        }));
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
@@ -25,6 +97,12 @@ impl Editor {
             }
         }
         drop(context_menu);
+        #[cfg(target_os = "ios")]
+        if self.project.is_none()
+            && let Some(provider) = self.code_action_providers.first().cloned()
+        {
+            return self.request_code_actions(provider, window, cx);
+        }
         let snapshot = self.snapshot(window, cx);
         let deployed_from = action.deployed_from.clone();
         let action = action.clone();
@@ -209,6 +287,14 @@ impl Editor {
         let runnable_task_key =
             self.runnable_task_key_for_source(&actions_menu.deployed_from, window, cx);
         let buffer = actions_menu.buffer;
+        #[cfg(target_os = "ios")]
+        if self.workspace().is_none() {
+            let CodeActionsItem::CodeAction { action, provider } = action else {
+                return None;
+            };
+            let task = provider.apply_code_action(buffer, action, true, window, cx);
+            return Some(cx.spawn(async move |_, _| task.await.map(|_| ())));
+        }
         let workspace = self.workspace()?;
 
         match action {
@@ -381,6 +467,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "ios")]
+        if self.project.is_none() {
+            self.pending_code_actions.take();
+            if self.has_visible_code_actions_menu() {
+                self.hide_context_menu(window, cx);
+            }
+            return;
+        }
         self.code_actions_for_selection = CodeActionsForSelection::Fetching(
             cx.spawn_in(window, async move |editor, cx| {
                 cx.background_executor()

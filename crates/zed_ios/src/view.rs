@@ -1772,11 +1772,13 @@ impl Workspace {
                 ));
             }
             for method in Method::ALL {
-                if matches!(method, Method::Rename | Method::Completion)
-                    && self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.editor.read(cx).read_only(cx))
+                if matches!(
+                    method,
+                    Method::Rename | Method::Completion | Method::CodeAction
+                ) && self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|tab| tab.editor.read(cx).read_only(cx))
                 {
                     continue;
                 }

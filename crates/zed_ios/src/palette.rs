@@ -18,7 +18,7 @@ impl Workspace {
     pub(super) fn palette_target(&self, window: &mut Window, cx: &mut App) -> u64 {
         if self.accepts_editor_commands(window, cx)
             && let Some(tab) = self.tabs.get(self.active)
-            && (tab.editor.read(cx).has_visible_completions_menu()
+            && (tab.editor.read(cx).context_menu_visible()
                 || tab.editor.read(cx).signature_help_popover().is_some())
             && tab
                 .editor
@@ -73,7 +73,7 @@ impl Workspace {
     ) {
         if self.form.is_none() {
             if let Some(tab) = self.tabs.get(self.active)
-                && tab.editor.read(cx).has_visible_completions_menu()
+                && tab.editor.read(cx).context_menu_visible()
             {
                 tab.editor.update(cx, |editor, cx| match command {
                     Command::Previous => {
@@ -81,6 +81,13 @@ impl Workspace {
                     }
                     Command::Next => {
                         editor.context_menu_next(&editor::actions::ContextMenuNext, window, cx)
+                    }
+                    Command::Confirm if editor.has_visible_code_actions_menu() => {
+                        if let Some(task) =
+                            editor.confirm_code_action(&Default::default(), window, cx)
+                        {
+                            task.detach_and_log_err(cx);
+                        }
                     }
                     Command::Confirm => {
                         if let Some(task) =

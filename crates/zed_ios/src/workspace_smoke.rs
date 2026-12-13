@@ -3762,9 +3762,26 @@ pub(super) async fn completion_menu(
     label: &str,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<gpui::Point<gpui::Pixels>> {
+    editor_menu(
+        view,
+        editor,
+        label,
+        Editor::has_visible_completions_menu,
+        cx,
+    )
+    .await
+}
+
+async fn editor_menu(
+    view: &gpui::WeakEntity<Workspace>,
+    editor: &Entity<Editor>,
+    label: &str,
+    visible: fn(&Editor) -> bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<gpui::Point<gpui::Pixels>> {
     for _ in 0..1400 {
         if let Some(point) = editor.read_with(cx, |editor, _| {
-            if !editor.has_visible_completions_menu() {
+            if !visible(editor) {
                 return None;
             }
             let menu = editor.context_menu().borrow();
@@ -3789,7 +3806,7 @@ pub(super) async fn completion_menu(
             .await;
     }
     let notice = view.read_with(cx, |w, _| w.notice.clone())?;
-    anyhow::bail!("No completion {label} {notice:?}")
+    anyhow::bail!("No editor menu {label} {notice:?}")
 }
 
 async fn open_completion_file(
@@ -7322,6 +7339,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-fix-") {
+        return fix_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-signature-") {
         return signature_smoke::run(view, mode, id, cx).await;
     }
@@ -9570,3 +9590,9 @@ mod data_smoke;
 
 #[path = "signature_smoke.rs"]
 mod signature_smoke;
+
+#[path = "fix_smoke.rs"]
+mod fix_smoke;
+
+#[path = "semantic_smoke.rs"]
+mod semantic_smoke;

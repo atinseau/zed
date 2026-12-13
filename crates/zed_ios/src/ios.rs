@@ -1831,7 +1831,7 @@ impl Workspace {
         let mut menu_visible = (false, false, 0);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
-                editor.read(cx).has_visible_completions_menu(),
+                editor.read(cx).context_menu_visible(),
                 editor.read(cx).in_snippet(),
                 editor
                     .read(cx)
@@ -2458,6 +2458,9 @@ async fn install_editor_commands(
                             Command::WordCompletions => {
                                 workspace.show_completions(true, window, cx)
                             }
+                            Command::CodeActions => {
+                                workspace.navigate_symbol(Method::CodeAction, window, cx)
+                            }
                             Command::SignatureHelp => {
                                 workspace.navigate_symbol(Method::SignatureHelp, window, cx)
                             }
@@ -2893,6 +2896,31 @@ pub fn run() -> Result<()> {
                         "shift-f12",
                         editor::actions::GoToImplementation::default(),
                         None,
+                    ),
+                    KeyBinding::new(
+                        "cmd-.",
+                        editor::actions::ToggleCodeActions::default(),
+                        Some("Editor && mode == full"),
+                    ),
+                    KeyBinding::new(
+                        "up",
+                        editor::actions::ContextMenuPrevious,
+                        Some("Editor && showing_code_actions"),
+                    ),
+                    KeyBinding::new(
+                        "down",
+                        editor::actions::ContextMenuNext,
+                        Some("Editor && showing_code_actions"),
+                    ),
+                    KeyBinding::new(
+                        "enter",
+                        editor::actions::ConfirmCodeAction::default(),
+                        Some("Editor && showing_code_actions"),
+                    ),
+                    KeyBinding::new(
+                        "escape",
+                        editor::actions::Cancel,
+                        Some("Editor && showing_code_actions"),
                     ),
                     KeyBinding::new("cmd-i", editor::actions::ShowSignatureHelp, Some("Editor")),
                     KeyBinding::new(

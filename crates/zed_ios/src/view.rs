@@ -78,6 +78,17 @@ pub(super) fn form_field(theme: &theme::Theme) -> gpui::Div {
         .capture_any_mouse_down(request_keyboard)
 }
 
+pub(super) fn remote_title(remote: &Remote) -> String {
+    match leaf(remote.root.trim_end_matches('/')) {
+        "" | "." => remote.label.clone(),
+        folder => format!("{folder} · {}", remote.label),
+    }
+}
+
+pub(super) fn remote_detail(remote: &Remote) -> String {
+    format!("{}@{}\n{}", remote.user, remote.endpoint(), remote.root)
+}
+
 fn file_icon(name: &str) -> gpui::Svg {
     match languages::suffix(name) {
         "rs" => icon("file_rust", ORANGE),
@@ -149,10 +160,11 @@ impl Workspace {
                 filename.to_owned()
             };
         }
-        self.project
-            .as_ref()
-            .map_or("Zed", Project::name)
-            .to_owned()
+        match &self.project {
+            Some(Project::Server(remote)) => remote_title(remote),
+            Some(Project::Local(name)) => name.clone(),
+            None => "Zed".into(),
+        }
     }
     pub(super) fn wide(window: &Window) -> bool {
         window.viewport_size().width
@@ -282,29 +294,24 @@ impl Workspace {
                 header = header.child(label("Serveurs SSH"));
                 for (index, (remote, local)) in self.profiles.rows.iter().cloned().enumerate() {
                     let selected = matches!(&self.project, Some(Project::Server(active)) if active.same_profile(&remote));
-                    let detail = format!(
-                        "{}@{}:{}{}",
-                        remote.user,
-                        remote.host,
-                        remote.port,
-                        if remote.root == "." { "" } else { &remote.root }
-                    );
+                    let detail = remote_detail(&remote);
                     let saved = remote.clone();
                     let item = row()
                         .id(("remote", index))
                         .flex_1()
                         .min_w_0()
-                        .h(px(57.))
+                        .min_h(px(57.))
+                        .py_2()
                         .gap_2()
                         .child(icon("server", if selected { GREEN } else { MUTED }))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .child(div().truncate().child(remote.label.clone()))
+                                .child(div().truncate().child(remote_title(&remote)))
                                 .child(
                                     div()
-                                        .truncate()
+                                        .whitespace_normal()
                                         .text_size(px(11.))
                                         .text_color(rgb(MUTED))
                                         .child(detail),
@@ -764,6 +771,17 @@ impl Workspace {
             .border_color(rgb(SELECT))
             .shadow_lg()
             .p_1();
+        if let Some(Project::Server(remote)) = &self.project {
+            menu = menu.child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .whitespace_normal()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(remote_detail(remote)),
+            );
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             menu = menu.child(
                 div()

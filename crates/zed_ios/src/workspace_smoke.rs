@@ -72,6 +72,25 @@ fn check_documents(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    for folder in ["production", "staging"] {
+        let root = format!("/Users/developer/work/{folder}");
+        let mut remote = Remote::parse(&format!("user@example.invalid:2222{root}"))?;
+        remote.label = "Build".into();
+        let title = view::remote_title(&remote);
+        ensure!(title.starts_with(folder));
+        let detail = view::remote_detail(&remote);
+        ensure!(
+            detail
+                .lines()
+                .eq(["user@[example.invalid]:2222", root.as_str()])
+        );
+        workspace.project = Some(Project::Server(remote));
+        ensure!(workspace.header_title(false, false) == title);
+    }
+    let mut relative = Remote::parse("user@example.invalid")?;
+    relative.root = "work".into();
+    ensure!(view::remote_detail(&relative).ends_with("22\\nwork"));
+    workspace.project = None;
     let missing = (0..12)
         .map(|index| format!("{} {index}.txt", "long ".repeat(36)))
         .collect::<Vec<_>>();

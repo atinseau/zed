@@ -987,10 +987,9 @@ impl Workspace {
             Form::Find => "Suivant",
             Form::Extensions => "Chercher",
             Form::Copy
-                if self
-                    .tabs
-                    .get(self.active)
-                    .is_some_and(|tab| tab.dirty && tab.mixed_endings()) =>
+                if self.tabs.get(self.active).is_some_and(|tab| {
+                    tab.dirty && matches!(tab.line_endings, LineEndings::Mixed)
+                }) =>
             {
                 "Copier en LF"
             }

@@ -157,23 +157,67 @@ function maskLiteralContent(text, onParseError) {
 // example, a slash next to an unquoted value belongs to the value in HTML.
 class FormatParser extends Parser {
     markup = []
+    bodies = []
+    depth = 0
+
+    constructor(text, protectedTags) {
+        super({sourceCodeLocationInfo: true})
+        this.protectedTags = protectedTags
+        this.tokenizer.write(text, true)
+        if (this.depth) this.bodies.at(-1).end = text.length
+    }
 
     onStartTag(token) {
         this.markup.push(token.tagName, token.selfClosing, token.attrs.length)
         for (const {name, value} of token.attrs) this.markup.push(name, value)
         super.onStartTag(token)
+        // A pre can contain other protected elements. Copy only the outer
+        // span so each character is restored at most once.
+        if (token.selfClosing && token.ackSelfClosing) return
+        if (this.depth) {
+            if (token.tagName === this.bodies.at(-1).tag) this.depth++
+        } else if (this.protectedTags.has(token.tagName)) {
+            this.bodies.push({tag: token.tagName, start: token.location.endOffset})
+            this.depth = 1
+        }
     }
 
     onEndTag(token) {
         this.markup.push("/" + token.tagName)
+        if (this.depth && token.tagName === this.bodies.at(-1).tag) {
+            this.depth--
+            if (!this.depth) this.bodies.at(-1).end = token.location.startOffset
+        }
         super.onEndTag(token)
     }
 }
 
-function markupTokens(text) {
-    const parser = new FormatParser()
-    parser.tokenizer.write(text, true)
-    return parser.markup
+function formatSpans(text, protectedTags) {
+    const {markup, bodies} = new FormatParser(text, protectedTags)
+    return {markup, bodies}
+}
+
+function preserveContent(text, formatted, protectedTags) {
+    const before = formatSpans(text, protectedTags)
+    const after = formatSpans(formatted, protectedTags)
+    if (before.markup.length !== after.markup.length || before.bodies.length !== after.bodies.length ||
+        before.markup.some((value, index) => value !== after.markup[index])) {
+        return {error: "Le formatage modifierait les balises ou leurs attributs. Vérifiez les guillemets."}
+    }
+    if (!before.bodies.length) return {formatted}
+    // Even with contentUnformatted, the printer consumes leading whitespace
+    // before reading raw content. In textarea a newly exposed LF is ignored.
+    const parts = []
+    let offset = 0
+    for (const [index, body] of before.bodies.entries()) {
+        const replacement = after.bodies[index]
+        parts.push(formatted.slice(offset, replacement.start), text.slice(body.start, body.end))
+        offset = replacement.end
+    }
+    parts.push(formatted.slice(offset))
+    if (parts.reduce((size, part) => size + part.length, 0) > maxBytes) return {error: "Résultat supérieur à 2 Mio"}
+    const result = parts.join("")
+    return fits(result, maxBytes) ? {formatted: result} : {error: "Résultat supérieur à 2 Mio"}
 }
 
 function run({op,text,cursor}){
@@ -186,17 +230,13 @@ function run({op,text,cursor}){
     const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
         try {
+            const protectedTags = formatEmbedded(text) ? ["pre", "textarea"] : ["pre", "textarea", "style", "script"]
             const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
                 tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
-                contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
+                contentUnformatted: protectedTags.join(",")
             }))
             if (!fits(formatted, maxBytes)) return {error: "Résultat supérieur à 2 Mio"}
-            const before = markupTokens(text)
-            const after = markupTokens(formatted)
-            if (before.length !== after.length || before.some((value, index) => value !== after[index])) {
-                return {error: "Le formatage modifierait les balises ou leurs attributs. Vérifiez les guillemets."}
-            }
-            return {formatted}
+            return preserveContent(text, formatted, new Set(protectedTags))
         } catch (error) {
             if (error instanceof RangeError) return {error: error.message}
             throw error

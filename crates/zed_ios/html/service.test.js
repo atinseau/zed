@@ -179,6 +179,28 @@ test("bound the formatter's actual indentation when raw text hides closing tags"
     }
 })
 
+test("preserve exact protected bodies while formatting the surrounding HTML", () => {
+    for (const [tag, body] of [
+        ["textarea", "  \nabc"],
+        ["TEXTAREA", "\t \n \t\n🦀<script>\n\t "],
+        ["pre", "  \n\t <em>abc</em>\n  "],
+        ["pre", " \n<pre> \nA</pre>\t \n<textarea> \nB</textarea>"],
+        ["textarea", "\t \n  \n\t"],
+        ["script", " ".repeat(129) + "\nalert('🦀')"],
+        ["style", "\t \n" + "a{}".repeat(129)],
+        ["script", "\t \n// " + "x".repeat(16384)],
+    ]) {
+        const element = `<${tag} data-end=">">${body}</${tag}>`
+        const {formatted} = request("format", "<div><div>" + element + "</div></div>")
+        assert.ok(formatted.startsWith("<div>\n  <div>"), tag)
+        assert.ok(formatted.includes(element), tag)
+        assert.equal(request("format", formatted).formatted, formatted)
+    }
+    const source = "<pre>\t \nA</pre><textarea>  \nB</textarea><pre>  \nC"
+    const {formatted} = request("format", source)
+    for (const body of ["\t \nA", "  \nB", "  \nC"]) assert.ok(formatted.includes(body))
+})
+
 test("preserve deeply nested embedded CSS without running the CSS formatter", () => {
     const body = "a{".repeat(129) + "color:red" + "}".repeat(129)
     for (const tag of ["style", 'script type="text/css"']) {
@@ -226,6 +248,8 @@ test("reject unsavable formatted output", () => {
     const remaining = 2 * 1024 * 1024 - Buffer.byteLength(request("format", body).formatted)
     const prefix = "\u00A0".repeat(Math.floor(remaining / 2))
     assert.match(request("format", "\uFEFF" + prefix + body).error, /2 Mio/)
+    const textarea = "<textarea>" + " ".repeat(remaining) + "\nx</textarea>"
+    assert.match(request("format", body + textarea).error, /2 Mio/)
 })
 
 test("check literal HTML content without hiding unclosed tags outside it", () => {

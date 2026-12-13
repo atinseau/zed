@@ -1008,6 +1008,20 @@ impl Workspace {
             PanelAction::Editor(name) => name,
             PanelAction::Heading => return,
         };
+        if name == "FoldAll" {
+            // Each row takes a snapshot and can rescan indentation to EOF.
+            // Bound both the snapshot count and the worst-case bytes scanned.
+            let buffer = tab.buffer.read(cx);
+            let rows = buffer.max_point().row as usize + 1;
+            if rows > 512 || rows.saturating_mul(buffer.len()) > 4 * 1024 * 1024 {
+                self.message(
+                    "Fichier trop volumineux pour tout replier. Utilisez « Replier / déplier ».",
+                    true,
+                    cx,
+                );
+                return;
+            }
+        }
         // Resolve editing commands against the same buffer anchors as UIKit and
         // the clipboard. Display commands need the folds to stay in place.
         if !matches!(

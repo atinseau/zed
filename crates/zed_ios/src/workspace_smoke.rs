@@ -930,6 +930,14 @@ fn folded_targets(
                 .contains("hidden")
         );
     }
+    let nested = (0..256)
+        .map(|indent| format!("{}x", " ".repeat(indent)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    workspace.open_document("nested.txt".into(), nested, window, cx);
+    workspace.command(view::PanelAction::Editor("FoldAll"), window, cx);
+    ensure!(workspace.error && workspace.notice.contains("tout replier"));
+    ensure!(workspace.pending_command.is_none());
     Ok(())
 }
 

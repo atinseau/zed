@@ -262,6 +262,9 @@ pub(super) fn test_stage(
     let stage = std::env::var("ZED_IOS_RECOVERY_STAGE")?;
     let name = format!("QA-{id}");
     let path = "duo.txt".to_owned();
+    if stage.starts_with("ssh-") {
+        return workspace_smoke::resume_stage(stage, id, workspace, window, cx);
+    }
     if stage.starts_with("layout-") {
         return tab_session::restart(stage, id, workspace, window, cx);
     }

@@ -729,6 +729,7 @@ impl Workspace {
                     let selected = matches!(&self.project, Some(Project::Server(active)) if active.same_profile(&remote));
                     let detail = remote_detail(&remote);
                     let saved = remote.clone();
+                    let resume = remote.clone();
                     let item = row()
                         .id(("remote", index))
                         .flex_1()
@@ -772,6 +773,45 @@ impl Workspace {
                                 ))
                             }),
                     );
+                    if (!selected || self.tabs.is_empty())
+                        && let Some(state) = self.settings.remote_session(&resume)
+                    {
+                        let count = state.paths.len();
+                        let hint = if count == 1 {
+                            "1 onglet".to_owned()
+                        } else {
+                            format!("{count} onglets")
+                        };
+                        let action = row()
+                            .id(("ssh-resume", index))
+                            .h(px(44.))
+                            .flex_none()
+                            .px_3()
+                            .gap_2()
+                            .rounded_md()
+                            .text_color(rgb(BLUE))
+                            .hover(|style| style.bg(rgb(SELECT)))
+                            .active(|style| style.bg(rgb(SELECT)))
+                            .child(icon("clock", BLUE))
+                            .child(format!("Reprendre · {hint}"))
+                            .child(
+                                label(leaf(&state.layout.active).to_owned())
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(12.)),
+                            )
+                            .child(icon("arrow_right", BLUE))
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                w.resume_remote(resume.clone(), window, cx)
+                            }));
+                        let frame = div();
+                        #[cfg(target_env = "sim")]
+                        let frame = if index == 0 {
+                            workspace_smoke::locate_resume(frame)
+                        } else {
+                            frame
+                        };
+                        list = list.child(frame.child(action));
+                    }
                 }
                 list = list
                     .child(button(
@@ -3044,6 +3084,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &ShowActions, window, cx| {
                 workspace.open_palette(window, cx)
             }))
+            .on_action(
+                cx.listener(|workspace, action: &zed_actions::OpenRemote, window, cx| {
+                    workspace.open_remote_action(action, window, cx)
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &ShowServers, window, cx| {
                 workspace.toggle(Panel::Servers, window, cx)
             }))
@@ -3255,7 +3300,9 @@ impl PanelAction {
             Self::Navigate(Panel::Search) => "pane::DeploySearch project_search::Deploy".into(),
             Self::Navigate(Panel::Files) => "project_panel::ToggleFocus".into(),
             Self::Navigate(Panel::Agent) => "agent::ToggleFocus".into(),
-            Self::Navigate(Panel::Servers) => "zed_mobile::ShowServers remote".into(),
+            Self::Navigate(Panel::Servers) => {
+                "projects::OpenRemote zed_mobile::ShowServers remote".into()
+            }
             Self::Navigate(Panel::Projects) => "zed_mobile::ShowProjects".into(),
             Self::Navigate(Panel::Extensions) => "zed::Extensions".into(),
             _ => String::new(),

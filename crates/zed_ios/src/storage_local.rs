@@ -420,6 +420,7 @@ impl Directory {
         let name = CString::new(leaf(path))?;
         let current = DocumentParent::Local(parent_identity);
         match operation {
+            Operation::ReadTabs { .. } => anyhow::bail!("Reprise SSH sur un projet local"),
             Operation::Search(_) => anyhow::bail!("Recherche hors projet"),
             Operation::List => Ok(Reply::Entries(
                 directory.directory(leaf(path))?.list()?.finish(),

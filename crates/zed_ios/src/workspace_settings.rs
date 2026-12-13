@@ -108,6 +108,7 @@ impl WorkspaceSettings {
             recent: self.recent.clone(),
             open_tabs: self.open_tabs.clone(),
             layout: self.layout.clone(),
+            ssh_sessions: self.ssh_sessions.clone(),
             editor_theme: self.editor_theme.clone(),
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
@@ -134,6 +135,16 @@ impl WorkspaceSettings {
         self.changing_profile = false;
         let saved = result?;
         // Session and theme changes can arrive while the profile is on disk.
+        let removed = self
+            .values
+            .servers
+            .iter()
+            .filter(|r| !Profiles::is_saved(&saved, r))
+            .cloned()
+            .collect::<Vec<_>>();
+        for server in removed {
+            self.values.forget_session(&server);
+        }
         self.values.servers = saved.servers;
         self.values.pins = saved.pins;
         Ok(())
@@ -191,6 +202,7 @@ impl Profiles {
     }
 
     fn forget(settings: &mut Settings, remote: &Remote) {
+        settings.forget_session(remote);
         settings.servers.retain(|saved| !saved.same_profile(remote));
     }
 

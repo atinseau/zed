@@ -156,6 +156,25 @@ impl Remote {
             && self.endpoint() == other.endpoint()
     }
 
+    // The host key and configured alias bind a manual profile. The paired
+    // helper deliberately rotates its key and port for the same project.
+    pub(crate) fn session_id(&self, settings: &Settings) -> Option<String> {
+        let id = if let Some(pair) = &self.paired_project {
+            serde_json::to_string(&("paired", &pair.id)).ok()?
+        } else {
+            let key = pin(self, settings).filter(|s| !s.is_empty())?;
+            serde_json::to_string(&("ssh", &self.user, self.endpoint(), &self.root, key)).ok()?
+        };
+        Some(crate::thread_store::scope("ssh-layout-v1", &id, ""))
+    }
+    pub(crate) fn root_id(&self) -> Option<String> {
+        Some(crate::thread_store::scope(
+            "ssh-root-v1",
+            self.canonical_root.get()?,
+            "",
+        ))
+    }
+
     pub fn endpoint(&self) -> String {
         let port = self
             .paired_project
@@ -274,6 +293,12 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub layout: Option<crate::ios::tab_session::Layout>,
+    #[serde(
+        default,
+        deserialize_with = "crate::ios::remote_session::read_sessions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ssh_sessions: Vec<crate::ios::remote_session::Saved>,
     pub editor_theme: Option<String>,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
@@ -476,6 +501,10 @@ pub enum Operation {
     Search(Arc<crate::project_search::Plan>),
     List,
     Read,
+    ReadTabs {
+        root: String,
+        paths: Vec<String>,
+    },
     NewFile,
     NewFolder,
     Copy(String),
@@ -487,7 +516,14 @@ pub enum Operation {
 }
 pub const READ_ONLY: &str = "Fichier en lecture seule. Utilisez Enregistrer sous…";
 
+pub struct RemoteDocument {
+    pub text: String,
+    pub parent: DocumentParent,
+    pub read_only: bool,
+}
+
 pub enum Reply {
+    Tabs(Vec<Option<RemoteDocument>>),
     Matches(crate::project_search::Report),
     Entries(Vec<Entry>),
     Document(String, DocumentParent, bool),

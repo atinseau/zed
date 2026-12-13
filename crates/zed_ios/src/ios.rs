@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "remote_session.rs"]
+pub(crate) mod remote_session;
 #[path = "tab_session.rs"]
 pub(crate) mod tab_session;
 #[path = "thread_history.rs"]
@@ -228,7 +230,7 @@ enum Form {
 mod workspace_settings;
 use workspace_settings::{Profiles, WorkspaceSettings};
 
-const MAX_RESTORED_TABS: usize = 12;
+pub(crate) const MAX_RESTORED_TABS: usize = 12;
 
 fn prepare_document(path: &str, operation: &Operation) {
     // The UI applies the current theme and surfaces any cached grammar error.
@@ -1294,9 +1296,9 @@ impl Workspace {
                             );
                         }
                     }
-                    Ok(Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_)) => {
-                        this.message("Réponse inattendue", true, cx)
-                    }
+                    Ok(
+                        Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                    ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
                             && let Some(Completion::Save(saving)) = completion
@@ -1402,6 +1404,8 @@ impl Workspace {
                     .unwrap_or_default(),
             ));
             self.settings.checkpoint(cx);
+        } else {
+            self.remember_remote(cx);
         }
     }
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1474,6 +1478,10 @@ impl Workspace {
         } else {
             self.panel = Panel::Files;
             self.sidebar = true;
+            if let Some(Project::Server(remote)) = &self.project {
+                self.settings.forget_session(remote);
+                self.settings.checkpoint(cx);
+            }
         }
         self.focus(window, cx);
         self.remember(cx);
@@ -1524,7 +1532,7 @@ impl Workspace {
         }
         self.forget_closed(&path);
         self.skipped.retain(|skipped| skipped != &path);
-        let document = self.create_document(path, text, false, window, cx);
+        let document = self.create_document(path, text, None, window, cx);
         self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -1533,7 +1541,7 @@ impl Workspace {
         &mut self,
         path: String,
         text: PreparedText,
-        staged: bool,
+        staged: Option<&Project>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Document {
@@ -1544,7 +1552,7 @@ impl Workspace {
                 .map(|support| support.language.clone())
         } else {
             // Staged tabs share one theme update just before they become visible.
-            let language = if staged {
+            let language = if staged.is_some() {
                 languages::prepare(&path)
             } else {
                 languages::load(&path, cx)
@@ -1577,7 +1585,7 @@ impl Workspace {
             let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
             if !text.read_only {
                 let paired = semantic::server_name(&path).is_some()
-                    && matches!(&self.project, Some(Project::Server(remote)) if remote.is_paired());
+                    && matches!(staged.or(self.project.as_ref()), Some(Project::Server(remote)) if remote.is_paired());
                 semantic::completion::attach(&mut editor, owner, paired, self.snippets.clone());
             }
             editor
@@ -1988,7 +1996,7 @@ impl Workspace {
         // Keep partial tabs private so selection changes cannot checkpoint an
         // incomplete session or overwrite a temporarily unavailable active path.
         if let Some((path, text)) = session.documents.pop_front() {
-            tabs.push(self.create_document(path, text, true, window, cx));
+            tabs.push(self.create_document(path, text, Some(&session.project), window, cx));
             if !session.documents.is_empty() {
                 cx.on_next_frame(window, move |workspace, window, cx| {
                     workspace.restore_next_tab(session, tabs, window, cx);
@@ -1997,6 +2005,25 @@ impl Workspace {
             }
         }
         self.busy = false;
+        if matches!(&session.project, Project::Server(_)) {
+            // Loading and staging can span several frames. Never evict a draft
+            // typed in the old editor during that time.
+            if let Err(e) = self.can_switch() {
+                self.message(e.to_string(), true, cx);
+                return;
+            }
+            if self.form.is_some() || self.tabs.iter().any(|t| t.buffer.read(cx).is_dirty()) {
+                self.message("Reprise annulée · Le projet ouvert a changé", true, cx);
+                return;
+            }
+            self.invalidate_html();
+            self.snippets.reset_project();
+            self.git_report = None;
+            self.git_error.clear();
+            self.compact_panel = false;
+            self.menu_open = false;
+            self.file_menu_open = false;
+        }
         if !self.error {
             self.notice.clear();
         }
@@ -2394,6 +2421,15 @@ pub fn run() -> Result<()> {
                     ),
                     KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
                     KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
+                    KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
+                    KeyBinding::new(
+                        "ctrl-cmd-shift-o",
+                        zed_actions::OpenRemote {
+                            from_existing_connection: true,
+                            ..Default::default()
+                        },
+                        None,
+                    ),
                     KeyBinding::new("cmd-shift-r", ShowServers, None),
                     KeyBinding::new("cmd-shift-p", ShowActions, None),
                 ]);

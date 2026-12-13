@@ -423,7 +423,7 @@ impl Workspace {
             let buffer = match (target.original, existing, target.prepared) {
                 (Some(id), Some(tab), None) if tab.editor.entity_id() == id => tab.editor.clone(),
                 (None, None, Some(text)) => {
-                    let tab = self.create_document(path.clone(), text, false, window, cx);
+                    let tab = self.create_document(path.clone(), text, None, window, cx);
                     let buffer = tab.editor.clone();
                     fresh.push(tab);
                     buffer
@@ -461,7 +461,9 @@ impl Workspace {
         if self.tabs.is_empty() {
             self.active = 0;
         }
-        for tab in &fresh {self.forget_closed(&tab.path);}
+        for tab in &fresh {
+            self.forget_closed(&tab.path);
+        }
         self.tabs.extend(fresh);
         let mut transactions = Vec::new();
         for (buffer, hits) in plan {

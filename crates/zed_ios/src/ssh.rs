@@ -699,6 +699,54 @@ async fn document_path(
     Ok((bound, current))
 }
 
+async fn read_document(
+    session: &SftpSession,
+    server: &Remote,
+    relative: &str,
+) -> Result<storage::RemoteDocument> {
+    let canonicalize = async |p: &str| protocol_path(session.canonicalize(p).await?);
+    let path = resolve(server, relative, &Operation::Read, &canonicalize).await?;
+    let (path, parent) = document_path(server, path, &Operation::Read, canonicalize).await?;
+    let (text, attributes) = read_with_attributes(session, &path).await?;
+    let read_only = attributes.permissions.context(ACCESS_ERROR)? & 0o200 == 0;
+    Ok(storage::RemoteDocument {
+        text,
+        parent,
+        read_only,
+    })
+}
+
+// Authenticate once for the batch. No saved relative name is sent until the
+// server has confirmed the same canonical root. Recheck it on every read.
+async fn read_tabs(
+    session: &SftpSession,
+    server: &Remote,
+    expected: &str,
+    paths: &[String],
+) -> Result<Reply> {
+    ensure!(
+        (1..=crate::ios::MAX_RESTORED_TABS).contains(&paths.len()),
+        "Nombre d’onglets non valide"
+    );
+    for p in paths {
+        ensure!(!p.is_empty(), "Nom de fichier absent");
+        storage::validate(p)?;
+    }
+    let canonicalize = async |p: &str| protocol_path(session.canonicalize(p).await?);
+    resolve(server, "", &Operation::List, &canonicalize).await?;
+    ensure!(
+        server.root_id().as_deref() == Some(expected),
+        "Le dossier SSH a changé. Ouvrez le serveur sans reprendre les onglets."
+    );
+    let mut docs = Vec::with_capacity(paths.len());
+    for path in paths {
+        docs.push(read_document(session, server, path).await.ok());
+    }
+    // A disconnected transport must not be mistaken for deleted files.
+    resolve(server, "", &Operation::List, &canonicalize).await?;
+    Ok(Reply::Tabs(docs))
+}
+
 async fn transfer(
     session: &SftpSession,
     server: &Remote,
@@ -706,6 +754,13 @@ async fn transfer(
     operation: &Operation,
     pending: &mut PendingWrite,
 ) -> Result<Reply> {
+    if let Operation::ReadTabs { root, paths } = operation {
+        return read_tabs(session, server, root, paths).await;
+    }
+    if matches!(operation, Operation::Read) {
+        let doc = read_document(session, server, relative_path).await?;
+        return Ok(Reply::Document(doc.text, doc.parent, doc.read_only));
+    }
     let canonicalize = async |path: &str| protocol_path(session.canonicalize(path).await?);
     let path = resolve(server, relative_path, operation, &canonicalize).await?;
     let (path, parent) = document_path(server, path, operation, canonicalize).await?;
@@ -713,11 +768,7 @@ async fn transfer(
         Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder => {
             bail!("Opération de dossier non valide")
         }
-        Operation::Read => {
-            let (text, attributes) = read_with_attributes(session, &path).await?;
-            let read_only = attributes.permissions.context(ACCESS_ERROR)? & 0o200 == 0;
-            Ok(Reply::Document(text, parent, read_only))
-        }
+        Operation::Read | Operation::ReadTabs { .. } => unreachable!("reads handled before writes"),
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let original = if let Operation::Save { base, .. } = operation {
                 let (contents, attributes) = read_with_attributes(session, &path).await?;

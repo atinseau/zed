@@ -214,7 +214,7 @@ impl Workspace {
                             e.selected_text_range(false, window, cx).map(|r| r.range)
                         });
                         let len = text.normalized.to_string().encode_utf16().count();
-                        let mut doc = w.create_document(path, text, false, window, cx);
+                        let mut doc = w.create_document(path, text, None, window, cx);
                         if let Some(range) = range {
                             doc.editor.update(cx, |e, cx| {
                                 e.set_selected_text_range(

@@ -524,7 +524,7 @@ pub(super) fn check(
             .documents
             .pop_front()
             .context("missing read-only tab")?;
-        let tab = workspace.create_document(path, text, true, window, cx);
+        let tab = workspace.create_document(path, text, Some(&session.project), window, cx);
         ensure!(tab.editor.read(cx).read_only(cx));
         tab.editor.update(cx, |editor, cx| {
             editor.replace_text_in_range(None, "edit", window, cx);

@@ -96,8 +96,8 @@ struct Pair {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Layout {
-    project: String,
-    active: String,
+    pub(super) project: String,
+    pub(super) active: String,
     tabs: BTreeMap<String, Tab>,
     pair: Option<Pair>,
 }
@@ -157,15 +157,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Project::Local(project)) = &self.project else {
+        let layout = match &self.project {
+            Some(Project::Local(project)) => self
+                .settings
+                .layout
+                .as_ref()
+                .filter(|l| l.project == project.name),
+            Some(Project::Server(remote)) => self
+                .settings
+                .remote_session(remote)
+                .filter(|s| remote.root_id().as_ref() == Some(&s.root))
+                .map(|s| &s.layout),
+            None => None,
+        };
+        let Some(layout) = layout.filter(|l| l.active == active) else {
             return;
         };
-        let Some(layout) = &self.settings.layout else {
-            return;
-        };
-        if layout.project != project.name || layout.active != active {
-            return;
-        }
         for tab in &mut self.tabs {
             if let Some(saved) = layout.tabs.get(&tab.path) {
                 tab.pinned = saved.pinned;
@@ -209,21 +216,24 @@ impl Workspace {
     }
 
     pub(super) fn queue_positions(&mut self, cx: &mut Context<Self>) {
-        let Some(Project::Local(local)) = &self.project else {
-            return;
-        };
-        if !self.settings.readable
-            || !self
+        let saved = match &self.project {
+            Some(Project::Local(local)) => self
                 .settings
                 .recent
                 .as_ref()
-                .is_some_and(|(project, active)| {
-                    *project == local.name
-                        && self
-                            .tabs
-                            .get(self.active)
-                            .is_some_and(|t| t.path == *active)
-                })
+                .filter(|(p, _)| *p == local.name)
+                .map(|(_, active)| active),
+            Some(Project::Server(remote)) => self
+                .settings
+                .remote_session(remote)
+                .map(|s| &s.layout.active),
+            None => None,
+        };
+        if !self.settings.readable
+            || !self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| Some(&t.path) == saved)
         {
             return;
         }

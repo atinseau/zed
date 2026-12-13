@@ -7269,3 +7269,231 @@ async fn close_group_buttons(
     );
     Ok(())
 }
+
+thread_local! {
+    static RESUME_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_resume(frame: gpui::Div) -> gpui::Div {
+    frame.on_children_prepainted(|b, _, _| RESUME_POINT.set(b.first().map(|b| b.center())))
+}
+
+pub(super) fn resume_stage(
+    stage: String,
+    id: uuid::Uuid,
+    w: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    ensure!(
+        w.settings.readable
+            && w.settings
+                .recent
+                .as_ref()
+                .is_some_and(|(project, _)| *project == format!("QA-{id}"))
+    );
+    w.restore(window, cx);
+    cx.spawn_in(window, async move |view, cx| {
+        let result = run_resume_stage(&view, &stage, id, cx).await;
+        let marker = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("{e:#}"),
+        };
+        let _ = storage::atomic(
+            &storage::data().join(format!("qa-{stage}-{id}.ok")),
+            marker.as_bytes(),
+        );
+    })
+    .detach();
+    Ok(())
+}
+
+async fn run_resume_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    stage: &str,
+    id: uuid::Uuid,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    wait_for_storage(view, cx).await?;
+    let remote = view.read_with(cx, |w, cx| -> Result<Remote> {
+        ensure!(
+            matches!(w.project, Some(Project::Local(_)))
+                && w.tabs.len() == 1
+                && w.tabs[0].editor.read(cx).text(cx) == "local\n",
+            "Local restart: {}",
+            w.notice
+        );
+        if stage.starts_with("ssh-manual-") {
+            w.settings
+                .servers
+                .first()
+                .cloned()
+                .context("Manual profile")
+        } else {
+            Ok(storage::paired().context("Pair")?.server)
+        }
+    })??;
+    if matches!(stage, "ssh-seed" | "ssh-manual-seed") {
+        view.update_in(cx, |w, window, cx| {
+            w.open_project(Project::Server(remote.clone()), window, cx)
+        })?;
+        wait_for_storage(view, cx).await?;
+        for path in ["src/price.rs", "src/lost.rs", "src/total.rs"] {
+            view.update_in(cx, |w, window, cx| -> Result<()> {
+                ensure!(
+                    matches!(w.project, Some(Project::Server(_))),
+                    "Open SSH: {}",
+                    w.notice
+                );
+                w.choose(path.into(), false, window, cx);
+                Ok(())
+            })??;
+            wait_for_storage(view, cx).await?;
+            view.read_with(cx, |w, _| ensure_tab(w, path))??;
+        }
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            w.toggle_pin(0, cx);
+            w.activate(0, window, cx);
+            w.pane_command("pane::SplitDown", window, cx);
+            w.activate(2, window, cx);
+            ensure!(w.split.as_ref().and_then(|s| s.other_index(w)) == Some(0));
+            w.tabs[2]
+                .editor
+                .update(cx, |e, cx| e.set_selected_text_range(3..8, window, cx));
+            Ok(())
+        })??;
+        cx.background_executor()
+            .timer(Duration::from_millis(450))
+            .await;
+        return view.read_with(cx, |w, _| {
+            ensure!(
+                w.settings.remote_session(&remote).is_some(),
+                "No checkpoint: {}",
+                w.notice
+            );
+            Ok(())
+        })?;
+    }
+    if stage == "ssh-other" || stage == "ssh-corrupt" {
+        ensure!(view.read_with(cx, |w, _| w.settings.remote_session(&remote).is_none())?);
+        return Ok(());
+    }
+    ensure!(
+        view.read_with(cx, |w, _| w.settings.remote_session(&remote).is_some())?,
+        "Missing SSH layout"
+    );
+    if stage == "ssh-manual-forget" {
+        view.update_in(cx, |w, window, cx| w.forget_profile(&remote, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        ensure!(view.read_with(cx, |w, _| w.settings.servers.is_empty()
+            && w.settings.remote_session(&remote).is_none())?);
+        return Ok(());
+    }
+    if stage == "ssh-paired" {
+        index_key(view, "ctrl-cmd-o", cx).await?;
+        for _ in 0..250 {
+            if RESUME_POINT.get().is_some() {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        ensure!(
+            view.read_with(cx, |w, _| w.panel == Panel::Servers)? && RESUME_POINT.get().is_some(),
+            "Resume not visible"
+        );
+        storage::atomic(
+            &storage::data().join(format!("qa-screen-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1800))
+            .await;
+        tap_control(view, &RESUME_POINT, cx).await?;
+    } else {
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            w.resume_remote(remote.clone(), window, cx);
+            ensure!(w.busy, "Not launched: {}", w.notice);
+            if stage == "ssh-race" {
+                w.tabs[0].editor.update(cx, |e, cx| {
+                    e.replace_text_in_range(None, "typed", window, cx)
+                });
+            }
+            Ok(())
+        })??;
+    }
+    wait_for_storage(view, cx).await?;
+    if matches!(
+        stage,
+        "ssh-race" | "ssh-root" | "ssh-manual-key" | "ssh-empty"
+    ) {
+        return view.read_with(cx, |w, cx| {
+            let text = w.tabs[0].editor.read(cx).text(cx);
+            ensure!(
+                matches!(w.project, Some(Project::Local(_))) && w.tabs.len() == 1 && w.error,
+                "Lost local project: {}",
+                w.notice
+            );
+            let safe = match stage {
+                "ssh-race" => text.contains("typed") && w.tabs[0].dirty,
+                "ssh-root" => w.notice.contains("dossier SSH a changé"),
+                "ssh-empty" => w.notice.contains("Aucun fichier accessible"),
+                _ => w.notice.contains("Clé du serveur modifiée"),
+            };
+            ensure!(
+                safe && (stage == "ssh-race" || text == "local\n"),
+                "{}: {}",
+                stage,
+                w.notice
+            );
+            Ok(())
+        })?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure_tab(w, "src/total.rs")?;
+        ensure!(
+            w.tabs.len() == 2
+                && w.skipped == ["src/lost.rs"]
+                && w.tabs[0].pinned
+                && w.tabs[0].path == "src/price.rs",
+            "Order: {}",
+            w.notice
+        );
+        let s = w.split.as_ref().context("Missing split")?;
+        ensure!(!s.columns && s.other_index(w) == Some(0));
+        let e = &w.tabs[w.active].editor;
+        ensure!(e.read(cx).text(cx) == "fn total() { changed(); }\n");
+        ensure!(
+            e.update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .map(|s| s.range)
+                == Some(3..8)
+        );
+        Ok(())
+    })??;
+    index_key(view, "ctrl-cmd-shift-o", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.panel == Panel::Files && w.directory == "src" && w.tabs.len() == 2,
+            "Reopen: {}",
+            w.notice
+        );
+        if stage == "ssh-close" {
+            w.close(1, window, cx);
+            w.toggle_pin(0, cx);
+            w.close(0, window, cx);
+            ensure!(w.tabs.is_empty() && w.settings.remote_session(&remote).is_none());
+        }
+        Ok(())
+    })?
+}
+fn ensure_tab(w: &Workspace, path: &str) -> Result<()> {
+    ensure!(
+        matches!(w.project, Some(Project::Server(_)))
+            && w.tabs.get(w.active).is_some_and(|t| t.path == path),
+        "Open {path}: {}",
+        w.notice
+    );
+    Ok(())
+}

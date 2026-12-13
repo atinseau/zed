@@ -549,6 +549,88 @@ fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_composition_ends_on_blur_or_find(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for switch_tabs in [false, true] {
+        let editor = cx.add_window(|window, cx| {
+            let buffer = cx.new(|cx| {
+                let mut buffer = language::Buffer::local(" target", cx);
+                buffer.set_group_interval(Duration::from_secs(60));
+                buffer
+            });
+            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            let mut editor = build_editor(buffer, window, cx);
+            editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+            window.focus(&editor.focus_handle, cx);
+            window.activate_window();
+            editor
+        });
+        cx.run_until_parked();
+        let other_tab = editor
+            .update(cx, |editor, window, cx| {
+                editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                cx.new(|cx| Editor::multi_line(window, cx))
+            })
+            .expect("start composition");
+        editor
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.marked_text_range(window, cx), Some(0..2));
+                editor.set_selected_text_range(1..1, window, cx);
+            })
+            .expect("move within the mark");
+        editor
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.marked_text_range(window, cx), Some(0..2));
+                editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            })
+            .expect("update composition");
+        editor
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.marked_text_range(window, cx), Some(0..2));
+                if switch_tabs {
+                    window.focus(&other_tab.focus_handle(cx), cx);
+                } else {
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()).unfold(),
+                        window,
+                        cx,
+                        |selections| {
+                            selections.select_ranges([MultiBufferOffset(3)..MultiBufferOffset(9)])
+                        },
+                    );
+                }
+            })
+            .expect("leave composition");
+        cx.run_until_parked();
+        editor
+            .update(cx, |editor, window, cx| {
+                assert_eq!(
+                    editor.marked_text_range(window, cx),
+                    None,
+                    "switch_tabs = {switch_tabs}"
+                );
+                window.focus(&editor.focus_handle, cx);
+            })
+            .expect("return to editor");
+        cx.run_until_parked();
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.replace_text_in_range(None, "X", window, cx);
+                assert_eq!(
+                    editor.text(cx),
+                    if switch_tabs { "niX target" } else { "ni X" }
+                );
+                editor.undo(&Undo, window, cx);
+                assert_eq!(editor.text(cx), "ni target");
+                editor.undo(&Undo, window, cx);
+                assert_eq!(editor.text(cx), " target");
+            })
+            .expect("type and undo");
+    }
+}
+
+#[gpui::test]
 fn test_ios_explicit_replacement_ranges(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

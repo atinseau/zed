@@ -2789,12 +2789,17 @@ fn list_delimiter_for_newline(
 #[cfg(any(target_os = "ios", test))]
 struct IosTextInput {
     _subscription: Subscription,
+    composition_selection: Option<Selection<Anchor>>,
 }
 
 #[cfg(any(target_os = "ios", test))]
 impl Addon for IosTextInput {
     fn to_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn to_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -2815,9 +2820,11 @@ impl Editor {
         let subscription = cx.subscribe_in(
             &cx.entity(),
             window,
-            move |editor, _, event: &EditorEvent, window, _| match event {
+            move |editor, _, event: &EditorEvent, window, cx| match event {
                 EditorEvent::BufferEdited => content_changed(window, &editor.focus_handle),
+                EditorEvent::Blurred => editor.finish_ios_composition(window, cx),
                 EditorEvent::SelectionsChanged { .. } => {
+                    editor.check_ios_composition_selection(window, cx);
                     selection_changed(window, &editor.focus_handle)
                 }
                 _ => {}
@@ -2825,7 +2832,37 @@ impl Editor {
         );
         self.register_addon(IosTextInput {
             _subscription: subscription,
+            composition_selection: None,
         });
+    }
+
+    fn finish_ios_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .text_highlights(HighlightKey::InputComposition, cx)
+            .is_some()
+        {
+            self.unmark_text(window, cx);
+            self.finalize_last_transaction(cx);
+        }
+    }
+
+    fn remember_ios_composition_selection(&mut self) {
+        let selection = *self.selections.newest_anchor();
+        if let Some(input) = self.addon_mut::<IosTextInput>() {
+            input.composition_selection = Some(selection);
+        }
+    }
+
+    fn check_ios_composition_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Selection events arrive after the update. Keep the final IME selection,
+        // but commit the mark if an editor command moved it in the meantime.
+        if let Some(selection) = self
+            .addon::<IosTextInput>()
+            .and_then(|input| input.composition_selection)
+            && selection != *self.selections.newest_anchor()
+        {
+            self.finish_ios_composition(window, cx);
+        }
     }
 
     pub(super) fn replace_ios_text_in_range(
@@ -2854,8 +2891,7 @@ impl Editor {
         if let Some(marked) = self.marked_text_range(window, cx)
             && (range.start < marked.start || range.end > marked.end)
         {
-            self.unmark_text(window, cx);
-            self.finalize_last_transaction(cx);
+            self.finish_ios_composition(window, cx);
         }
 
         // UIKit reports only the newest selection or its preceding composed character.
@@ -2977,9 +3013,17 @@ impl EntityInputHandler for Editor {
                 ..MultiBufferOffsetUtf16(OffsetUtf16(range.end)),
         );
         drop(snapshot);
+        let marked = self.marked_text_range(window, cx);
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([range]);
+            selections.select_ranges([range.clone()]);
         });
+        if let Some(marked) = marked {
+            if marked.start <= range.start.0.0 && range.end.0.0 <= marked.end {
+                self.remember_ios_composition_selection();
+            } else {
+                self.finish_ios_composition(window, cx);
+            }
+        }
     }
 
     fn text_for_range(
@@ -3039,6 +3083,10 @@ impl EntityInputHandler for Editor {
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.clear_highlights(HighlightKey::InputComposition, cx);
         self.ime_transaction.take();
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(input) = self.addon_mut::<IosTextInput>() {
+            input.composition_selection = None;
+        }
     }
 
     fn replace_text_in_range(
@@ -3052,6 +3100,9 @@ impl EntityInputHandler for Editor {
             cx.emit(EditorEvent::InputIgnored { text: text.into() });
             return;
         }
+
+        #[cfg(any(target_os = "ios", test))]
+        self.check_ios_composition_selection(window, cx);
 
         #[cfg(target_os = "ios")]
         if let Some(range) = range_utf16 {
@@ -3150,6 +3201,9 @@ impl EntityInputHandler for Editor {
         if !self.input_enabled {
             return;
         }
+
+        #[cfg(any(target_os = "ios", test))]
+        self.check_ios_composition_selection(window, cx);
 
         let transaction = self.transact(window, cx, |this, window, cx| {
             let ranges_to_replace = if let Some(mut marked_ranges) = this.marked_text_ranges(cx) {
@@ -3283,6 +3337,9 @@ impl EntityInputHandler for Editor {
             .is_none()
         {
             self.ime_transaction.take();
+        } else {
+            #[cfg(any(target_os = "ios", test))]
+            self.remember_ios_composition_selection();
         }
     }
 

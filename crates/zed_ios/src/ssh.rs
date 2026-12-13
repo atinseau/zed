@@ -288,7 +288,12 @@ async fn request(
         .with_context(|| format!("Délai {service_name} dépassé."))?
     } else if matches!(
         operation,
-        Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder
+        Operation::Search(_)
+            | Operation::List
+            | Operation::NewFile
+            | Operation::NewFolder
+            | Operation::InspectRename { .. }
+            | Operation::Rename { .. }
     ) {
         let session = RawSftpSession::new(stream);
         let result = directory_before(&session, server, relative_path, operation, deadline).await;
@@ -449,16 +454,28 @@ async fn directory_before(
     deadline: Instant,
 ) -> Result<Reply> {
     let mut pending = None;
-    let result = timeout_at(
+    let mut result = timeout_at(
         deadline,
         directory_request(session, server, relative, operation, &mut pending),
     )
     .await
     .context("Délai SSH dépassé")
     .and_then(|result| result);
+    if let Ok(Reply::Renamed(Some(update))) = &mut result {
+        // A missing second stat must not turn a confirmed rename into an error.
+        if let Ok(Ok(response)) =
+            timeout(Duration::from_millis(650), session.lstat(&update.absolute)).await
+            && response.attrs.is_dir()
+        {
+            update.after = Some(sftp_version(&response.attrs, None));
+        }
+    }
     let Some(path) = pending else {
         return result;
     };
+    if matches!(operation, Operation::Rename { .. }) {
+        return result.context("Résultat du renommage incertain. Actualisez le dossier puis vérifiez les deux noms avant de réessayer.");
+    }
     // A name alone cannot prove ownership after a lost response. Refresh
     // its status for the notice, but never remove or adopt the destination.
     if timeout(Duration::from_secs(2), session.lstat(path))
@@ -508,6 +525,21 @@ async fn directory_request(
     if matches!(operation, Operation::List) {
         return Ok(Reply::Entries(list(session, &path).await?.finish()));
     }
+    if matches!(
+        operation,
+        Operation::InspectRename { .. } | Operation::Rename { .. }
+    ) {
+        return rename_entry(
+            session,
+            server,
+            relative,
+            path,
+            operation,
+            pending,
+            canonicalize,
+        )
+        .await;
+    }
     // The high-level read_dir collects every batch before returning.
     let parent = storage::parent(&path);
     list(session, if parent.is_empty() { "/" } else { parent })
@@ -550,6 +582,108 @@ async fn directory_request(
     }
     *pending = None;
     Ok(Reply::Created(parent))
+}
+
+fn sftp_version(a: &FileAttributes, entry: Option<String>) -> storage::EntryVersion {
+    // Paired directories already have a durable identity. A rename within the
+    // folder itself updates size/mtime without replacing the directory.
+    let stable_folder = a.is_dir() && entry.is_some();
+    storage::EntryVersion::Sftp {
+        entry,
+        size: if stable_folder { None } else { a.size },
+        modified: if stable_folder { None } else { a.mtime },
+        permissions: a.permissions,
+        owner: a.uid,
+        group: a.gid,
+    }
+}
+
+// Use plain SSH_FXP_RENAME (SFTP v3). The POSIX extension used for saves
+// would replace an existing destination, including one created concurrently.
+async fn rename_entry(
+    session: &RawSftpSession,
+    server: &Remote,
+    relative: &str,
+    path: String,
+    operation: &Operation,
+    pending: &mut Option<String>,
+    canonicalize: impl AsyncFn(&str) -> Result<String>,
+) -> Result<Reply> {
+    use russh_sftp::protocol::StatusCode;
+    let folder = match operation {
+        Operation::InspectRename { folder } => *folder,
+        Operation::Rename { source, .. } => source.folder,
+        _ => bail!("Opération invalide"),
+    };
+    ensure!(!relative.is_empty(), storage::STALE_RENAME);
+    let (from, parent, entry) = if server.is_paired() {
+        let bound = canonicalize(&format!("//rename{path}"))
+            .await
+            .context("Renommage indisponible. Relancez le serveur Mac mis à jour.")?;
+        let (directory, stamp) = bound
+            .strip_prefix("//")
+            .and_then(|b| b.strip_suffix(&path))
+            .and_then(|p| p.split_once(':'))
+            .context("Identité Mac absente")?;
+        ensure!(
+            [directory, stamp]
+                .iter()
+                .all(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+            "Identité Mac non valide"
+        );
+        (
+            bound.clone(),
+            DocumentParent::Mac(directory.into()),
+            Some(stamp.to_owned()),
+        )
+    } else {
+        (path.clone(), DocumentParent::Untracked, None)
+    };
+    let a = session.lstat(&from).await?.attrs;
+    ensure!(
+        if folder { a.is_dir() } else { a.is_regular() },
+        storage::STALE_RENAME
+    );
+    let current = storage::RenameSource {
+        path: relative.to_owned(),
+        folder,
+        parent,
+        version: sftp_version(&a, entry),
+    };
+    let Operation::Rename { source, name } = operation else {
+        return Ok(Reply::Inspected(Arc::new(current)));
+    };
+    ensure!(current == **source, storage::STALE_RENAME);
+    let target = source.destination(name)?;
+    let to = resolve(server, &target, &Operation::NewFile, &canonicalize).await?;
+    let (to, parent) = document_path(server, to, &Operation::NewFile, canonicalize).await?;
+    ensure!(parent == current.parent, storage::STALE_RENAME);
+    match session.lstat(&to).await {
+        Ok(_) => bail!(storage::NAME_TAKEN),
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
+        Err(e) => return Err(e.into()),
+    }
+    let update = if !server.is_paired() && relative.contains('/') {
+        let absolute = storage::parent(&path).to_owned();
+        let a = session.lstat(&absolute).await?.attrs;
+        ensure!(a.is_dir(), storage::STALE_RENAME);
+        Some(Box::new(storage::ParentUpdate {
+            absolute,
+            before: sftp_version(&a, None),
+            after: None,
+        }))
+    } else {
+        None
+    };
+    *pending = Some(to.clone());
+    if let Err(e) = session.rename(&from, &to).await {
+        if matches!(e, SftpError::Status(_)) {
+            *pending = None;
+        }
+        return Err(e.into());
+    }
+    *pending = None;
+    Ok(Reply::Renamed(update))
 }
 
 // Keep the directory and file reads on the same bounded SFTP channel.
@@ -765,7 +899,12 @@ async fn transfer(
     let path = resolve(server, relative_path, operation, &canonicalize).await?;
     let (path, parent) = document_path(server, path, operation, canonicalize).await?;
     match operation {
-        Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder => {
+        Operation::Search(_)
+        | Operation::List
+        | Operation::NewFile
+        | Operation::NewFolder
+        | Operation::InspectRename { .. }
+        | Operation::Rename { .. } => {
             bail!("Opération de dossier non valide")
         }
         Operation::Read | Operation::ReadTabs { .. } => unreachable!("reads handled before writes"),

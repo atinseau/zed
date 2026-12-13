@@ -515,8 +515,55 @@ pub enum DocumentParent {
     Mac(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct RenameSource {
+    pub path: String,
+    pub folder: bool,
+    pub parent: DocumentParent,
+    pub version: EntryVersion,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub enum EntryVersion {
+    Local(DirectoryIdentity, std::time::SystemTime),
+    Sftp {
+        entry: Option<String>,
+        size: Option<u64>,
+        modified: Option<u32>,
+        permissions: Option<u32>,
+        owner: Option<u32>,
+        group: Option<u32>,
+    },
+}
+
+// On a generic SFTP server, renaming a child changes the parent's mtime.
+// The second stat is best-effort, after acknowledgement of the rename.
+pub struct ParentUpdate {
+    pub absolute: String,
+    pub before: EntryVersion,
+    pub after: Option<EntryVersion>,
+}
+impl RenameSource {
+    pub fn destination(&self, name: &str) -> Result<String> {
+        validate(&self.path)?;
+        ensure!(
+            !self.path.is_empty() && valid(name) && name.trim() == name,
+            "Nom non valide ou réservé"
+        );
+        ensure!(leaf(&self.path) != name, "Saisissez un nouveau nom");
+        Ok(join(parent(&self.path), name))
+    }
+}
+pub const STALE_RENAME: &str = "L’entrée a changé. Actualisez le dossier puis recommencez.";
+pub const NAME_TAKEN: &str = "Ce nom est déjà utilisé dans le dossier";
 #[derive(Clone)]
 pub enum Operation {
+    InspectRename {
+        folder: bool,
+    },
+    Rename {
+        source: Arc<RenameSource>,
+        name: String,
+    },
     Search(Arc<crate::project_search::Plan>),
     List,
     Read,
@@ -542,6 +589,8 @@ pub struct RemoteDocument {
 }
 
 pub enum Reply {
+    Inspected(Arc<RenameSource>),
+    Renamed(Option<Box<ParentUpdate>>),
     Tabs(Vec<Option<RemoteDocument>>),
     Matches(crate::project_search::Report),
     Entries(Vec<Entry>),
@@ -595,6 +644,10 @@ pub fn perform(
         validate_text(text.as_bytes())?;
     }
     validate(relative_path)?;
+    if let Operation::Rename { source, name } = operation {
+        ensure!(source.path == relative_path, STALE_RENAME);
+        source.destination(name)?;
+    }
     match project {
         Project::Server(server) => {
             if let Some(project) = &server.paired_project {

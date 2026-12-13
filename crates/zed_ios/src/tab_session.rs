@@ -249,6 +249,12 @@ pub(super) struct Closed {
 }
 
 impl Workspace {
+    pub(super) fn rename_closed(&mut self, change: &entry_rename::Change<'_>) {
+        self.closed.retain(|p| !change.occupied(&p.path));
+        for p in &mut self.closed {
+            change.rebase(&mut p.path);
+        }
+    }
     pub(super) fn forget_closed(&mut self, path: &str) {
         self.closed.retain(|e| e.path != path);
     }

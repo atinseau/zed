@@ -45,6 +45,8 @@ mod clone_project;
 #[path = "editor_commands.rs"]
 mod editor_commands;
 use editor_commands::{Command, EditorCommands};
+#[path = "entry_rename.rs"]
+mod entry_rename;
 #[path = "finder.rs"]
 mod finder;
 #[path = "html.rs"]
@@ -87,6 +89,7 @@ actions!(
 );
 
 enum Completion {
+    ReplayEntry(entry_rename::Direction),
     Reopen(Box<tab_session::Closed>),
     RevealTab(gpui::EntityId),
     Navigate(Box<navigation::Move>),
@@ -195,6 +198,7 @@ enum Form {
     Recents,
     Symbols,
     Rename,
+    RenameEntry(std::sync::Arc<storage::RenameSource>),
     GoToLine,
     ProjectFind(workspace::DeploySearch),
     ProjectReplace,
@@ -380,6 +384,10 @@ struct Workspace {
     tabs: Vec<Document>,
     closed: VecDeque<tab_session::Closed>,
     alternate: Option<gpui::EntityId>,
+    tree_focus: gpui::FocusHandle,
+    tree_selection: Option<String>,
+    tree_menu: bool,
+    entry_history: entry_rename::History,
     file_scroll: gpui::ScrollHandle,
     tab_scroll: gpui::ScrollHandle,
     palette: palette::Palette,
@@ -451,6 +459,10 @@ impl Workspace {
             tabs: vec![],
             closed: VecDeque::new(),
             alternate: None,
+            tree_focus: cx.focus_handle(),
+            tree_selection: None,
+            tree_menu: false,
+            entry_history: Default::default(),
             file_scroll: gpui::ScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             palette: Default::default(),
@@ -529,6 +541,7 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         let prefill = match &form {
+            Form::RenameEntry(source) => Some(leaf(&source.path)),
             Form::CloneName(url) => Some(clone_project::suggestion(url)),
             Form::RemoteName => Some("origin"),
             Form::ProjectReplace => self.project_find.query.replacement.as_deref(),
@@ -558,6 +571,7 @@ impl Workspace {
         }
         .map(str::to_owned);
         let hint = match &form {
+            Form::RenameEntry(_) => "Nouveau nom",
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
             Form::CloneUrl => "https://forge/organisation/projet.git",
@@ -596,6 +610,7 @@ impl Workspace {
             Form::Folder => "Nom du dossier",
             Form::Trust(..) | Form::Close(..) => "",
         };
+        self.tree_menu = false;
         self.suspend_find();
         self.clear_find(cx);
         let mut target = self
@@ -724,10 +739,24 @@ impl Workspace {
         ) {
             self.input = cx.new(|cx| Editor::single_line(window, cx));
         }
+        let focus_tree = self.panel == Panel::Files
+            && matches!(
+                self.form,
+                Some(Form::RenameEntry(_) | Form::File | Form::Folder)
+            )
+            && if self.wide_layout(window) {
+                self.sidebar
+            } else {
+                self.compact_panel || self.tabs.is_empty()
+            };
         self.form = None;
         self.input_events = None;
         self.notice.clear();
-        self.focus(window, cx);
+        if focus_tree {
+            window.focus(&self.tree_focus, cx);
+        } else {
+            self.focus(window, cx);
+        }
         window.dismiss_virtual_keyboard();
         cx.notify();
     }
@@ -780,6 +809,7 @@ impl Workspace {
             return Ok(());
         }
         match form {
+            Form::RenameEntry(source) => self.submit_entry_rename(source, input, window, cx)?,
             Form::GitFilter => {
                 ensure!(
                     text.len() <= 256 && !text.chars().any(char::is_control),
@@ -1172,7 +1202,12 @@ impl Workspace {
         }
         self.busy = true;
         self.message(
-            if matches!(operation, Operation::Save { .. }) {
+            if matches!(
+                operation,
+                Operation::Rename { .. } | Operation::InspectRename { .. }
+            ) {
+                format!("Renommage · {}", leaf(&path))
+            } else if matches!(operation, Operation::Save { .. }) {
                 format!("Enregistrement de {path}…")
             } else if matches!(project, Project::Server(_)) {
                 "SSH…".to_owned()
@@ -1214,7 +1249,23 @@ impl Workspace {
                             this.present(Form::Trust(remote, key), window, cx);
                         }
                     }
+                    Ok(Reply::Inspected(source)) => this.rename_prompt(source, window, cx),
+                    Ok(Reply::Renamed(update)) => {
+                        if let Operation::Rename { source, name } = operation {
+                            let replay = match completion {
+                                Some(Completion::ReplayEntry(direction)) => Some(direction),
+                                _ => None,
+                            };
+                            if let Some(update) = update {
+                                this.entry_history
+                                    .refresh_parent(parent(&source.path), *update);
+                            }
+                            this.entry_renamed(&source, &name, replay, window, cx);
+                        }
+                    }
                     Ok(Reply::Entries(entries)) => {
+                        this.tree_selection = None;
+                        this.tree_menu = false;
                         if this.project.as_ref() != Some(&project) {
                             if let Err(error) = this.can_switch() {
                                 this.message(error.to_string(), true, cx);
@@ -1229,6 +1280,7 @@ impl Workspace {
                             this.active = 0;
                             this.project_find = Default::default();
                             this.rename_history.clear();
+                            this.entry_history = Default::default();
                             this.finder = Default::default();
                             this.history = Default::default();
                             this.snippets.reset_project();
@@ -1253,6 +1305,7 @@ impl Workspace {
                                 return;
                             };
                             // The first row contains the Open and Search controls.
+                            this.tree_selection = Some(tab.path.clone());
                             this.file_scroll.scroll_to_item(i + 1);
                             window.dismiss_virtual_keyboard();
                         } else if this.directory != path {
@@ -1504,6 +1557,8 @@ impl Workspace {
         cx.notify();
     }
     fn choose(&mut self, path: String, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_menu = false;
+        self.tree_selection = None;
         if !folder && let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             self.activate(index, window, cx);
             return;
@@ -1920,6 +1975,8 @@ impl Workspace {
     }
 
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_selection = None;
+        self.tree_menu = false;
         let wide = self.wide_layout(window);
         if panel == Panel::Actions {
             self.capture_palette(window, cx);
@@ -1943,6 +2000,16 @@ impl Workspace {
             self.focus(window, cx);
         }
         self.panel = panel;
+        if panel == Panel::Files
+            && (if wide {
+                self.sidebar
+            } else {
+                self.compact_panel || self.tabs.is_empty()
+            })
+        {
+            window.focus(&self.tree_focus, cx);
+            window.dismiss_virtual_keyboard();
+        }
         if panel == Panel::Git
             && (if wide {
                 self.sidebar
@@ -2071,8 +2138,11 @@ impl Workspace {
         }
         self.project_find = Default::default();
         self.rename_history.clear();
+        self.entry_history = Default::default();
         self.finder = Default::default();
         self.history = Default::default();
+        self.tree_selection = None;
+        self.tree_menu = false;
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
@@ -2488,6 +2558,22 @@ pub fn run() -> Result<()> {
                         recents::RemoveSelected,
                         Some("RecentProjects || (RecentProjects > Editor)"),
                     ),
+                    KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),
+                    KeyBinding::new("cmd-shift-z", entry_rename::Redo, Some("ProjectPanel")),
+                    KeyBinding::new("f2", entry_rename::Rename, Some("ProjectPanel")),
+                    KeyBinding::new("enter", entry_rename::Rename, Some("ProjectPanel")),
+                    KeyBinding::new(
+                        "shift-f10",
+                        entry_rename::OpenContextMenu,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("cmd-n", entry_rename::NewFile, Some("ProjectPanel")),
+                    KeyBinding::new(
+                        "alt-cmd-n",
+                        entry_rename::NewDirectory,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("space", entry_rename::Open, Some("ProjectPanel")),
                     KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
                     KeyBinding::new(
                         "ctrl-cmd-shift-o",

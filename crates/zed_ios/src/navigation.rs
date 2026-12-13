@@ -50,6 +50,15 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn rename_entry(&mut self, change: &entry_rename::Change<'_>) {
+        for stack in [&mut self.back, &mut self.forward] {
+            stack.retain(|p| !change.occupied(&p.path));
+            for p in stack {
+                change.rebase(&mut p.path);
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
     pub fn available(&self, back: bool) -> bool {
         !self.stack(back).is_empty()
     }

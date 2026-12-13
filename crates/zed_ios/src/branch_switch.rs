@@ -184,6 +184,7 @@ impl Workspace {
                 w.invalidate_blame(cx);
                 w.project_find = Default::default();
                 w.rename_history.clear();
+                w.entry_history = Default::default();
                 w.history = Default::default();
                 w.finder = Default::default();
                 for tab in &w.tabs {

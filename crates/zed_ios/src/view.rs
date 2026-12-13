@@ -181,6 +181,13 @@ impl Workspace {
                 Form::Model => "Modèle".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
+                Form::RenameEntry(s) => {
+                    if s.folder {
+                        "Renommer le dossier".into()
+                    } else {
+                        "Renommer le fichier".into()
+                    }
+                }
                 Form::Rename => "Renommer le symbole".into(),
                 Form::Symbols => {
                     if let Some(lookup) = self.symbols.as_ref().and_then(|s| s.lookup.as_ref()) {
@@ -848,7 +855,46 @@ impl Workspace {
                     ));
             }
             Panel::Files => {
-                list = list.track_scroll(&self.file_scroll);
+                list = list
+                    .track_scroll(&self.file_scroll)
+                    .track_focus(&self.tree_focus)
+                    .key_context("ProjectPanel")
+                    .on_action(cx.listener(|w, _: &entry_rename::Undo, window, cx| {
+                        w.replay_entry(entry_rename::Direction::Undo, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &entry_rename::Redo, window, cx| {
+                        w.replay_entry(entry_rename::Direction::Redo, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &entry_rename::NewFile, window, cx| {
+                        w.present(Form::File, window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|w, _: &entry_rename::NewDirectory, window, cx| {
+                            w.present(Form::Folder, window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|w, _: &entry_rename::Open, window, cx| {
+                        w.tree_key("open", window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &entry_rename::Rename, window, cx| {
+                        w.inspect_entry(window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|w, _: &entry_rename::OpenContextMenu, window, cx| {
+                            if let Some(i) = w.tree_index() {
+                                w.select_entry(i, true, window, cx)
+                            }
+                        }),
+                    )
+                    .on_key_down(cx.listener(|w, e: &gpui::KeyDownEvent, window, cx| {
+                        let key = e.keystroke.key.as_str();
+                        if e.keystroke.modifiers == gpui::Modifiers::default()
+                            && matches!(key, "up" | "down" | "escape")
+                        {
+                            cx.stop_propagation();
+                            w.tree_key(key, window, cx);
+                        }
+                    }));
                 if !self.directory.is_empty() {
                     header = header.child(button(
                         cx,
@@ -932,33 +978,108 @@ impl Workspace {
                 for (index, entry) in self.entries.iter().enumerate() {
                     let folder = entry.folder;
                     let path = join(&self.directory, &entry.name);
-                    let selected = self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.path == path);
-                    let dirty = self.tabs.iter().any(|tab| tab.dirty && tab.path == path);
-                    list = list.child(
-                        row()
-                            .id(("entry", index))
-                            .h(px(if wide { 35. } else { 44. }))
-                            .gap_2()
-                            .pr_3()
-                            .pl(px(if folder { 9. } else { 34. }))
-                            .when(selected, |element| element.bg(rgb(SELECT)))
-                            .when(folder, |element| {
-                                element.child(icon("chevron_right", MUTED))
-                            })
-                            .child(if folder {
-                                icon("folder", MUTED)
-                            } else {
-                                file_icon(&entry.name)
-                            })
-                            .child(label(entry.name.clone()))
-                            .when(dirty, |element| element.child("•"))
-                            .on_click(cx.listener(move |workspace, _, window, cx| {
-                                workspace.choose(path.clone(), folder, window, cx)
-                            })),
+                    let selected = self.tree_selection.as_ref().map_or_else(
+                        || self.tabs.get(self.active).is_some_and(|t| t.path == path),
+                        |p| p == &path,
                     );
+                    let dirty = self.tabs.iter().any(|t| t.dirty && t.path == path);
+                    let copy = path.clone();
+                    let active = selected && self.tree_menu;
+                    let origin = path.clone();
+                    let open = row()
+                        .id(("entry", index))
+                        .h(px(44.))
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .pl(px(if folder { 8. } else { 29. }))
+                        .when(folder, |r| r.child(icon("chevron_right", MUTED)))
+                        .child(if folder {
+                            icon("folder", BLUE)
+                        } else {
+                            file_icon(&entry.name)
+                        })
+                        .child(label(entry.name.clone()))
+                        .when(dirty, |e| e.child("•"))
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.choose(path.clone(), folder, window, cx)
+                        }));
+                    let controls = row()
+                        .h(px(44.))
+                        .when(selected, |r| r.bg(rgb(SELECT)))
+                        .child(open)
+                        .child(
+                            button(
+                                cx,
+                                ("tree-actions", index),
+                                "ellipsis",
+                                "",
+                                if active { BLUE } else { MUTED },
+                                move |w, window, cx| {
+                                    if w.entries
+                                        .get(index)
+                                        .is_some_and(|e| join(&w.directory, &e.name) == origin)
+                                    {
+                                        w.select_entry(index, true, window, cx);
+                                    }
+                                },
+                            )
+                            .size(px(44.)),
+                        );
+                    #[cfg(target_env = "sim")]
+                    let controls = if index == 0 {
+                        workspace_smoke::locate_entry(controls)
+                    } else {
+                        controls
+                    };
+                    let mut line = div().child(controls);
+                    if active {
+                        let menu = row()
+                            .pl_2()
+                            .pr_1()
+                            .bg(rgb(TITLE))
+                            .justify_between()
+                            .child(
+                                button(
+                                    cx,
+                                    "tree-rename",
+                                    "pencil",
+                                    "Renommer",
+                                    BLUE,
+                                    |w, window, cx| w.inspect_entry(window, cx),
+                                )
+                                .h(px(44.)),
+                            )
+                            .child(
+                                button(cx, "tree-path", "copy", "", MUTED, move |w, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    w.tree_menu = false;
+                                    w.message("Chemin relatif copié", false, cx);
+                                })
+                                .size(px(44.)),
+                            );
+                        #[cfg(target_env = "sim")]
+                        let menu = workspace_smoke::locate_rename(menu);
+                        line = line.child(menu);
+                        use entry_rename::Direction::*;
+                        for (id, direction) in [("entry-undo", Undo), ("entry-redo", Redo)] {
+                            if let Some(title) = self.entry_history.label(direction) {
+                                line = line.child(
+                                    row()
+                                        .id(id)
+                                        .h(px(44.))
+                                        .px_3()
+                                        .bg(rgb(TITLE))
+                                        .text_color(rgb(BLUE))
+                                        .child(label(title))
+                                        .on_click(cx.listener(move |w, _, window, cx| {
+                                            w.replay_entry(direction, window, cx)
+                                        })),
+                                );
+                            }
+                        }
+                    }
+                    list = list.child(line);
                 }
                 if self.entries.is_empty() {
                     list = list.child(button(
@@ -2144,6 +2265,7 @@ impl Workspace {
             {
                 "Copier en LF"
             }
+            Form::RenameEntry(_) => "Renommer",
             Form::Copy => "Copier",
             _ => "Créer",
         };

@@ -100,6 +100,12 @@ pub(super) struct Finder {
 }
 
 impl Finder {
+    pub(super) fn rename_entry(&mut self, change: &entry_rename::Change<'_>) {
+        self.history.retain(|p| !change.occupied(p));
+        for p in &mut self.history {
+            change.rebase(p);
+        }
+    }
     #[cfg(target_env = "sim")]
     pub fn ready_for(&self, query: &str) -> bool {
         self.input == query

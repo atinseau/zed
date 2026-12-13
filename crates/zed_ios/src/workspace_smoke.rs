@@ -7315,6 +7315,9 @@ async fn run_resume_stage(
 ) -> Result<()> {
     use std::time::Duration;
     wait_for_storage(view, cx).await?;
+    if stage.starts_with("tree-") {
+        return tree_stage(view, stage, id, cx).await;
+    }
     if stage.starts_with("ssh-recent-") {
         return recent_stage(view, stage, id, cx).await;
     }
@@ -7779,4 +7782,266 @@ async fn recent_stage(
     cx.background_executor().timer(pause).await;
     ensure!(view.read_with(cx, at_home)?, "Return home");
     Ok(())
+}
+
+thread_local! {
+    static TREE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static RENAME_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+}
+pub(super) fn locate_entry(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| TREE_POINT.set(b.get(1).map(|p| p.center())))
+}
+pub(super) fn locate_rename(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| RENAME_POINT.set(b.first().map(|p| p.center())))
+}
+async fn tree_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    stage: &str,
+    id: uuid::Uuid,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    let local = stage == "tree-local";
+    let ensure_tab = |w: &Workspace, path: &str| -> Result<()> {
+        ensure!(
+            matches!(w.project, Some(Project::Local(_))) == local
+                && w.tabs.get(w.active).is_some_and(|t| t.path == path),
+            "Open {path}: {}",
+            w.notice
+        );
+        Ok(())
+    };
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 1 && w.tabs[0].path == "duo.txt",
+            "Startup {}",
+            w.notice
+        );
+        if local {
+            w.close(0, window, cx);
+        } else {
+            let remote = if stage == "tree-mac" {
+                storage::paired().context("Pair")?.server
+            } else {
+                w.settings.servers.first().cloned().context("Manual")?
+            };
+            w.open_project(Project::Server(remote), window, cx);
+        }
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    for path in [
+        "src.v1/東京.test.rs",
+        "src.v1/extras.txt",
+        "src.v1/closed.py",
+        "src.v1-other/ok.txt",
+    ] {
+        view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| ensure_tab(w, path))??;
+    }
+    let editor = view.update_in(cx, |w, window, cx| {
+        w.close(2, window, cx);
+        w.toggle_pin(0, cx);
+        w.activate(1, window, cx);
+        w.pane_command("pane::SplitDown", window, cx);
+        w.activate(0, window, cx);
+        let editor = w.tabs[0].editor.clone();
+        editor.update(cx, |e, cx| {
+            e.set_selected_text_range(0..2, window, cx);
+            e.replace_text_in_range(None, "43", window, cx);
+        });
+        w.choose(String::new(), true, window, cx);
+        editor
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.entries.first().is_some_and(|e| e.name == "src.v1"),
+            "Root {}",
+            w.notice
+        );
+        TREE_POINT.set(None);
+        RENAME_POINT.set(None);
+        w.panel = Panel::Files;
+        w.sidebar = true;
+        w.compact_panel = !w.wide_layout(window);
+        cx.notify();
+        Ok(())
+    })??;
+    tap_control(view, &TREE_POINT, cx).await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    ensure!(
+        view.read_with(cx, |w, _| w.tree_menu
+            && w.tree_selection.as_deref() == Some("src.v1"))?,
+        "Menu"
+    );
+    if local {
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-screen-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1800))
+            .await;
+    }
+    tap_control(view, &RENAME_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    let prompt = |w: &Workspace,
+                  window: &mut Window,
+                  cx: &mut Context<Workspace>,
+                  end: usize|
+     -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::RenameEntry(_))),
+            "Form {}",
+            w.notice
+        );
+        let selection = w
+            .input
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx))
+            .map(|s| s.range);
+        ensure!(selection == Some(0..end), "Stem {selection:?}");
+        Ok(())
+    };
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        prompt(w, window, cx, 6)?;
+        w.input.update(cx, |e, cx| e.set_text("cancel", window, cx));
+        Ok(())
+    })??;
+    picker_keystroke(view, "escape", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, cx| w.form.is_none()
+            && !w.busy
+            && w.tabs[0].path == "src.v1/東京.test.rs"
+            && w.tabs[0].editor.read(cx).text(cx) == "43\n")?,
+        "Cancel"
+    );
+    for key in ["cmd-n", "alt-cmd-n"] {
+        picker_keystroke(view, key, cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| matches!(
+                (&w.form, key),
+                (Some(Form::File), "cmd-n") | (Some(Form::Folder), "alt-cmd-n")
+            ))?,
+            "New {key}"
+        );
+        picker_keystroke(view, "escape", cx).await?;
+    }
+    picker_keystroke(view, "shift-f10", cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.tree_menu)?, "Keyboard menu");
+    picker_keystroke(view, "enter", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        prompt(w, window, cx, 6)?;
+        for name in ["src.v1-other", "../escape", ".git", " src.next"] {
+            w.input.update(cx, |e, cx| e.set_text(name, window, cx));
+            ensure!(
+                w.apply(window, cx).is_err() && w.form.is_some() && !w.busy,
+                "Invalid {name}"
+            );
+        }
+        w.input
+            .update(cx, |e, cx| e.set_text("src.next", window, cx));
+        w.apply(window, cx)
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.tabs[0].path == "src.next/東京.test.rs"
+                && w.tabs[0].editor == editor
+                && w.tabs[0].dirty
+                && w.tabs[0].pinned
+                && w.tabs[1].path == "src.next/extras.txt"
+                && w.tabs[2].path == "src.v1-other/ok.txt"
+                && w.split.as_ref().and_then(|s| s.other_index(w)) == Some(1),
+            "Folder {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "space", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let i = w
+            .entries
+            .iter()
+            .position(|e| e.name == "東京.test.rs")
+            .context("File")?;
+        w.select_entry(i, false, window, cx);
+        Ok(())
+    })??;
+    // Cross a real SFTP timestamp boundary before changing the child.
+    if !local {
+        cx.background_executor()
+            .timer(Duration::from_millis(1100))
+            .await;
+    }
+    picker_keystroke(view, "f2", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        prompt(w, window, cx, 7)?;
+        w.input
+            .update(cx, |e, cx| e.set_text("name.py", window, cx));
+        w.apply(window, cx)
+    })??;
+    wait_for_storage(view, cx).await?;
+    for (key, path, dir) in [
+        ("cmd-z", "src.next/東京.test.rs", "src.next"),
+        ("cmd-z", "src.v1/東京.test.rs", "src.v1"),
+        ("cmd-shift-z", "src.next/東京.test.rs", "src.next"),
+        ("cmd-shift-z", "src.next/name.py", "src.next"),
+    ] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                w.tabs[0].path == path && w.directory == dir && w.tabs[0].editor == editor,
+                "{key}: {} {} {}",
+                w.tabs[0].path,
+                w.directory,
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs[0].language_name().as_ref() == "Python",
+            "Language {}",
+            w.tabs[0].language_name()
+        );
+        w.edit("undo", window, cx);
+        ensure!(editor.read(cx).text(cx) == "42\n", "Editor undo");
+        w.edit("redo", window, cx);
+        ensure!(editor.read(cx).text(cx) == "43\n", "Editor redo");
+        Ok(())
+    })??;
+    cx.background_executor()
+        .timer(Duration::from_millis(400))
+        .await;
+    let files = recovery::previous()?;
+    ensure!(files.len() == 1, "Draft count {}", files.len());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0])?)?;
+    ensure!(
+        record["path"] == "src.next/name.py"
+            && record["text"] == "43\n"
+            && record["remote"] == !local,
+        "Draft path"
+    );
+    view.update_in(cx, |w, window, cx| w.save(window, cx))?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.tabs[0].dirty && w.tabs[0].pinned, "Save {}", w.notice);
+        w.reopen_tab(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(420))
+        .await;
+    ensure!(recovery::previous()?.is_empty(), "Checkpoint left");
+    view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))?
 }

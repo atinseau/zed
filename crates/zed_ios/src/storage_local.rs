@@ -420,6 +420,48 @@ impl Directory {
         let name = CString::new(leaf(path))?;
         let current = DocumentParent::Local(parent_identity);
         match operation {
+            Operation::InspectRename { .. } | Operation::Rename { .. } => {
+                let folder = match operation {
+                    Operation::InspectRename { folder } => *folder,
+                    Operation::Rename { source, .. } => source.folder,
+                    _ => unreachable!(),
+                };
+                let inspect = || -> Result<_> {
+                    let item = if folder {
+                        directory.open_at(&name, O_DIRECTORY)?
+                    } else {
+                        directory.document(&name)?
+                    };
+                    let m = item.metadata()?;
+                    Ok(super::RenameSource {
+                        path: path.to_owned(),
+                        folder,
+                        parent: current.clone(),
+                        version: super::EntryVersion::Local((m.dev(), m.ino()), m.created()?),
+                    })
+                };
+                if let Operation::Rename { source, name: new } = operation {
+                    source.destination(new)?;
+                    let target = CString::new(new.as_str())?;
+                    let fd = directory.0.as_raw_fd();
+                    // Recheck the selected object inside the coordinated write.
+                    // RENAME_EXCL closes the final destination existence race.
+                    super::coordinator::replace(&directory.0, &name, || {
+                        ensure!(inspect()? == **source, super::STALE_RENAME);
+                        const RENAME_EXCL: u32 = 4;
+                        if let Err(e) = check(unsafe {
+                            renameatx_np(fd, name.as_ptr(), fd, target.as_ptr(), RENAME_EXCL)
+                        }) {
+                            ensure!(e.kind() != io::ErrorKind::AlreadyExists, super::NAME_TAKEN);
+                            return Err(e.into());
+                        }
+                        Ok(())
+                    })?;
+                    Ok(Reply::Renamed(None))
+                } else {
+                    Ok(Reply::Inspected(std::sync::Arc::new(inspect()?)))
+                }
+            }
             Operation::ReadTabs { .. } => anyhow::bail!("Reprise SSH sur un projet local"),
             Operation::Search(_) => anyhow::bail!("Recherche hors projet"),
             Operation::List => Ok(Reply::Entries(

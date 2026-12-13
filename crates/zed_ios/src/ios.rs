@@ -748,6 +748,7 @@ impl Workspace {
                                 this.message(error.to_string(), true, cx);
                                 return;
                             }
+                            this.invalidate_html();
                             this.tabs.clear();
                             this.skipped.clear();
                             this.active = 0;
@@ -881,8 +882,9 @@ impl Workspace {
         if index >= self.tabs.len() {
             return;
         }
-        self.html_generation += 1;
-        self.html_items.clear();
+        if index != self.active {
+            self.invalidate_html();
+        }
         self.menu_open = false;
         self.file_menu_open = false;
         self.active = index;
@@ -913,8 +915,9 @@ impl Workspace {
             );
             return;
         }
-        self.html_generation += 1;
-        self.html_items.clear();
+        if index == self.active {
+            self.invalidate_html();
+        }
         self.tabs.remove(index);
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -1026,8 +1029,7 @@ impl Workspace {
                     this.refresh_find(window, cx);
                 }
                 if is_html {
-                    this.html_items.clear();
-                    this.html_generation += 1;
+                    this.invalidate_html();
                     if auto {
                         this.html_command("auto", window, cx);
                     }

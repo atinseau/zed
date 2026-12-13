@@ -210,9 +210,13 @@ pub(super) struct Service {
 }
 
 impl Workspace {
-    pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_html(&mut self) {
         self.html_items.clear();
         self.html_generation += 1;
+    }
+
+    pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_html();
         let language = self
             .market
             .html
@@ -301,8 +305,7 @@ impl Workspace {
                     && workspace.html_generation == origin.generation
                     && !origin.current(workspace, cx)
                 {
-                    workspace.html_items.clear();
-                    workspace.html_generation += 1;
+                    workspace.invalidate_html();
                     cx.notify();
                 }
             })
@@ -461,8 +464,7 @@ impl Workspace {
         if let Err(error) = result {
             self.message(error.to_string(), true, cx);
         }
-        self.html_generation += 1;
-        self.html_items.clear();
+        self.invalidate_html();
         cx.notify();
     }
 }
@@ -641,6 +643,7 @@ impl Workspace {
                         ensure!(*buffer.parse_status().borrow() == language::ParseStatus::Parsing);
                     }
                     check_selection(workspace, window, cx)?;
+                    workspace.open_document("notes.txt".into(), String::new(), window, cx);
                     workspace.check_folded_completion(window, cx)?;
                     workspace.open_document("unicode.html".into(), "🦀<di".into(), window, cx);
                     let editor = workspace
@@ -669,8 +672,10 @@ impl Workspace {
                         ensure!(editor.text(cx) == "🦀<di");
                         Ok::<_, anyhow::Error>(())
                     })?;
+                    workspace.open_document("background.txt".into(), String::new(), window, cx);
                     workspace.open_document("format.html".into(), SOURCE.into(), window, cx);
                     workspace.fixture_command("format", window, cx)?;
+                    ensure!(workspace.tabs[workspace.active].editor.read(cx).text(cx) == FORMATTED);
                     workspace.fixture_command("format", window, cx)?;
                     ensure!(workspace.notice.contains("déjà formaté"));
                     Ok(())
@@ -740,6 +745,7 @@ impl Workspace {
                 .contains("img")
         );
         self.fixture_command("complete", window, cx)?;
+        self.close(self.tabs.len() - 1, window, cx);
         let item = self
             .html_items
             .iter()
@@ -777,6 +783,14 @@ impl Workspace {
     ) -> Result<()> {
         self.market.service.running = true;
         self.html_command(operation, window, cx);
+        self.activate(self.active, window, cx);
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.path == "background.txt")
+        {
+            self.close(index, window, cx);
+        }
         ensure!(self.html_progress().is_some());
         ensure!(self.html_format_pending() == (operation == "format"));
         if operation == "format" {

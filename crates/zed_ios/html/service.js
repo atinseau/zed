@@ -19,21 +19,28 @@ function prefix(value) {
 const maxBytes = 2 * 1024 * 1024
 const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "))
 
-// The beautifier caches indentation strings and materializes all lines before joining.
-function withinFormatBudget(text) {
-    const scanner = service.createScanner(text)
+// Mismatched closing tags walk the parser's entire parent chain. Formatting
+// also caches indentation strings and materializes all lines before joining.
+function withinStructureBudget(text) {
+    // Match the parser's synthetic closing brackets for incomplete tags.
+    const scanner = service.createScanner(text, 0, undefined, true)
     const stack = []
     let work = text.length
-    let startTag
+    let startTag, endTag
     for (let token = scanner.scan(); token !== TokenType.EOS; token = scanner.scan()) {
-        if (token === TokenType.StartTag) {
+        if (token === TokenType.StartTagOpen) {
+            startTag = undefined
+        } else if (token === TokenType.StartTag) {
             startTag = scanner.getTokenText().toLowerCase()
-            if (!voidTags.has(startTag)) stack.push(startTag)
+        } else if (token === TokenType.StartTagClose) {
+            if (scanner.getTokenLength() && !voidTags.has(startTag)) stack.push(startTag)
+        } else if (token === TokenType.EndTagOpen) {
+            endTag = undefined
         } else if (token === TokenType.EndTag) {
-            const index = stack.lastIndexOf(scanner.getTokenText().toLowerCase())
+            endTag = scanner.getTokenText().toLowerCase()
+        } else if (token === TokenType.EndTagClose) {
+            const index = stack.lastIndexOf(endTag)
             if (index >= 0) stack.length = index
-        } else if (token === TokenType.StartTagSelfClose) {
-            if (stack.at(-1) === startTag) stack.pop()
         }
         work += 2 * stack.length + 1
         if (stack.length > 128 || work > 4 * maxBytes) return false
@@ -97,12 +104,14 @@ function diagnostic(code) {
 }
 
 function run({op,text,cursor}){
+    if (!withinStructureBudget(text)) {
+        return {error: op === "format" ? "Document trop complexe à formater" : "Document trop complexe à analyser"}
+    }
     // The formatter trims all ECMAScript whitespace, including BOM and NBSP.
     const leading = op === "format" ? text.match(/^\s*/)[0] : ""
     const preserved = /[^\t\n\f\r ]/.test(leading) ? leading : ""
     const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
-        if (!withinFormatBudget(text)) return {error: "Document trop complexe à formater"}
         const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
             tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
             contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"

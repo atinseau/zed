@@ -39,6 +39,17 @@ for (const [source, expected] of [
     })
 }
 
+test("reject repeated deep mismatches before parsing and serve the next request", () => {
+    const malformed = "<div>".repeat(129) + "</aside>".repeat(129)
+    for (const operation of ["check", "complete", "auto"]) {
+        assert.match(request(operation, malformed).error, /complexe/)
+        assert.deepEqual(request("check", "<section></section>").items, [])
+        assert.ok(request("complete", "<di").items.some(item => item.label === "div"))
+    }
+    const shallow = "<div><img/><br></div>".repeat(200)
+    assert.deepEqual(request("check", shallow).items, [])
+})
+
 test("reject excessive indentation before formatting", () => {
     const nested = "<div>".repeat(1500) + "</div>".repeat(1500)
     assert.match(request("format", nested).error, /complexe/)

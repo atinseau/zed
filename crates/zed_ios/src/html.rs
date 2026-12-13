@@ -14,12 +14,7 @@ pub(super) struct Support {
 }
 
 pub(super) fn matches(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "shtml"
-        )
-    })
+    languages::is_html(path)
 }
 
 pub(super) fn load(files: &BTreeMap<String, Vec<u8>>) -> Result<Support> {

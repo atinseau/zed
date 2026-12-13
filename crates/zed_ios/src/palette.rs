@@ -16,8 +16,10 @@ impl Workspace {
     // Use the filter entity ID as the UIKit target. Never deliver a queued
     // confirmation to a newly opened filter, or intercept IME composition.
     pub(super) fn palette_target(&self, window: &mut Window, cx: &mut App) -> u64 {
-        if matches!(self.form, Some(Form::ActionFilter | Form::QuickOpen))
-            && self.input.focus_handle(cx).is_focused(window)
+        if matches!(
+            self.form,
+            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+        ) && self.input.focus_handle(cx).is_focused(window)
             && !self.menu_open
             && !self.file_menu_open
             && self
@@ -58,6 +60,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.form, Some(Form::Symbols)) {
+            self.symbol_key(command, window, cx);
+            return;
+        }
         if matches!(self.form, Some(Form::QuickOpen)) {
             self.finder_key(command, window, cx);
             return;

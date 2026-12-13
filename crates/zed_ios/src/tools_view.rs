@@ -1069,3 +1069,123 @@ impl Workspace {
         panel.child(header).child(list)
     }
 }
+
+impl Workspace {
+    pub(super) fn symbols_panel(
+        &self,
+        panel: gpui::Div,
+        header: gpui::Div,
+        state: &symbols::Picker,
+        cx: &Cx,
+    ) -> gpui::Div {
+        let header = header
+            .pl_1()
+            .h(px(46.))
+            .child(form_field(cx.theme()).child(self.input.clone()))
+            .child(
+                button(
+                    cx,
+                    "symbols-keyboard",
+                    "keyboard",
+                    "",
+                    MUTED,
+                    |_, window, _| window.dismiss_virtual_keyboard(),
+                )
+                .size(px(44.)),
+            );
+        let mut panel = panel.child(header);
+        if state.pending {
+            return panel.child(note("Analyse des symboles…", BLUE));
+        }
+        if !state.message.is_empty() {
+            panel = panel.child(note(state.message.clone(), ORANGE))
+        }
+        if state.input.len() > 1024 {
+            return panel.child(note("Recherche trop longue", ORANGE));
+        }
+        if state.rows.is_empty() {
+            return panel.child(note("Aucun symbole trouvé", MUTED));
+        }
+        let revision = state.revision;
+        let list = gpui::uniform_list(
+            "symbols-results",
+            state.rows.len(),
+            cx.processor(move |workspace, range: std::ops::Range<usize>, _, cx| {
+                let Some(state) = workspace
+                    .symbols
+                    .as_ref()
+                    .filter(|s| s.revision == revision)
+                else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|index| {
+                        let item = state.rows.get(index)?;
+                        let result = row()
+                            .id(("symbol-row", index))
+                            .w_full()
+                            .gap_2()
+                            .px_3()
+                            .h(px(if state.project { 50. } else { 44. }))
+                            .when(index == state.selected, |el| el.bg(rgb(SELECT)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .pl(px(item.depth.min(6) as f32 * 12.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(rgb(if item.ancestor {
+                                                MUTED
+                                            } else {
+                                                TEXT
+                                            }))
+                                            .child(item.label.clone()),
+                                    )
+                                    .when(state.project, |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(MUTED))
+                                                .child(item.path.to_string()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if index == state.selected {
+                                        BLUE
+                                    } else {
+                                        MUTED
+                                    }))
+                                    .child(format!("L. {}", item.line)),
+                            )
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                workspace.pick_symbol(revision, index, window, cx)
+                            }));
+                        let controls = div().w_full().child(result);
+                        #[cfg(target_env = "sim")]
+                        let controls = if workspace.touch_test
+                            && state.project
+                            && state.selected == index
+                            && !state.input.is_empty()
+                        {
+                            workspace_smoke::locate_hit(controls)
+                        } else {
+                            controls
+                        };
+                        Some(controls)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&state.scroll)
+        .w_full()
+        .flex_1()
+        .min_h_0();
+        panel.child(list)
+    }
+}

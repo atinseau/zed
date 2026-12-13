@@ -47,6 +47,8 @@ mod search;
 #[cfg(target_env = "sim")]
 #[path = "smoke.rs"]
 mod smoke;
+#[path = "symbols.rs"]
+mod symbols;
 #[path = "view.rs"]
 mod view;
 #[cfg(target_env = "sim")]
@@ -62,7 +64,7 @@ enum Completion {
     Navigate(Box<navigation::Move>),
     Jump(finder::Position),
     Save(PendingSave),
-    Reveal(crate::project_search::Hit),
+    Reveal(project_find::Destination),
 }
 struct PendingSave {
     editor: Entity<Editor>,
@@ -159,6 +161,7 @@ enum Panel {
 #[derive(Clone)]
 enum Form {
     QuickOpen,
+    Symbols,
     GoToLine,
     ProjectFind(workspace::DeploySearch),
     ProjectReplace,
@@ -336,6 +339,7 @@ struct Workspace {
     input_events: Option<gpui::Subscription>,
     history: navigation::History,
     finder: finder::Finder,
+    symbols: Option<symbols::Picker>,
     project_find: project_find::State,
     search: Option<search::Search>,
 }
@@ -390,6 +394,7 @@ impl Workspace {
             input_events: None,
             history: Default::default(),
             finder: Default::default(),
+            symbols: None,
             project_find: Default::default(),
             search: None,
         }
@@ -440,7 +445,7 @@ impl Workspace {
             return;
         }
         self.notice.clear();
-        if matches!(self.form, Some(Form::QuickOpen)) {
+        if matches!(self.form, Some(Form::QuickOpen | Form::Symbols)) {
             self.dismiss(window, cx);
         }
         let prefill = match &form {
@@ -464,6 +469,7 @@ impl Workspace {
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
             Form::Model => "Identifiant du modèle",
+            Form::Symbols => "Chercher un symbole",
             Form::QuickOpen => "Nom ou chemin:ligne",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
             Form::ActionFilter => "Filtrer les actions",
@@ -517,6 +523,8 @@ impl Workspace {
                         EditorEvent::BufferEdited => {
                             if matches!(this.form, Some(Form::QuickOpen)) {
                                 this.filter_paths(cx);
+                            } else if matches!(this.form, Some(Form::Symbols)) {
+                                this.filter_symbols(cx);
                             } else if matches!(this.form, Some(Form::ActionFilter)) {
                                 this.palette.selected = None;
                                 this.action_scroll.scroll_to_item(0);
@@ -565,6 +573,9 @@ impl Workspace {
         {
             self.sidebar = sidebar;
             self.compact_panel = compact;
+        }
+        if let Some(state) = self.symbols.take() {
+            (self.sidebar, self.compact_panel) = state.previous;
         }
         self.form = None;
         self.input_events = None;
@@ -706,6 +717,7 @@ impl Workspace {
                 self.execute(path, operation, window, cx);
             }
             // Return reveals more results. Only a tap should run an action.
+            Form::Symbols => self.symbol_key(Command::Confirm, window, cx),
             Form::QuickOpen => self.finder_key(Command::Confirm, window, cx),
             Form::GoToLine => {
                 let target = finder::Position::parse_line(&text)?;
@@ -1636,6 +1648,8 @@ async fn install_editor_commands(
                             Command::Palette => workspace.open_palette(window, cx),
                             Command::Back => workspace.navigate_history(true, window, cx),
                             Command::Forward => workspace.navigate_history(false, window, cx),
+                            Command::Outline => workspace.open_symbols(false, window, cx),
+                            Command::ProjectSymbols => workspace.open_symbols(true, window, cx),
                             Command::QuickOpen => {
                                 workspace.open_finder(&Default::default(), window, cx)
                             }
@@ -1705,7 +1719,8 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("cmd-p", finder::ToggleFileFinder::default(), None),
                     KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
                     KeyBinding::new("cmd-n", NewFile, None),
-                    KeyBinding::new("cmd-shift-o", ShowProjects, None),
+                    KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
+                    KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
                     KeyBinding::new("cmd-shift-r", ShowServers, None),
                     KeyBinding::new("cmd-shift-p", ShowActions, None),
                 ]);

@@ -158,6 +158,13 @@ impl Workspace {
                 Form::Model => "Modèle".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
+                Form::Symbols => {
+                    if self.symbols.as_ref().is_some_and(|s| s.project) {
+                        "Symboles du projet".into()
+                    } else {
+                        "Plan du fichier".into()
+                    }
+                }
                 Form::QuickOpen => "Ouverture rapide".into(),
                 Form::GoToLine => "Aller à la ligne".into(),
                 Form::ActionFilter => "Actions".into(),
@@ -247,7 +254,7 @@ impl Workspace {
     }
     fn panel_width(&self) -> gpui::Pixels {
         px(
-            if matches!(self.form, Some(Form::QuickOpen))
+            if matches!(self.form, Some(Form::QuickOpen | Form::Symbols))
                 || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
             {
                 300.
@@ -310,7 +317,16 @@ impl Workspace {
             }
             for (name, _, caption) in self.file_commands(false) {
                 if !read_only
-                    || matches!(name, "copy-as" | "check" | "go-line" | "back" | "forward")
+                    || matches!(
+                        name,
+                        "copy-as"
+                            | "check"
+                            | "go-line"
+                            | "outline"
+                            | "project-symbols"
+                            | "back"
+                            | "forward"
+                    )
                 {
                     push(caption, PanelAction::File(name));
                 }
@@ -416,6 +432,9 @@ impl Workspace {
             .border_color(rgb(LINE))
             .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
+        if let Some(state) = &self.symbols {
+            return self.symbols_panel(panel, header, state, cx);
+        }
         if matches!(self.form, Some(Form::QuickOpen)) {
             return self.finder_panel(panel, header, cx);
         }
@@ -1106,6 +1125,16 @@ impl Workspace {
         if self.history.available(false) {
             commands.push(("forward", "arrow_right", "Position suivante"));
         }
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.language.is_some())
+        {
+            commands.push(("outline", "list_tree", "Plan du fichier…"));
+        }
+        if self.project.is_some() {
+            commands.push(("project-symbols", "code", "Symboles du projet…"));
+        }
         commands.push(("go-line", "arrow_right", "Aller à la ligne…"));
         commands.push(("copy-as", "copy", "Enregistrer sous…"));
         if !show_keys {
@@ -1129,6 +1158,8 @@ impl Workspace {
             ),
             "back" => self.navigate_history(true, window, cx),
             "forward" => self.navigate_history(false, window, cx),
+            "outline" => self.open_symbols(false, window, cx),
+            "project-symbols" => self.open_symbols(true, window, cx),
             "go-line" => self.present(Form::GoToLine, window, cx),
             "quick-open" => self.open_finder(&Default::default(), window, cx),
             "find" => self.present(Form::Find, window, cx),
@@ -1798,7 +1829,10 @@ impl Render for Workspace {
         if !rail && !top_nav && self.menu_open {
             surface = surface.child(self.navigation(None, show_panel, false, cx));
         }
-        let filtering = matches!(self.form, Some(Form::ActionFilter | Form::QuickOpen));
+        let filtering = matches!(
+            self.form,
+            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+        );
         if !closing
             && !filtering
             && let Some(form) = &self.form
@@ -1813,7 +1847,7 @@ impl Render for Workspace {
             // a background tap to change the destination of an open form.
             let browsing_actions = wide
                 && show_panel
-                && (matches!(self.form, Some(Form::QuickOpen))
+                && (matches!(self.form, Some(Form::QuickOpen | Form::Symbols))
                     || self.panel == Panel::Actions
                         && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
             center = center.relative().child(
@@ -1854,6 +1888,16 @@ impl Render for Workspace {
                     workspace.deploy_search(action.clone(), window, cx)
                 }),
             )
+            .on_action(cx.listener(
+                |workspace, _: &zed_actions::outline::ToggleOutline, window, cx| {
+                    workspace.open_symbols(false, window, cx)
+                },
+            ))
+            .on_action(cx.listener(
+                |workspace, _: &workspace::ToggleProjectSymbols, window, cx| {
+                    workspace.open_symbols(true, window, cx)
+                },
+            ))
             .on_action(
                 cx.listener(|workspace, action: &finder::ToggleFileFinder, window, cx| {
                     workspace.open_finder(action, window, cx)
@@ -1910,7 +1954,10 @@ impl Render for Workspace {
                     if workspace.form.is_some()
                         && !matches!(workspace.form, Some(Form::Close(..) | Form::Trust(..)))
                     {
-                        if matches!(workspace.form, Some(Form::ActionFilter | Form::QuickOpen)) {
+                        if matches!(
+                            workspace.form,
+                            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+                        ) {
                             if workspace.palette_target(window, cx) == 0
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
@@ -2040,6 +2087,8 @@ impl PanelAction {
             Self::File("quick-open") => "file_finder::Toggle".into(),
             Self::File("back") => "pane::GoBack".into(),
             Self::File("forward") => "pane::GoForward".into(),
+            Self::File("outline") => "outline::Toggle".into(),
+            Self::File("project-symbols") => "project_symbols::Toggle".into(),
             Self::File("go-line") => "go_to_line::Toggle".into(),
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
             Self::File("new") => "workspace::NewFile".into(),
@@ -2063,6 +2112,8 @@ impl PanelAction {
             Self::File("back") => Some("⌃−"),
             Self::File("forward") => Some("⌃⇧−"),
             Self::File("quick-open") => Some("⌘P"),
+            Self::File("outline") => Some("⇧⌘O"),
+            Self::File("project-symbols") => Some("⌘T"),
             Self::File("go-line") => Some("⌃G"),
             Self::File("undo") => Some("⌘Z"),
             Self::File("redo") => Some("⇧⌘Z"),

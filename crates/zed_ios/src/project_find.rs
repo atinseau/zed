@@ -7,6 +7,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Clone)]
+pub(super) struct Destination {
+    pub path: String,
+    pub hash: [u8; 32],
+    pub range: std::ops::Range<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub query: Query,
@@ -184,6 +191,23 @@ impl Workspace {
         else {
             return;
         };
+        self.open_destination(
+            Destination {
+                path: hit.path,
+                hash: hit.hash,
+                range: hit.range,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_destination(
+        &mut self,
+        hit: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == hit.path) {
             if index == self.active {
                 self.record_location(cx);
@@ -202,7 +226,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn reveal_hit(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reveal_hit(
+        &mut self,
+        hit: &Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };

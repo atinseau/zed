@@ -22,8 +22,18 @@ pub struct Query {
     pub ignored: bool,
 }
 
+enum SearchMode {
+    Text(Regex),
+    #[cfg(target_os = "ios")]
+    Paths,
+    #[cfg(target_os = "ios")]
+    Sources {
+        html: bool,
+    },
+}
+
 pub struct Plan {
-    pattern: Option<Regex>,
+    mode: SearchMode,
     include: Gitignore,
     exclude: Gitignore,
     pub query: Query,
@@ -54,6 +64,8 @@ pub struct Hit {
 #[derive(Default)]
 pub struct Report {
     pub paths: Vec<String>,
+    #[cfg(target_os = "ios")]
+    pub sources: Vec<(String, String)>,
     pub hits: Vec<Hit>,
     pub skipped: usize,
     pub scanned: usize,
@@ -112,7 +124,7 @@ impl Query {
             builder.add_line(None, line)?;
         }
         Ok(Plan {
-            pattern: Some(pattern),
+            mode: SearchMode::Text(pattern),
             include: include.build()?,
             exclude: exclude.build()?,
             query: self,
@@ -126,7 +138,7 @@ impl Plan {
     #[cfg(target_os = "ios")]
     pub fn file_names(ignored: bool, cancelled: Arc<AtomicBool>) -> Self {
         Self {
-            pattern: None,
+            mode: SearchMode::Paths,
             include: Gitignore::empty(),
             exclude: Gitignore::empty(),
             query: Query {
@@ -135,6 +147,14 @@ impl Plan {
             },
             buffers: Default::default(),
             cancelled,
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn symbols(html: bool, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            mode: SearchMode::Sources { html },
+            ..Self::file_names(false, cancelled)
         }
     }
 
@@ -153,17 +173,21 @@ impl Plan {
 
     fn collect(&self, path: &str, text: &str, report: &mut Report) -> Result<()> {
         report.scanned += 1;
+        let pattern = match &self.mode {
+            SearchMode::Text(pattern) => pattern,
+            #[cfg(target_os = "ios")]
+            SearchMode::Sources { .. } => {
+                report.sources.push((path.to_owned(), text.to_owned()));
+                return Ok(());
+            }
+            #[cfg(target_os = "ios")]
+            SearchMode::Paths => anyhow::bail!("Recherche par nom sans lecture de fichier"),
+        };
         let mut cursor = 0;
         let mut line = 1;
         let mut column = 1;
         let digest = std::cell::OnceCell::new();
-        for (index, captures) in self
-            .pattern
-            .as_ref()
-            .context("Motif manquant")?
-            .captures_iter(text)
-            .enumerate()
-        {
+        for (index, captures) in pattern.captures_iter(text).enumerate() {
             let found = captures.get(0).context("Correspondance absente")?;
             if self.cancelled.load(Ordering::Relaxed)
                 || report.hits.len() >= LIMIT
@@ -309,7 +333,17 @@ impl Plan {
                     folders.push((path, rules.clone()));
                     continue;
                 }
-                if self.pattern.is_none() {
+                if let SearchMode::Sources { html } = self.mode {
+                    if crate::languages::name(&path) == "Texte"
+                        && !(html && crate::languages::is_html(&path))
+                    {
+                        continue;
+                    }
+                    if report.sources.len() >= 1000 || bytes >= 16 * 1024 * 1024 {
+                        report.truncated = true;
+                        break 'scan;
+                    }
+                } else if matches!(self.mode, SearchMode::Paths) {
                     report.paths.push(path);
                     continue;
                 }

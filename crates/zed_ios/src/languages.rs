@@ -20,6 +20,15 @@ pub fn suffix(file: &str) -> &str {
     }
 }
 
+pub fn is_html(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "html" | "htm" | "shtml"
+        )
+    })
+}
+
 pub fn name(file: &str) -> &'static str {
     match suffix(file) {
         "rs" => "Rust",
@@ -56,6 +65,14 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
                     )))?;
                     Language::new(config, Some($grammar.into()))
                         .with_queries(LanguageQueries {
+                            outline: Some(
+                                include_str!(concat!(
+                                    "../../grammars/src/",
+                                    $directory,
+                                    "/outline.scm"
+                                ))
+                                .into(),
+                            ),
                             highlights: Some(
                                 include_str!(concat!(
                                     "../../grammars/src/",

@@ -46,6 +46,11 @@ pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
     ] {
         ensure!(languages::name(path) == expected, "language for {path}");
     }
+    for ext in [
+        "rs", "js", "ts", "tsx", "py", "go", "c", "json", "css", "yaml",
+    ] {
+        ensure!(languages::load(&format!("fixture.{ext}"), cx)?.is_some());
+    }
     let rust = languages::load("first.rs", cx)?.context("Rust")?;
     let other = languages::load("second.rs", cx)?.context("Rust")?;
     ensure!(std::sync::Arc::ptr_eq(&rust, &other));
@@ -1686,6 +1691,7 @@ async fn save_and_close_on_disk(
         agent_buttons(&view, cx).await?;
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
+        symbol_navigation(&view, &directory, cx).await?;
         if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
             remote_replacement(&view, cx).await?;
         }
@@ -2670,14 +2676,36 @@ async fn remote_replacement(
         );
     }
     view.update_in(cx, |workspace, window, cx| {
+        workspace.close(1, window, cx);
+        workspace.open_symbols(true, window, cx);
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text("cafetière", window, cx));
+    })?;
+    wait_symbols(view, cx, "cafetière").await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let state = workspace.symbols.as_ref().context("SSH symbols")?;
+        for (i, path) in files.iter().enumerate() {
+            ensure!(
+                state
+                    .rows
+                    .iter()
+                    .any(|r| r.path.as_ref() == path && r.line == 3 - i as u32),
+                "Missing SSH symbol {path} {}",
+                state.message
+            );
+        }
+        workspace.dismiss(window, cx);
         workspace.settings = WorkspaceSettings::default();
         workspace.open_project(previous, window, cx);
-    })?;
+        Ok(())
+    })??;
     wait_for_storage(view, cx).await?;
     view.read_with(cx, |workspace, _| -> Result<()> {
         ensure!(matches!(workspace.project, Some(Project::Local(_))) && workspace.tabs.is_empty());
         Ok(())
     })??;
+    eprintln!("ZED_IOS_SYMBOLS_SSH_OK SFTP · UTF-8 · CRLF");
     eprintln!("ZED_IOS_FINDER_SSH_OK");
     eprintln!(
         "ZED_IOS_PROJECT_REPLACE_SSH_OK open draft · closed file · regex · explicit saves · CRLF"
@@ -2937,5 +2965,207 @@ async fn quick_open(
     })??;
     std::fs::remove_dir_all(source)?;
     eprintln!("ZED_IOS_FINDER_OK UIKit · filters · history · UTF-16 · absolute · relative · range");
+    Ok(())
+}
+
+async fn wait_symbols(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+    query: &str,
+) -> Result<()> {
+    for _ in 0..1800 {
+        if view.read_with(cx, |w, _| {
+            w.symbols
+                .as_ref()
+                .is_some_and(|s| !s.pending && (s.input == query || !s.message.is_empty()))
+        })? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Timeout resolving symbols")
+}
+
+async fn symbol_navigation(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let source = directory.join("src");
+    std::fs::create_dir_all(&source)?;
+    let base = "// 🦀 Démonstration\npub struct Cache;\n";
+    let draft =
+        "\nimpl Cache {\n    fn charger(&self) {}\n    fn vider(&self) {}\n}\n\nfn main() {}\n";
+    let python = "# 🌍\nclass Client:\n    def request_sync(self):\n        pass\n";
+    std::fs::write(source.join("cache.rs"), base)?;
+    std::fs::write(source.join("client.py"), python)?;
+    std::fs::write(source.join("ignored.py"), python)?;
+    std::fs::write(source.join(".ignore"), "ignored.py\n")?;
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        ensure!(w.tabs.is_empty());
+        w.open_document("src/cache.rs".into(), base.into(), window, cx);
+        let editor = w.tabs[0].editor.clone();
+        editor.update(cx, |editor, cx| {
+            let end = base.encode_utf16().count();
+            editor.set_selected_text_range(end..end, window, cx);
+            editor.replace_text_in_range(None, draft, window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok((editor, EditorCommands::for_window(window).context("UIKit")?))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Outline)?;
+    wait_symbols(view, cx, "").await?;
+    let filter = view.read_with(cx, |w, _| -> Result<_> {
+        let s = w.symbols.as_ref().context("Plan")?;
+        ensure!(
+            s.rows.len() == 5
+                && s.rows[2].line == 5
+                && s.rows[2].depth == 1
+                && s.rows[2].label.contains("charger"),
+            "Plan {:?} {}",
+            s.rows.iter().map(|r| &r.label).collect::<Vec<_>>(),
+            s.message
+        );
+        Ok(w.input.entity_id())
+    })??;
+    wait_responder(&commands, filter, false, cx).await?;
+    if std::env::var_os("ZED_IOS_SYMBOLS_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_SYMBOLS_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| {
+        w.input
+            .update(cx, |field, cx| field.set_text("Cache chrg", window, cx))
+    })?;
+    wait_symbols(view, cx, "Cache chrg").await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let s = w.symbols.as_ref().context("Plan filtré")?;
+        ensure!(
+            s.rows.len() == 2 && s.rows[0].ancestor && s.selected == 1,
+            "Filtre {:?}",
+            s.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        Ok(())
+    })??;
+    commands.send(Command::Confirm)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let pos = editor
+            .update(cx, |editor, cx| {
+                editor.selected_text_range(false, window, cx)
+            })
+            .context("Sélection")?
+            .range;
+        let content = editor.read(cx).text(cx);
+        let (prefix, _) = content.split_once("fn charger").context("Rust method")?;
+        let target = prefix.encode_utf16().count();
+        ensure!(
+            w.form.is_none() && w.tabs[0].dirty && pos == (target..target),
+            "Plan {pos:?} target {target} {content:?} {}",
+            w.notice
+        );
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    SEARCH_HIT.set(None);
+    commands.send(Command::ProjectSymbols)?;
+    wait_symbols(view, cx, "").await?;
+    let filter = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let s = w.symbols.as_ref().context("Index")?;
+        ensure!(
+            s.project
+                && s.rows
+                    .iter()
+                    .any(|r| r.path.as_ref() == "src/cache.rs" && r.label.contains("charger")),
+            "Missing draft {}",
+            s.message
+        );
+        w.input
+            .update(cx, |field, cx| field.set_text("reqsync", window, cx));
+        Ok(w.input.entity_id())
+    })??;
+    wait_symbols(view, cx, "reqsync").await?;
+    wait_responder(&commands, filter, false, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let s = w.symbols.as_ref().context("Symboles")?;
+        ensure!(
+            s.rows.len() == 2
+                && s.rows[s.selected].path.as_ref() == "src/client.py"
+                && s.rows[s.selected].line == 3,
+            "Symboles {:?}",
+            s.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        Ok(())
+    })??;
+    for _ in 0..200 {
+        if SEARCH_HIT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let position = SEARCH_HIT
+        .get()
+        .context("Missing selected project symbol")?;
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let tab = w.tabs.get(w.active).context("Destination")?;
+        ensure!(tab.path == "src/client.py" && w.tabs.len() == 2);
+        let pos = tab
+            .editor
+            .update(cx, |editor, cx| {
+                editor.selected_text_range(false, window, cx)
+            })
+            .context("Sélection Python")?
+            .range;
+        let target = "# 🌍\nclass Client:\n    ".encode_utf16().count();
+        ensure!(pos == (target..target), "Python {pos:?} expected {target}");
+        w.close(w.active, window, cx);
+        w.open_symbols(true, window, cx);
+        w.input
+            .update(cx, |field, cx| field.set_text("reqsync", window, cx));
+        Ok(())
+    })??;
+    wait_symbols(view, cx, "reqsync").await?;
+    std::fs::write(source.join("client.py"), "# modifié\n")?;
+    view.update_in(cx, |w, window, cx| {
+        w.symbol_key(Command::Confirm, window, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.error && w.notice.contains("périmé"),
+            "Stale result accepted: {}",
+            w.notice
+        );
+        w.close(w.active, window, cx);
+        w.close(0, window, cx);
+        w.discard(window, cx);
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    ensure!(std::fs::read_to_string(source.join("cache.rs"))? == base);
+    for file in ["cache.rs", "client.py", "ignored.py", ".ignore"] {
+        std::fs::remove_file(source.join(file))?
+    }
+    eprintln!(
+        "ZED_IOS_SYMBOLS_OK UIKit · touch · Rust draft · ancestor · Python · ignored · stale"
+    );
     Ok(())
 }

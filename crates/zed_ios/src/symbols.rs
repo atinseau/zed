@@ -1,0 +1,394 @@
+use super::*;
+use crate::project_search::{Plan, hash};
+use editor::ToOffset;
+use language::{Outline, OutlineItem};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+const MAX_SYMBOLS: usize = 12_000;
+
+struct Location {
+    path: Arc<str>,
+    hash: [u8; 32],
+    line: u32,
+}
+
+#[derive(Default)]
+struct Builder {
+    items: Vec<OutlineItem<usize>>,
+    locations: Vec<Location>,
+    partial: bool,
+    label_bytes: usize,
+}
+
+impl Builder {
+    fn append(&mut self, path: String, snapshot: language::BufferSnapshot) {
+        let path: Arc<str> = path.into();
+        let digest = hash(&snapshot.text());
+        let items = snapshot.outline_items_as_offsets_containing(0..snapshot.len(), true, None);
+        for item in items {
+            // Outline constructs a full ancestor path for each candidate.
+            self.label_bytes += item.text.len();
+            if self.items.len() >= MAX_SYMBOLS || self.label_bytes > 512 * 1024 {
+                self.partial = true;
+                break;
+            }
+            if item.depth > 32 || item.text.len() > 1024 {
+                self.partial = true;
+                continue;
+            }
+            self.locations.push(Location {
+                path: path.clone(),
+                hash: digest,
+                line: snapshot.offset_to_point(item.range.start).row + 1,
+            });
+            self.items.push(item);
+        }
+    }
+
+    fn finish(self) -> Index {
+        Index {
+            outline: Outline::new(self.items),
+            locations: self.locations,
+            partial: self.partial,
+        }
+    }
+}
+struct Index {
+    outline: Outline<usize>,
+    locations: Vec<Location>,
+    partial: bool,
+}
+
+pub(super) struct Row {
+    pub label: SharedString,
+    pub path: Arc<str>,
+    pub depth: usize,
+    pub line: u32,
+    pub ancestor: bool,
+    id: usize,
+}
+
+pub(super) struct Picker {
+    pub previous: (bool, bool),
+    pub project: bool,
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    pub pending: bool,
+    pub message: String,
+    pub scroll: gpui::UniformListScrollHandle,
+    pub revision: usize,
+    pub input: String,
+    cancelled: Arc<AtomicBool>,
+    index: Option<Arc<Index>>,
+    cursor: Option<usize>,
+}
+
+impl Drop for Picker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Workspace {
+    pub(super) fn open_symbols(
+        &mut self,
+        project_scope: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.form, Some(Form::Symbols)) {
+            self.dismiss(window, cx);
+            return;
+        }
+        if self.busy || self.form.is_some() {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cursor = None;
+        let job = if project_scope {
+            if matches!(project, Project::Server(_))
+                && let Err(error) = self
+                    .settings
+                    .require_readable()
+                    .and_then(|_| self.profiles.require_key_ready())
+            {
+                self.message(error.to_string(), true, cx);
+                return;
+            }
+            let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
+            let html = self.market.html.as_ref().map(|s| s.language.clone());
+            let mut plan = Plan::symbols(html.is_some(), cancelled.clone());
+            plan.buffers = self
+                .tabs
+                .iter()
+                .map(|t| (t.path.clone(), t.editor.read(cx).text(cx)))
+                .collect();
+            let load = cx.background_spawn(async move {
+                let pin = match (&project, settings) {
+                    (Project::Server(remote), Some(settings)) => storage::pin(remote, &settings),
+                    _ => None,
+                };
+                let Reply::Matches(mut result) =
+                    storage::perform(&project, "", &Operation::Search(Arc::new(plan)), pin)?
+                else {
+                    anyhow::bail!("Connexion non vérifiée")
+                };
+                result.sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                anyhow::Ok(result)
+            });
+            let stop = cancelled.clone();
+            cx.spawn(async move |view, cx| {
+                let report = load.await?;
+                let mut builder = Builder {
+                    partial: report.truncated || report.skipped > 0,
+                    ..Default::default()
+                };
+                let executor = cx.background_executor().clone();
+                for (path, text) in report.sources {
+                    ensure!(!stop.load(Ordering::Relaxed), "Analyse annulée");
+                    if builder.items.len() >= MAX_SYMBOLS || builder.label_bytes > 512 * 1024 {
+                        builder.partial = true;
+                        break;
+                    }
+                    let lang = html.clone();
+                    let prepared = executor
+                        .spawn(async move {
+                            let lang = if languages::is_html(&path) {
+                                lang
+                            } else {
+                                languages::prepare(&path)?
+                            };
+                            anyhow::Ok((path, language::Rope::from(text.as_str()), lang))
+                        })
+                        .await;
+                    let Ok((path, text, Some(lang))) = prepared else {
+                        builder.partial = true;
+                        continue;
+                    };
+                    let task = view.update(cx, |_, cx| {
+                        Buffer::build_snapshot(text, Some(lang), None, None, cx)
+                    })?;
+                    builder = executor
+                        .spawn(async move {
+                            builder.append(path, task.await);
+                            builder
+                        })
+                        .await;
+                }
+                Ok(executor.spawn(async move { builder.finish() }).await)
+            })
+        } else {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            if tab.language.is_none() {
+                self.message("Aucun plan pour ce langage", false, cx);
+                return;
+            }
+            let editor = tab.editor.read(cx);
+            cursor = Some(
+                editor
+                    .selections
+                    .newest_anchor()
+                    .head()
+                    .to_offset(&editor.buffer().read(cx).read(cx))
+                    .0,
+            );
+            let buffer = tab.buffer.clone();
+            let ready = buffer.read(cx).parsing_idle();
+            let path = tab.path.clone();
+            let stop = cancelled.clone();
+            cx.spawn(async move |_, cx| {
+                ready.await;
+                ensure!(!stop.load(Ordering::Relaxed), "Analyse annulée");
+                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+                Ok(cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut builder = Builder::default();
+                        builder.append(path, snapshot);
+                        builder.finish()
+                    })
+                    .await)
+            })
+        };
+        self.symbols = Some(Picker {
+            previous: (self.sidebar, self.compact_panel),
+            project: project_scope,
+            rows: Vec::new(),
+            input: String::new(),
+            selected: 0,
+            pending: true,
+            message: String::new(),
+            index: None,
+            revision: 0,
+            scroll: gpui::UniformListScrollHandle::new(),
+            cursor,
+            cancelled: cancelled.clone(),
+        });
+        self.sidebar = true;
+        self.compact_panel = true;
+        self.present(Form::Symbols, window, cx);
+        cx.spawn(async move |view, cx| {
+            let result: Result<Index> = job.await;
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = view.update(cx, |workspace, cx| {
+                let Some(state) = workspace.symbols.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(index) => {
+                        if index.partial {
+                            state.message =
+                                "Analyse partielle · Certains symboles sont exclus".into();
+                        }
+                        state.index = Some(Arc::new(index));
+                        workspace.filter_symbols(cx);
+                    }
+                    Err(error) => {
+                        state.pending = false;
+                        state.message = error.to_string();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn filter_symbols(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.symbols.as_mut() else {
+            return;
+        };
+        let Some(index) = state.index.clone() else {
+            return;
+        };
+        state.revision = state.revision.wrapping_add(1);
+        let revision = state.revision;
+        let cancelled = state.cancelled.clone();
+        let cursor = state.cursor;
+        state.rows.clear();
+        state.input = self.input.read(cx).text(cx);
+        let query = state.input.clone();
+        state.pending = true;
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        let job = cx.background_spawn(async move {
+            let mut rows = Vec::new();
+            let mut selected = 0;
+            let mut add = |id: usize, ancestor: bool| {
+                let item = &index.outline.items[id];
+                let loc = &index.locations[id];
+                rows.push(Row {
+                    id,
+                    label: item.text.clone(),
+                    path: loc.path.clone(),
+                    depth: item.depth,
+                    line: loc.line,
+                    ancestor,
+                });
+            };
+            if query.trim().is_empty() {
+                for (id, item) in index.outline.items.iter().enumerate() {
+                    if cursor.is_some_and(|offset| item.range.contains(&offset)) {
+                        selected = id
+                    }
+                    add(id, false);
+                }
+            } else if query.len() <= 1024 {
+                let matches = index.outline.search(query.trim(), executor).await;
+                let mut best = None;
+                for (i, entry) in matches.iter().enumerate() {
+                    if let Some(m) = entry.as_match()
+                        && best.is_none_or(|score| m.score > score)
+                    {
+                        best = Some(m.score);
+                        selected = i;
+                    }
+                    add(entry.candidate_id(), entry.as_match().is_none());
+                }
+            }
+            (rows, selected)
+        });
+        cx.spawn(async move |view, cx| {
+            let (rows, selected) = job.await;
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = view.update(cx, |w, cx| {
+                let Some(state) = w.symbols.as_mut().filter(|s| s.revision == revision) else {
+                    return;
+                };
+                state.rows = rows;
+                state.selected = selected;
+
+                state.pending = false;
+                state
+                    .scroll
+                    .scroll_to_item(selected, gpui::ScrollStrategy::Nearest);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn symbol_key(&mut self, key: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if key == Command::Dismiss {
+            self.dismiss(window, cx);
+            return;
+        }
+        let Some(state) = self.symbols.as_mut() else {
+            return;
+        };
+        let count = state.rows.len();
+        if count == 0 || state.input != self.input.read(cx).text(cx) {
+            return;
+        }
+        match key {
+            Command::Previous => state.selected = (state.selected + count - 1) % count,
+            Command::Next => state.selected = (state.selected + 1) % count,
+            Command::Confirm => {
+                let (revision, i) = (state.revision, state.selected);
+                self.pick_symbol(revision, i, window, cx);
+                return;
+            }
+            _ => return,
+        }
+        state
+            .scroll
+            .scroll_to_item(state.selected, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(super) fn pick_symbol(
+        &mut self,
+        revision: usize,
+        i: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.symbols else { return };
+        if self.busy || revision != state.revision || state.input != self.input.read(cx).text(cx) {
+            return;
+        }
+        let (Some(row), Some(index)) = (state.rows.get(i), &state.index) else {
+            return;
+        };
+        let start = index.outline.items[row.id].range.start;
+        let dest = project_find::Destination {
+            path: row.path.to_string(),
+            hash: index.locations[row.id].hash,
+            range: start..start,
+        };
+        self.dismiss(window, cx);
+        self.open_destination(dest, window, cx);
+    }
+}

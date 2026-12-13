@@ -354,11 +354,16 @@ impl Workspace {
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
-        if matches!(self.form, Some(Form::Trust(..) | Form::Close(..))) {
+        if self.form.is_some() {
             return;
         }
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get(self.active)
+            && (self.wide_layout(window) || !self.compact_panel)
+        {
             window.focus(&tab.editor.focus_handle(cx), cx);
+        } else {
+            // Keyboard dismissal is deferred. Invalidate the last painted UIKit handler now.
+            window.blur(cx);
         }
     }
     fn message(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -783,6 +788,9 @@ impl Workspace {
                         this.panel = Panel::Files;
                         this.sidebar = true;
                         this.compact_panel = true;
+                        if !this.wide_layout(window) {
+                            this.focus(window, cx);
+                        }
                         this.remember(cx);
                     }
                     Ok(Reply::Document(text, parent, read_only)) => this.open_file(
@@ -1200,8 +1208,9 @@ impl Workspace {
     }
 
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        let wide = self.wide_layout(window);
         let browsing_actions =
-            panel == Panel::Actions && Self::wide(window) && matches!(self.form, Some(Form::Find));
+            panel == Panel::Actions && wide && matches!(self.form, Some(Form::Find));
         if self.form.is_some() && !browsing_actions {
             self.suspend_find();
             self.dismiss(window, cx);
@@ -1212,14 +1221,15 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         let same = self.panel == panel;
-        if Self::wide(window) {
+        if wide {
             self.sidebar = !same || !self.sidebar;
         } else {
             self.compact_panel = !same || !self.compact_panel;
+            self.focus(window, cx);
         }
         self.panel = panel;
         if panel == Panel::Servers
-            && (if Self::wide(window) {
+            && (if wide {
                 self.sidebar
             } else {
                 self.compact_panel

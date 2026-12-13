@@ -23,7 +23,7 @@ pub(crate) struct EditorState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TabularFormat {
+pub enum TabularFormat {
     Csv,
     Tsv,
     Psv,
@@ -45,7 +45,7 @@ impl TabularFormat {
         Self::from_extension(editor_file_extension(editor, cx)?)
     }
 
-    pub(crate) fn from_extension(ext: &str) -> Option<Self> {
+    pub fn from_extension(ext: &str) -> Option<Self> {
         TABULAR_FORMATS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(ext))
@@ -60,7 +60,7 @@ impl TabularFormat {
             Self::Ssv => ';',
             Self::JsonLines => return from_json_lines(buffer_snapshot),
         };
-        Ok(from_buffer_with_delimiter(buffer_snapshot, delimiter))
+        from_buffer_with_delimiter(buffer_snapshot, delimiter)
     }
 }
 
@@ -111,7 +111,7 @@ impl TabularDataPreviewPane {
                 }
             }
 
-            let (buffer_snapshot, format) = view.update(cx, |_, cx| {
+            let (buffer_snapshot, format) = view.update(cx, |view, cx| {
                 let buffer_ref = editor
                     .read(cx)
                     .buffer()
@@ -121,8 +121,9 @@ impl TabularDataPreviewPane {
 
                 let extension = editor_file_extension(&editor, cx);
 
-                let format = extension
-                    .and_then(TabularFormat::from_extension)
+                let format = view
+                    .format
+                    .or_else(|| extension.and_then(TabularFormat::from_extension))
                     .unwrap_or_else(|| {
                         log::warn!(
                             "unrecognized tabular data extension {extension:?}, defaulting to CSV"
@@ -179,6 +180,24 @@ impl TabularDataPreviewPane {
     }
 }
 
+// JSON lines can be sparse, and an irregular delimited row can be very wide.
+// Account for the rectangular grid before expanding missing cells.
+fn check_mobile_shape(rows: usize, columns: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        columns <= 256 && rows.saturating_mul(columns.max(1)) <= 150_000,
+        "Aperçu limité à 256 colonnes et 150 000 cellules"
+    );
+    Ok(())
+}
+
+#[test]
+fn mobile_bounds_include_virtual_cells() {
+    assert!(check_mobile_shape(1500, 100).is_ok());
+    assert!(check_mobile_shape(1501, 100).is_err());
+    assert!(check_mobile_shape(1, 257).is_err());
+    assert!(check_mobile_shape(200_000, 0).is_err());
+}
+
 fn from_json_lines(buffer_snapshot: &BufferSnapshot) -> anyhow::Result<TableLikeContent> {
     let text = buffer_snapshot.text();
     let mut records = Vec::new();
@@ -198,6 +217,9 @@ fn from_json_lines(buffer_snapshot: &BufferSnapshot) -> anyhow::Result<TableLike
                 )
             })?;
         columns.extend(record.keys().cloned());
+        if cfg!(target_os = "ios") {
+            check_mobile_shape(records.len() + 1, columns.len())?;
+        }
         records.push(record);
         line_numbers.push(LineNumber::Line(line_index + 1));
     }
@@ -274,25 +296,37 @@ fn compact_json(raw: &str) -> String {
 pub fn from_buffer_with_delimiter(
     buffer_snapshot: &BufferSnapshot,
     delimiter: char,
-) -> TableLikeContent {
+) -> anyhow::Result<TableLikeContent> {
     let text = buffer_snapshot.text();
+    if cfg!(target_os = "ios") {
+        anyhow::ensure!(
+            text.chars()
+                .filter(|&c| c == delimiter || c == '\n')
+                .count()
+                <= 300_000,
+            "Trop de séparateurs pour un aperçu"
+        );
+    }
 
     if text.trim().is_empty() {
-        return TableLikeContent::default();
+        return Ok(TableLikeContent::default());
     }
 
     let (parsed_cells_with_positions, line_numbers) =
         parse_delimited_text_with_positions(&text, delimiter);
     if parsed_cells_with_positions.is_empty() {
-        return TableLikeContent::default();
+        return Ok(TableLikeContent::default());
     }
     let raw_headers = parsed_cells_with_positions[0].clone();
 
     // Calculating the longest row, as the data might have fewer headers than max row width
     let Some(max_number_of_cols) = parsed_cells_with_positions.iter().map(|r| r.len()).max() else {
-        return TableLikeContent::default();
+        return Ok(TableLikeContent::default());
     };
 
+    if cfg!(target_os = "ios") {
+        check_mobile_shape(parsed_cells_with_positions.len(), max_number_of_cols)?;
+    }
     // Convert to TableCell objects with buffer positions
     let headers = create_table_row(&buffer_snapshot, max_number_of_cols, raw_headers);
 
@@ -304,12 +338,12 @@ pub fn from_buffer_with_delimiter(
 
     let row_line_numbers = line_numbers.into_iter().skip(1).collect();
 
-    TableLikeContent {
+    Ok(TableLikeContent {
         headers,
         rows,
         line_numbers: row_line_numbers,
         number_of_cols: max_number_of_cols,
-    }
+    })
 }
 
 /// Parse delimited text and track byte positions for each cell
@@ -927,6 +961,6 @@ impl TableLikeContent {
         let buffer_id = BufferId::new(1).unwrap();
         let buffer = Buffer::new(ReplicaId::LOCAL, buffer_id, text);
         let snapshot = buffer.snapshot();
-        from_buffer_with_delimiter(&snapshot, ',')
+        from_buffer_with_delimiter(&snapshot, ',').unwrap()
     }
 }

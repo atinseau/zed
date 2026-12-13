@@ -41,6 +41,7 @@ editor.workspace = true
 git.workspace = true
 chrono.workspace = true
 gpui.workspace = true
+resvg = {version = "0.49", default-features = false, features = ["text"]}
 image.workspace = true
 image_viewer.workspace = true
 gpui_platform.workspace = true
@@ -49,6 +50,8 @@ language.workspace = true
 lsp.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true
+svg_preview.workspace = true
+tabular_data_preview.workspace = true
 tree-sitter-md.workspace = true
 project.workspace = true
 serde_json_lenient.workspace = true
@@ -79,6 +82,7 @@ zed_actions.workspace = true
 
 [dev-dependencies]
 image.workspace = true
+resvg = {version = "0.49", default-features = false, features = ["text"]}
 util.workspace = true
 
 [build-dependencies]

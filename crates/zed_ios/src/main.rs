@@ -26,6 +26,8 @@ mod ssh;
 mod storage;
 #[cfg(any(target_os = "ios", test))]
 mod thread_store;
+#[cfg(any(target_os = "ios", test))]
+mod vector;
 
 #[cfg(target_os = "ios")]
 fn main() -> anyhow::Result<()> {

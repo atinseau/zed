@@ -38,9 +38,20 @@ impl TableView {
         vertical_alignment: VerticalAlignment,
         cx: &Context<TableView>,
     ) -> AnyElement {
-        create_table_cell(display_cell_id, cell_content, vertical_alignment, cx)
-            // Mouse events handlers will be here
-            .into_any_element()
+        let cell = create_table_cell(display_cell_id, cell_content, vertical_alignment, cx);
+        #[cfg(target_os = "ios")]
+        let cell = cell.on_click(cx.listener(move |table, _, window, cx| {
+            if !table.is_loading
+                && let Some(row) = table.engine.d2d_mapping().get_data_row(display_cell_id.row)
+            {
+                let cell = crate::types::DataCellId::new(row, display_cell_id.col);
+                table.selection = Some(crate::CellSelection::single_cell(cell));
+                window.focus(&table.focus_handle, cx);
+                window.dismiss_virtual_keyboard();
+                cx.notify();
+            }
+        }));
+        cell.into_any_element()
     }
 }
 

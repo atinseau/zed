@@ -1,4 +1,6 @@
 use super::*;
+#[path = "embedded_preview.rs"]
+pub(in crate::ios) mod embedded;
 use editor::{MultiBufferOffset, SelectionEffects, ToOffset};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use markdown_preview as action;
@@ -15,6 +17,7 @@ pub(in crate::ios) enum Mode {
 pub(in crate::ios) struct State {
     registry: OnceCell<Arc<language::LanguageRegistry>>,
     pub(in crate::ios) view: Option<Preview>,
+    pub(in crate::ios) embedded: Option<embedded::Embedded>,
 }
 
 pub(in crate::ios) struct Preview {
@@ -43,8 +46,21 @@ impl State {
             .as_ref()
             .filter(|v| v.id == tab.editor.entity_id() && v.mode == Mode::Single)
             .map(|v| &v.focus)
+            .or_else(|| {
+                self.embedded
+                    .as_ref()
+                    .filter(|v| v.id == tab.editor.entity_id() && v.mode == Mode::Single)
+                    .map(|v| &v.focus)
+            })
     }
     pub(in crate::ios) fn hide_single(&mut self) {
+        if self
+            .embedded
+            .as_ref()
+            .is_some_and(|v| v.mode == Mode::Single)
+        {
+            self.embedded = None;
+        }
         if self.view.as_ref().is_some_and(|v| v.mode == Mode::Single) {
             self.view = None;
         }
@@ -116,6 +132,7 @@ impl Workspace {
                 m.request_autoscroll_to_source_index(cursor, cx);
             }
         });
+        self.preview.embedded = None;
         self.preview.view = Some(Preview {
             id,
             markdown,
@@ -161,7 +178,8 @@ impl Workspace {
             self.preview.view = None;
         }
     }
-    fn close_preview(&mut self, window: &mut Window, cx: &mut Cx) {
+    pub(in crate::ios) fn close_preview(&mut self, window: &mut Window, cx: &mut Cx) {
+        self.preview.embedded = None;
         self.preview.view = None;
         self.focus(window, cx);
         cx.notify();
@@ -536,54 +554,31 @@ impl Workspace {
             )
     }
 
-    pub(super) fn markdown_field(&self, field: gpui::Div, window: &Window, cx: &Cx) -> gpui::Div {
-        let Some(view) = self.current_preview() else {
+    pub(super) fn preview_field(&self, field: gpui::Div, window: &Window, cx: &Cx) -> gpui::Div {
+        let (id, mode, focus, viewport, panel) = if let Some(view) = self.current_preview() {
+            (
+                view.id,
+                view.mode,
+                &view.focus,
+                view.viewport,
+                self.markdown_panel(view, window, cx),
+            )
+        } else if let Some(view) = self.current_embedded() {
+            (
+                view.id,
+                view.mode,
+                &view.focus,
+                view.viewport,
+                view.panel(cx),
+            )
+        } else {
             return self.pane_field(field, cx);
         };
         let owner = cx.weak_entity();
-        let token = view.markdown.entity_id();
-        let frame = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .on_children_prepainted(move |bounds, _, cx| {
-                let Some(size) = bounds.first().map(|b| b.size) else {
-                    return;
-                };
-                let _ = owner.update(cx, |w, cx| {
-                    if let Some(view) = &mut w.preview.view
-                        && view.markdown.entity_id() == token
-                        && view.viewport != size
-                    {
-                        view.viewport = size;
-                        cx.notify();
-                    }
-                });
-            });
-        frame.child(
+        let content = if mode == Mode::Single {
+            panel
+        } else if let Some(across) = split_axis(viewport) {
             div()
-                .flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(self.preview_content(field, view, window, cx)),
-        )
-    }
-    fn preview_content(
-        &self,
-        field: gpui::Div,
-        view: &Preview,
-        window: &Window,
-        cx: &Cx,
-    ) -> gpui::Div {
-        let axis = split_axis(view.viewport);
-        if view.mode == Mode::Single {
-            return self.markdown_panel(view, window, cx);
-        }
-        if let Some(across) = axis {
-            return div()
                 .flex()
                 .flex_1()
                 .min_h_0()
@@ -593,11 +588,11 @@ impl Workspace {
                 .bg(rgb(LINE))
                 .when(!across, |d| d.flex_col())
                 .child(field)
-                .child(self.markdown_panel(view, window, cx));
-        }
-        if view.focus.is_focused(window) {
-            self.markdown_panel(view, window, cx)
+                .child(panel)
+        } else if focus.is_focused(window) {
+            panel
         } else {
+            let target = focus.clone();
             div()
                 .relative()
                 .flex()
@@ -613,16 +608,43 @@ impl Workspace {
                         .bg(rgb(PANEL))
                         .rounded_md()
                         .child(
-                            button(cx, "md-show", "eye", "", BLUE, |w, window, cx| {
-                                if let Some(v) = w.current_preview() {
-                                    window.focus(&v.focus, cx);
-                                    window.dismiss_virtual_keyboard();
-                                    cx.notify();
-                                }
+                            button(cx, "preview-show", "eye", "", BLUE, move |_, window, cx| {
+                                window.focus(&target, cx);
+                                window.dismiss_virtual_keyboard();
+                                cx.notify();
                             })
                             .size(px(44.)),
                         ),
                 )
-        }
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_children_prepainted(move |children, window, _| {
+                let Some(size) = children.first().map(|b| b.size) else {
+                    return;
+                };
+                if size != viewport {
+                    let owner = owner.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = owner.update(cx, |w, cx| {
+                            if let Some(v) = w.preview.view.as_mut().filter(|v| v.id == id) {
+                                v.viewport = size;
+                            } else if let Some(v) =
+                                w.preview.embedded.as_mut().filter(|v| v.id == id)
+                            {
+                                v.viewport = size;
+                            } else {
+                                return;
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .child(div().flex().size_full().min_w_0().min_h_0().child(content))
     }
 }

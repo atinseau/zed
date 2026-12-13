@@ -7,6 +7,7 @@ use ui::{SharedString, prelude::*};
 use workspace::{Item, Pane, Workspace};
 
 use crate::parser::EditorState;
+pub use crate::parser::TabularFormat;
 
 pub use crate::table_view::{CellSelection, PerformanceMetrics, TableView};
 
@@ -66,6 +67,7 @@ pub struct TabularDataPreviewPane {
     /// The reusable tabular viewer this adapter drives.
     pub(crate) table: Entity<TableView>,
     active_editor_state: EditorState,
+    format: Option<TabularFormat>,
     pub(crate) parsing_task: Option<Task<anyhow::Result<()>>>,
     pub(crate) is_parsing: bool,
     pub(crate) parse_error: Option<SharedString>,
@@ -160,6 +162,16 @@ impl TabularDataPreviewPane {
     }
 
     fn new(editor: &Entity<Editor>, window: &Window, cx: &mut Context<Workspace>) -> Entity<Self> {
+        Self::for_editor(editor, None, window, cx)
+    }
+
+    /// An embedded editor without a project file can supply its document format explicitly.
+    pub fn for_editor(
+        editor: &Entity<Editor>,
+        format: Option<TabularFormat>,
+        window: &Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
         cx.new(|cx| {
             let subscription = cx.subscribe(
                 editor,
@@ -177,6 +189,7 @@ impl TabularDataPreviewPane {
             let table_subscription = cx.observe(&table, |_, _, cx| cx.notify());
 
             let mut view = TabularDataPreviewPane {
+                format,
                 active_editor_state: EditorState {
                     editor: editor.clone(),
                     _subscription: subscription,
@@ -192,6 +205,18 @@ impl TabularDataPreviewPane {
             view.parse_from_active_editor(false, cx);
             view
         })
+    }
+
+    pub fn table(&self) -> &Entity<TableView> {
+        &self.table
+    }
+
+    pub fn parse_error(&self) -> Option<&str> {
+        self.parse_error.as_deref()
+    }
+
+    pub fn is_parsing(&self) -> bool {
+        self.is_parsing
     }
 
     pub(crate) fn editor_state(&self) -> &EditorState {
@@ -223,6 +248,8 @@ impl Render for TabularDataPreviewPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(match &self.parse_error {
             Some(error) => div()
+                .track_focus(&self.focus_handle(cx))
+                .key_context("TableView")
                 .size_full()
                 .flex()
                 .items_center()

@@ -109,7 +109,18 @@ fn file_icon(name: &str) -> gpui::Svg {
         "rs" => icon("file_rust", ORANGE),
         "toml" => icon("file_toml", 0xd98b94),
         "md" => icon("file_markdown", BLUE),
-        _ if picture::supported(name) => icon("image", BLUE),
+        _ if matches!(
+            preview::embedded::Kind::for_path(name),
+            Some(preview::embedded::Kind::Grid(_))
+        ) =>
+        {
+            icon("table", BLUE)
+        }
+        _ if preview::embedded::Kind::for_path(name) == Some(preview::embedded::Kind::Svg)
+            || picture::supported(name) =>
+        {
+            icon("image", BLUE)
+        }
         _ if matches!(
             languages::name(name),
             "JavaScript" | "TypeScript" | "TSX" | "JSON" | "Python" | "YAML"
@@ -374,6 +385,8 @@ impl Workspace {
             for (name, _, caption) in self.file_commands(false, false, cx) {
                 if !read_only
                     || name.starts_with("md-")
+                    || name.starts_with("svg-")
+                    || name.starts_with("grid-")
                     || name.contains("::")
                     || name == "axis"
                     || Method::from_command(name).is_some()
@@ -1660,13 +1673,19 @@ impl Workspace {
         };
         content
             .child(
-                self.markdown_field(
+                self.preview_field(
                     field
                         .flex()
                         .min_w_0()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
+                        .when(self.markdown_active(), |field| {
+                            field.key_context("DuoMarkdown")
+                        })
+                        .when_some(self.embedded_kind(), |field, kind| {
+                            field.key_context(kind.context())
+                        })
                         .capture_any_mouse_down(request_keyboard)
                         .child(active.editor.clone()),
                     window,
@@ -1701,6 +1720,18 @@ impl Workspace {
         cx: &App,
     ) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut commands = Vec::new();
+        match self.embedded_kind() {
+            Some(preview::embedded::Kind::Svg) => commands.extend([
+                ("svg-view", "eye", "Aperçu SVG"),
+                ("svg-side", "split", "Aperçu à côté"),
+                ("svg-follow", "image", "Suivre les SVG"),
+            ]),
+            Some(_) => commands.extend([
+                ("grid-view", "table", "Aperçu du tableau"),
+                ("grid-side", "split", "Aperçu à côté"),
+            ]),
+            None => {}
+        }
         if self.markdown_active() {
             commands.extend([
                 ("md-view", "eye", "Aperçu Markdown"),
@@ -1907,6 +1938,11 @@ impl Workspace {
             return;
         }
         match command {
+            "svg-view" => self.open_embedded(true, preview::Mode::Single, window, cx),
+            "svg-side" => self.open_embedded(true, preview::Mode::Side, window, cx),
+            "svg-follow" => self.open_embedded(true, preview::Mode::Follow, window, cx),
+            "grid-view" => self.open_embedded(false, preview::Mode::Single, window, cx),
+            "grid-side" => self.open_embedded(false, preview::Mode::Side, window, cx),
             "md-view" => self.open_markdown(preview::Mode::Single, "", window, cx),
             "md-side" => self.open_markdown(preview::Mode::Side, "", window, cx),
             "md-follow" => self.open_markdown(preview::Mode::Follow, "", window, cx),
@@ -2918,6 +2954,7 @@ impl Render for Workspace {
             return picture.render(window, cx);
         }
         self.reconcile_markdown(window, cx);
+        self.reconcile_embedded(window, cx);
         self.prepare_palette(window, cx);
         let safe = window.insets().safe_area;
         let keyboard = keyboard_area(window);
@@ -3091,7 +3128,11 @@ impl Render for Workspace {
             );
         }
         if file_visible && let Some(tab) = self.tabs.get(self.active) {
-            let language = tab.language_name();
+            let language = if self.embedded_kind().is_some() {
+                SharedString::from(languages::suffix(&tab.path).to_ascii_uppercase())
+            } else {
+                tab.language_name()
+            };
             let color = if self.file_menu_open { BLUE } else { TEXT };
             top = top.child(
                 row()
@@ -3782,6 +3823,29 @@ impl Render for Workspace {
                     )
                 },
             ))
+            .on_action(cx.listener(|w, _: &svg_preview::OpenPreview, window, cx| {
+                w.open_embedded(true, preview::Mode::Single, window, cx)
+            }))
+            .on_action(
+                cx.listener(|w, _: &svg_preview::OpenPreviewToTheSide, window, cx| {
+                    w.open_embedded(true, preview::Mode::Side, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|w, _: &svg_preview::OpenFollowingPreview, window, cx| {
+                    w.open_embedded(true, preview::Mode::Follow, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|w, _: &tabular_data_preview::OpenPreview, window, cx| {
+                    w.open_embedded(false, preview::Mode::Single, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |w, _: &tabular_data_preview::OpenPreviewToTheSide, window, cx| {
+                    w.open_embedded(false, preview::Mode::Side, window, cx)
+                },
+            ))
             .on_action(
                 cx.listener(|w, _: &markdown_preview::OpenPreview, window, cx| {
                     w.open_markdown(preview::Mode::Single, "", window, cx)
@@ -4039,6 +4103,11 @@ impl PanelAction {
             Self::File("file-diff") => "git::OpenFileDiff".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
+            Self::File("svg-view") => "svg::OpenPreview".into(),
+            Self::File("svg-side") => "svg::OpenPreviewToTheSide".into(),
+            Self::File("svg-follow") => "svg::OpenFollowingPreview".into(),
+            Self::File("grid-view") => "tabular_data::OpenPreview".into(),
+            Self::File("grid-side") => "tabular_data::OpenPreviewToTheSide".into(),
             Self::File("md-view") => "markdown::OpenPreview".into(),
             Self::File("md-side") => "markdown::OpenPreviewToTheSide".into(),
             Self::File("md-follow") => "markdown::OpenFollowingPreview".into(),

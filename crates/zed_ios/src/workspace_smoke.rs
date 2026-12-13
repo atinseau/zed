@@ -7322,6 +7322,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-data-") {
+        return data_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-md-") {
         return markdown_stage(view, mode, id, cx).await;
     }
@@ -9555,3 +9558,6 @@ thread_local! {
 pub(super) fn locate_picture(row: gpui::Div) -> gpui::Div {
     row.on_children_prepainted(|b, _, _| IMAGE_VIEWPORT.set(b.first().copied()))
 }
+
+#[path = "data_smoke.rs"]
+mod data_smoke;

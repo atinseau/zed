@@ -162,6 +162,9 @@ impl TableView {
     /// Replace the data shown by the grid. Recomputes filter menus and column widths, kicks off the
     /// display-to-data recomputation, and clears the loading state.
     pub fn set_contents(&mut self, contents: TableLikeContent, cx: &mut Context<Self>) {
+        if cfg!(target_os = "ios") {
+            self.selection = None;
+        }
         self.engine.set_contents(contents);
         // The old mapping may reference rows removed by this change. Clear it immediately
         // rather than leaving the list showing stale rows until the background task below
@@ -186,6 +189,30 @@ impl TableView {
 
         let mut widths: Vec<AbsoluteLength> = vec![AbsoluteLength::Pixels(px(150.)); cols];
         widths[0] = AbsoluteLength::Pixels(px(line_number_width));
+        // Narrow numeric columns leave room for adjacent fields on a phone.
+        // Bound both the number of cells inspected and the work per cell.
+        #[cfg(target_os = "ios")]
+        if self.column_widths.read(cx).cols() != cols {
+            let data = &self.engine.contents;
+            for (index, width) in widths.iter_mut().skip(1).enumerate() {
+                let length = |s: &SharedString| s.chars().take(20).count() as f32 * 9.;
+                let col = AnyColumn(index);
+                let heading = data
+                    .headers
+                    .get(col)
+                    .and_then(|c| c.display_value())
+                    .map_or(45., length);
+                let content = data
+                    .rows
+                    .iter()
+                    .take(64)
+                    .filter_map(|r| r.get(col)?.display_value())
+                    .map(length)
+                    .fold(0., f32::max);
+                *width =
+                    AbsoluteLength::Pixels(px((heading + 30.).max(content + 16.).clamp(60., 180.)));
+            }
+        }
 
         let mut resize_behaviors = vec![TableResizeBehavior::Resizable; cols];
         resize_behaviors[0] = TableResizeBehavior::None;
@@ -250,7 +277,50 @@ impl TableView {
 
     #[inline]
     pub(crate) fn is_selection_enabled(&self) -> bool {
-        cfg!(any(test, debug_assertions))
+        cfg!(any(test, debug_assertions, target_os = "ios"))
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.is_loading
+            && self
+                .selection
+                .and_then(|s| s.display_bounds(self.engine.d2d_mapping()))
+                .is_some()
+    }
+
+    /// Display order after sorting and filtering, with tab-separated columns.
+    pub fn selected_text(&self) -> Option<String> {
+        if self.is_loading {
+            return None;
+        }
+        let mapping = self.engine.d2d_mapping();
+        let (rows, cols) = self.selection?.display_bounds(mapping)?;
+        let mut result = String::new();
+        for row in rows.clone() {
+            if row != *rows.start() {
+                result.push('\n');
+            }
+            let cells = self
+                .engine
+                .contents
+                .get_row(mapping.get_data_row(DisplayRow(row))?)?;
+            for col in cols.clone() {
+                if col != *cols.start() {
+                    result.push('\t');
+                }
+                if let Some(text) = cells.get(col)?.display_value() {
+                    result.push_str(text);
+                }
+            }
+        }
+        Some(result)
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (
+            self.engine.d2d_mapping().visible_row_count(),
+            self.engine.contents.number_of_cols,
+        )
     }
 
     pub(crate) fn move_focused_cell(

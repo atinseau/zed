@@ -17,7 +17,11 @@ use workspace::{Pane, Workspace};
 
 use crate::{OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide};
 
+/// Hosts that need different resource access policies can supply their own rasterizer.
+pub type Rasterizer = fn(&str) -> Result<Arc<RenderImage>, SharedString>;
+
 pub struct SvgPreviewView {
+    rasterizer: Option<Rasterizer>,
     focus_handle: FocusHandle,
     buffer: Option<Entity<Buffer>>,
     current_svg: Option<Result<Arc<RenderImage>, SharedString>>,
@@ -53,22 +57,47 @@ impl SvgPreviewView {
 
             let buffer = active_buffer.read_with(cx, |buffer, _cx| buffer.as_singleton());
 
-            let subscription = buffer
-                .as_ref()
-                .map(|buffer| Self::create_buffer_subscription(buffer, window, cx));
-
-            let mut this = Self {
-                focus_handle: cx.focus_handle(),
-                buffer,
-                current_svg: None,
-                _buffer_subscription: subscription,
-                _workspace_subscription: workspace_subscription,
-                _refresh: Task::ready(()),
-            };
-            this.render_image(window, cx);
-
-            this
+            Self::with_subscriptions(buffer, workspace_subscription, None, window, cx)
         })
+    }
+
+    /// Preview a single buffer without creating a desktop workspace.
+    pub fn for_buffer(
+        buffer: Entity<Buffer>,
+        rasterizer: Rasterizer,
+        window: &Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| Self::with_subscriptions(Some(buffer), None, Some(rasterizer), window, cx))
+    }
+
+    fn with_subscriptions(
+        buffer: Option<Entity<Buffer>>,
+        workspace_subscription: Option<Subscription>,
+        rasterizer: Option<Rasterizer>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = buffer
+            .as_ref()
+            .map(|buffer| Self::create_buffer_subscription(buffer, window, cx));
+
+        let mut this = Self {
+            rasterizer,
+            focus_handle: cx.focus_handle(),
+            buffer,
+            current_svg: None,
+            _buffer_subscription: subscription,
+            _workspace_subscription: workspace_subscription,
+            _refresh: Task::ready(()),
+        };
+        this.render_image(window, cx);
+
+        this
+    }
+
+    pub fn rendered(&self) -> Option<&Result<Arc<RenderImage>, SharedString>> {
+        self.current_svg.as_ref()
     }
 
     fn subscribe_to_workspace(
@@ -112,16 +141,23 @@ impl SvgPreviewView {
 
         let renderer = cx.svg_renderer();
         let content = buffer.read(cx).snapshot();
+        let rasterizer = self.rasterizer;
         let background_task = cx.background_spawn(async move {
-            renderer.render_single_frame(content.text().as_bytes(), SCALE_FACTOR)
+            let text = content.text();
+            if let Some(render) = rasterizer {
+                render(&text)
+            } else {
+                renderer
+                    .render_single_frame(text.as_bytes(), SCALE_FACTOR)
+                    .map_err(|error| error.to_string().into())
+            }
         });
 
         self._refresh = cx.spawn_in(window, async move |this, cx| {
             let result = background_task.await;
 
             this.update_in(cx, |view, window, cx| {
-                let current = result.map_err(|e| e.to_string().into());
-                view.set_current(Some(current), window, cx);
+                view.set_current(Some(result), window, cx);
             })
             .ok();
         });

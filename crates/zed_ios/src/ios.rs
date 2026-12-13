@@ -2331,6 +2331,7 @@ impl Workspace {
         self.split = None;
         self.closed.clear();
         self.preview.view = None;
+        self.preview.embedded = None;
         self.alternate = None;
         self.tabs = tabs;
         self.sync_html(cx);
@@ -2536,11 +2537,15 @@ pub fn run() -> Result<()> {
                         workspace::pane::CloseActiveItem::default(),
                         Some("ImageViewer"),
                     ),
-                    KeyBinding::new("cmd-shift-v", markdown_preview::OpenPreview, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-shift-v",
+                        markdown_preview::OpenPreview,
+                        Some("DuoMarkdown > Editor"),
+                    ),
                     KeyBinding::new(
                         "cmd-k v",
                         markdown_preview::OpenPreviewToTheSide,
-                        Some("Editor"),
+                        Some("DuoMarkdown > Editor"),
                     ),
                     KeyBinding::new(
                         "cmd-shift-v",
@@ -2986,6 +2991,7 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("cmd-shift-r", ShowServers, None),
                     KeyBinding::new("cmd-shift-p", ShowActions, None),
                 ]);
+                view::preview::embedded::bind(cx);
                 let view = cx.new(|cx| Workspace::new(window, cx));
                 view.update(cx, |this, cx| {
                     if let Err(error) = this.market.restore(cx) {

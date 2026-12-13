@@ -316,6 +316,11 @@ pub(super) fn actions(mut root: gpui::Div, cx: &Cx) -> gpui::Div {
     handle!(pane::CloseActiveItem, |w, a, window, cx| {
         if !matches!(a.save_intent, None | Some(workspace::SaveIntent::Close)) {
             w.message("Mode de fermeture non pris en charge", true, cx);
+        } else if w
+            .current_embedded()
+            .is_some_and(|v| v.focus.contains_focused(window, cx))
+        {
+            w.close_preview(window, cx)
         } else if a.close_pinned {
             w.close(w.active, window, cx)
         } else {

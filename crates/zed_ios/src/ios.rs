@@ -171,7 +171,7 @@ struct Session {
 
 impl Session {
     fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
-        let project = Project::Local(name);
+        let project = Project::local(name);
         let mut directory = parent(&active).to_owned();
         let list = |path: &str| list_directory(&project, path, None);
         let entries = list(&directory).or_else(|error| {
@@ -594,7 +594,7 @@ impl Workspace {
         }
         self.dismiss(window, cx);
         // open_project checks for edits made while the directory was being created.
-        self.open_project(Project::Local(name), window, cx);
+        self.open_project(Project::local(name), window, cx);
     }
 
     fn can_switch(&self) -> Result<()> {
@@ -815,10 +815,10 @@ impl Workspace {
         if !self.settings.readable {
             return;
         }
-        if let Some(Project::Local(name)) = &self.project {
+        if let Some(Project::Local(local)) = &self.project {
             self.settings.open_tabs = self.session_paths();
             self.settings.recent = Some((
-                name.clone(),
+                local.name.clone(),
                 self.tabs
                     .get(self.active)
                     .map(|tab| tab.path.clone())

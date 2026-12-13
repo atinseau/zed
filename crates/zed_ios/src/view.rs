@@ -166,7 +166,7 @@ impl Workspace {
         }
         match &self.project {
             Some(Project::Server(remote)) => remote_title(remote),
-            Some(Project::Local(name)) => name.clone(),
+            Some(Project::Local(local)) => local.name.clone(),
             None => "Zed".into(),
         }
     }
@@ -284,7 +284,8 @@ impl Workspace {
             Panel::Projects => {
                 header = header.child(label("Sur mon iPhone"));
                 for (index, name) in self.locals.iter().cloned().enumerate() {
-                    let selected = self.project.as_ref() == Some(&Project::Local(name.clone()));
+                    let selected =
+                        matches!(&self.project, Some(Project::Local(local)) if local.name == name);
                     list = list.child(
                         row()
                             .id(("project", index))
@@ -296,7 +297,7 @@ impl Workspace {
                             .child(label(name.clone()))
                             .child(icon("chevron_right", MUTED))
                             .on_click(cx.listener(move |workspace, _, window, cx| {
-                                workspace.open_project(Project::Local(name.clone()), window, cx)
+                                workspace.open_project(Project::local(name.clone()), window, cx)
                             })),
                     );
                 }

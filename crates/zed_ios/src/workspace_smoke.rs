@@ -385,7 +385,7 @@ fn unreadable_settings(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     workspace.settings = WorkspaceSettings::default();
-    workspace.project = Some(Project::Local("fixture".into()));
+    workspace.project = Some(Project::local("fixture".into()));
     workspace.remember(cx);
     ensure!(workspace.settings.recent.is_none());
     ensure!(workspace.settings.begin_change(|_| {}).is_err());
@@ -541,7 +541,7 @@ fn persisted_session(
     storage::new_project(&name)?;
     let dir = storage::projects().join(&name);
     let result = (|| -> Result<Session> {
-        let project = Project::Local(name.clone());
+        let project = Project::local(name.clone());
         storage::perform(&project, "a.txt", &Operation::Copy("🦀 text".into()), None)?;
         let missing: Vec<_> = (0..11).map(|index| format!("missing-{index}")).collect();
         let first = Session::read(name.clone(), "a.txt".into(), missing)?;
@@ -576,7 +576,9 @@ fn persisted_session(
         let (project, active) = restored.recent.context("missing session")?;
         Session::read(project, active, restored.open_tabs)
     })();
-    std::fs::remove_dir_all(dir)?;
+    if result.is_err() {
+        std::fs::remove_dir_all(dir)?;
+    }
     result
 }
 
@@ -704,16 +706,13 @@ async fn save_and_close_on_disk(
     view: gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    // Recreate only the disposable session's deleted folder, exclusively.
-    let Some(Project::Local(name)) =
+    let Some(project @ Project::Local(_)) =
         view.read_with(cx, |workspace, _| workspace.project.clone())?
     else {
         anyhow::bail!("Missing local session")
     };
-    ensure!(name.starts_with("Workspace-"));
-    storage::new_project(&name)?;
-    let directory = storage::projects().join(&name);
-    let project = Project::Local(name);
+    ensure!(project.name().starts_with("Workspace-"));
+    let directory = storage::projects().join(project.name());
     let result = async {
         let path = directory.join("a.txt");
         view.update_in(cx, |workspace, window, cx| {

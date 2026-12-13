@@ -79,7 +79,7 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
     with_local_project(&name, || {
         ensure!(storage::new_project(&name).is_err());
         ensure!(storage::local_projects()?.contains(&name));
-        round_trip(&Project::Local(name.clone()), None)
+        round_trip(&Project::local(name.clone()), None)
     })?;
     ensure!(storage::decode(vec![0]).is_err());
     ensure!(storage::decode(vec![1; storage::MAX as usize + 1]).is_err());

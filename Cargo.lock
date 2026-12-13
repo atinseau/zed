@@ -24027,6 +24027,7 @@ dependencies = [
  "uuid",
  "wasmi",
  "wasmparser 0.254.2",
+ "workspace",
  "zed_actions",
  "zeroize",
 ]

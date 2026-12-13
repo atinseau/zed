@@ -17,6 +17,11 @@ pub(super) enum Command {
     Confirm = 7,
     Dismiss = 8,
     FindProject = 9,
+    QuickOpen = 10,
+    GoToLine = 11,
+    ReplaceProject = 12,
+    Back = 13,
+    Forward = 14,
 }
 
 unsafe extern "C" {
@@ -123,6 +128,11 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         7 => perform(Command::Confirm, editor_id),
         8 => perform(Command::Dismiss, editor_id),
         9 => perform(Command::FindProject, editor_id),
+        10 => perform(Command::QuickOpen, editor_id),
+        11 => perform(Command::GoToLine, editor_id),
+        12 => perform(Command::ReplaceProject, editor_id),
+        13 => perform(Command::Back, editor_id),
+        14 => perform(Command::Forward, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -138,7 +148,7 @@ fn copied_block_dispatches_each_editor_command_once() {
             command_callback(move |command, id| received.borrow_mut().push((command, id)));
         original.copy()
     };
-    for value in [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 255] {
+    for value in [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
     assert_eq!(
@@ -152,7 +162,12 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::Next, u64::MAX - 6),
             (Command::Confirm, u64::MAX - 7),
             (Command::Dismiss, u64::MAX - 8),
-            (Command::FindProject, u64::MAX - 9)
+            (Command::FindProject, u64::MAX - 9),
+            (Command::QuickOpen, u64::MAX - 10),
+            (Command::GoToLine, u64::MAX - 11),
+            (Command::ReplaceProject, u64::MAX - 12),
+            (Command::Back, u64::MAX - 13),
+            (Command::Forward, u64::MAX - 14)
         ]
     );
 }

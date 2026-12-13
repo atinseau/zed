@@ -19,6 +19,43 @@ pub(super) struct State {
 }
 
 impl State {
+    pub fn configure(&mut self, text: String, options: &workspace::DeploySearch) {
+        self.cancel();
+        self.result = None;
+        self.error.clear();
+        let query = &mut self.query;
+        query.text = text;
+        query.replacement = None;
+        if let Some(value) = options.case_sensitive {
+            query.case = value;
+        }
+        if let Some(value) = options.whole_word {
+            query.word = value;
+        }
+        if let Some(value) = options.regex {
+            query.regex = value;
+        }
+        if let Some(value) = options.include_ignored {
+            query.ignored = value;
+        }
+        if options.included_files.is_some() || options.excluded_files.is_some() {
+            let mut filters = Vec::new();
+            if let Some(include) = &options.included_files {
+                filters.push(include.clone());
+            }
+            if let Some(exclude) = &options.excluded_files {
+                filters.extend(
+                    exclude
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|pattern| format!("!{pattern}")),
+                );
+            }
+            query.filters = filters.join(", ");
+        }
+    }
+
     pub fn cancel(&mut self) {
         self.preparing = false;
         if let Some(cancelled) = self.pending.take() {
@@ -35,13 +72,22 @@ impl Drop for State {
 
 impl Workspace {
     pub(super) fn open_project_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.project.is_none() {
+        self.deploy_search(Default::default(), window, cx);
+    }
+
+    pub(super) fn deploy_search(
+        &mut self,
+        options: workspace::DeploySearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.project.is_none() || self.form.is_some() {
             return;
         }
         self.panel = Panel::Search;
         self.sidebar = true;
         self.compact_panel = true;
-        self.present(Form::ProjectFind, window, cx);
+        self.present(Form::ProjectFind(options), window, cx);
     }
 
     pub(super) fn run_project_find(&mut self, cx: &mut Context<Self>) {
@@ -139,6 +185,9 @@ impl Workspace {
             return;
         };
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == hit.path) {
+            if index == self.active {
+                self.record_location(cx);
+            }
             self.activate(index, window, cx);
             self.reveal_hit(&hit, window, cx);
         } else if let Some(project) = self.project.clone() {

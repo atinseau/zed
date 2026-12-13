@@ -12,6 +12,11 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedConfirm = 7,
     ZedDismiss = 8,
     ZedFindProject = 9,
+    ZedQuickOpen = 10,
+    ZedGoToLine = 11,
+    ZedReplaceProject = 12,
+    ZedBack = 13,
+    ZedForward = 14,
 };
 
 @class ZedEditorController;
@@ -81,7 +86,9 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
     if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:) ||
-        action == @selector(zedPalette:) || action == @selector(zedFindProject:)) {
+        action == @selector(zedPalette:) || action == @selector(zedFindProject:) ||
+        action == @selector(zedQuickOpen:) || action == @selector(zedGoToLine:) || action == @selector(zedReplaceProject:) ||
+        action == @selector(zedBack:) || action == @selector(zedForward:)) {
         return [self zedCanEdit];
     }
     if (action == @selector(zedSelectResult:)) return [self zedCanNavigate];
@@ -98,6 +105,26 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedRedo:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
+}
+
+- (void)zedQuickOpen:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedQuickOpen, self.editorHistory.editorID);
+}
+
+- (void)zedGoToLine:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedGoToLine, self.editorHistory.editorID);
+}
+
+- (void)zedBack:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedBack, self.editorHistory.editorID);
+}
+
+- (void)zedForward:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedForward, self.editorHistory.editorID);
+}
+
+- (void)zedReplaceProject:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedReplaceProject, self.editorHistory.editorID);
 }
 
 - (void)zedFindProject:(id)sender {
@@ -160,6 +187,11 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Annuler", @selector(zedUndo:), @"z", UIKeyModifierCommand),
         editorCommand(@"Rétablir", @selector(zedRedo:), @"z", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Chercher dans le projet", @selector(zedFindProject:), @"f", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Remplacer dans le projet", @selector(zedReplaceProject:), @"h", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Position précédente", @selector(zedBack:), @"-", UIKeyModifierControl),
+        editorCommand(@"Position suivante", @selector(zedForward:), @"-", UIKeyModifierControl | UIKeyModifierShift),
+        editorCommand(@"Ouverture rapide", @selector(zedQuickOpen:), @"p", UIKeyModifierCommand),
+        editorCommand(@"Aller à la ligne", @selector(zedGoToLine:), @"g", UIKeyModifierControl),
         editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
     ];
 
@@ -214,7 +246,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 5) return false;
+    if (controller.editorCommands.count != 10) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -244,12 +276,26 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     BOOL palette = command >= ZedPrevious && command <= ZedDismiss;
     if (!zed_check_editor_commands(view, !palette)) return false;
     if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
-    SEL action = command == ZedFindProject ? @selector(zedFindProject:) : palette ? @selector(zedSelectResult:) : command == ZedPalette ? @selector(zedPalette:) :
-        command == ZedSave ? @selector(zedSave:) : command == ZedUndo ? @selector(zedUndo:) : @selector(zedRedo:);
-    NSString *input = palette ? @[UIKeyInputUpArrow, UIKeyInputDownArrow, @"\r", UIKeyInputEscape][command - ZedPrevious] :
-        command == ZedFindProject ? @"f" : command == ZedPalette ? @"p" : command == ZedSave ? @"s" : @"z";
-    UIKeyModifierFlags flags = palette ? 0 : UIKeyModifierCommand;
-    if (command == ZedRedo || command == ZedPalette || command == ZedFindProject) flags |= UIKeyModifierShift;
+    SEL action;
+    NSString *input;
+    UIKeyModifierFlags flags = UIKeyModifierCommand;
+    switch (command) {
+        case ZedQuickOpen: action = @selector(zedQuickOpen:); input = @"p"; break;
+        case ZedGoToLine: action = @selector(zedGoToLine:); input = @"g"; flags = UIKeyModifierControl; break;
+        case ZedBack: action = @selector(zedBack:); input = @"-"; flags = UIKeyModifierControl; break;
+        case ZedForward: action = @selector(zedForward:); input = @"-"; flags = UIKeyModifierControl | UIKeyModifierShift; break;
+        case ZedReplaceProject: action = @selector(zedReplaceProject:); input = @"h"; flags |= UIKeyModifierShift; break;
+        case ZedFindProject: action = @selector(zedFindProject:); input = @"f"; flags |= UIKeyModifierShift; break;
+        case ZedPalette: action = @selector(zedPalette:); input = @"p"; flags |= UIKeyModifierShift; break;
+        case ZedSave: action = @selector(zedSave:); input = @"s"; break;
+        case ZedUndo: action = @selector(zedUndo:); input = @"z"; break;
+        case ZedRedo: action = @selector(zedRedo:); input = @"z"; flags |= UIKeyModifierShift; break;
+        default:
+            if (!palette) return false;
+            action = @selector(zedSelectResult:);
+            input = @[UIKeyInputUpArrow, UIKeyInputDownArrow, @"\r", UIKeyInputEscape][command - ZedPrevious];
+            flags = 0;
+    }
     for (UIKeyCommand *key in controller.keyCommands) {
         if ([key.input isEqualToString:input] && key.modifierFlags == flags &&
             key.action == action && key.wantsPriorityOverSystemBehavior) {

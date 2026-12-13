@@ -158,6 +158,8 @@ impl Workspace {
                 Form::Model => "Modèle".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
+                Form::QuickOpen => "Ouverture rapide".into(),
+                Form::GoToLine => "Aller à la ligne".into(),
                 Form::ActionFilter => "Actions".into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
                 Form::Extensions => "Rechercher une extension".into(),
@@ -166,7 +168,10 @@ impl Workspace {
                 Form::Folder => "Nouveau dossier".into(),
                 Form::Copy => "Enregistrer sous…".into(),
                 Form::ProjectReplace => "Remplacer par…".into(),
-                Form::ProjectFind => "Recherche globale".into(),
+                Form::ProjectFind(action) if action.replace_enabled => {
+                    "Chercher et remplacer".into()
+                }
+                Form::ProjectFind(_) => "Recherche globale".into(),
                 Form::ProjectFilter => "Inclure ou exclure des chemins".into(),
                 Form::Find => "Chercher".into(),
                 Form::Close(..) => self
@@ -242,7 +247,9 @@ impl Workspace {
     }
     fn panel_width(&self) -> gpui::Pixels {
         px(
-            if matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search) {
+            if matches!(self.form, Some(Form::QuickOpen))
+                || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
+            {
                 300.
             } else if self.panel == Panel::Extensions {
                 270.
@@ -302,12 +309,19 @@ impl Workspace {
                 push("Enregistrer", PanelAction::File("save"));
             }
             for (name, _, caption) in self.file_commands(false) {
-                if !read_only || matches!(name, "copy-as" | "check") {
+                if !read_only
+                    || matches!(name, "copy-as" | "check" | "go-line" | "back" | "forward")
+                {
                     push(caption, PanelAction::File(name));
                 }
             }
             push("Chercher dans le fichier", PanelAction::File("find"));
             if self.project.is_some() {
+                push("Ouvrir rapidement", PanelAction::File("quick-open"));
+                push(
+                    "Remplacer dans le projet",
+                    PanelAction::File("replace-project"),
+                );
                 push("Nouveau fichier", PanelAction::File("new"));
                 push("Nouveau dossier", PanelAction::File("folder"));
             }
@@ -402,6 +416,9 @@ impl Workspace {
             .border_color(rgb(LINE))
             .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
+        if matches!(self.form, Some(Form::QuickOpen)) {
+            return self.finder_panel(panel, header, cx);
+        }
         match self.panel {
             Panel::Search => return self.project_find_panel(panel, header, cx),
             Panel::Git => return self.git_panel(panel, header, cx),
@@ -668,14 +685,6 @@ impl Workspace {
                     ))
                     .child(button(
                         cx,
-                        "project-find",
-                        "folder_search",
-                        "",
-                        BLUE,
-                        |this, window, cx| this.open_project_find(window, cx),
-                    ))
-                    .child(button(
-                        cx,
                         "file",
                         "plus",
                         "",
@@ -690,6 +699,34 @@ impl Workspace {
                         MUTED,
                         |workspace, window, cx| workspace.present(Form::Folder, window, cx),
                     ));
+                list = list.child(
+                    row()
+                        .justify_around()
+                        .child(
+                            button(
+                                cx,
+                                "quick-open",
+                                "file",
+                                "Ouvrir",
+                                BLUE,
+                                |this, window, cx| {
+                                    this.open_finder(&Default::default(), window, cx)
+                                },
+                            )
+                            .h(px(44.)),
+                        )
+                        .child(
+                            button(
+                                cx,
+                                "project-find",
+                                "folder_search",
+                                "Chercher",
+                                BLUE,
+                                |this, window, cx| this.open_project_find(window, cx),
+                            )
+                            .h(px(44.)),
+                        ),
+                );
                 for (index, entry) in self.entries.iter().enumerate() {
                     let folder = entry.folder;
                     let path = join(&self.directory, &entry.name);
@@ -1063,6 +1100,13 @@ impl Workspace {
                 commands.push(("format", "text_wrap", "Formater"));
             }
         }
+        if self.history.available(true) {
+            commands.push(("back", "arrow_left", "Position précédente"));
+        }
+        if self.history.available(false) {
+            commands.push(("forward", "arrow_right", "Position suivante"));
+        }
+        commands.push(("go-line", "arrow_right", "Aller à la ligne…"));
         commands.push(("copy-as", "copy", "Enregistrer sous…"));
         if !show_keys {
             commands.push(("undo", "undo", "Annuler"));
@@ -1075,6 +1119,18 @@ impl Workspace {
         self.file_menu_open = false;
         match command {
             "save" => self.save(window, cx),
+            "replace-project" => self.deploy_search(
+                workspace::DeploySearch {
+                    replace_enabled: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            ),
+            "back" => self.navigate_history(true, window, cx),
+            "forward" => self.navigate_history(false, window, cx),
+            "go-line" => self.present(Form::GoToLine, window, cx),
+            "quick-open" => self.open_finder(&Default::default(), window, cx),
             "find" => self.present(Form::Find, window, cx),
             "new" => self.present(Form::File, window, cx),
             "folder" => self.present(Form::Folder, window, cx),
@@ -1369,6 +1425,7 @@ impl Workspace {
                 ));
                 "Envoyer"
             }
+            Form::GoToLine => "Aller",
             Form::Commit => "Commit",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
@@ -1421,7 +1478,8 @@ impl Workspace {
                 prompt=prompt.child(div().px_2().text_size(px(11.)).text_color(rgb(MUTED)).child("Séparez par des virgules. ! exclut un chemin. Videz pour tout inclure."));
                 "Valider"
             }
-            Form::Extensions | Form::ProjectFind => "Chercher",
+            Form::ProjectFind(action) if action.replace_enabled => "Suivant",
+            Form::Extensions | Form::ProjectFind(_) => "Chercher",
             Form::Copy
                 if self.tabs.get(self.active).is_some_and(|tab| {
                     tab.dirty && matches!(tab.line_endings, LineEndings::Mixed)
@@ -1740,7 +1798,7 @@ impl Render for Workspace {
         if !rail && !top_nav && self.menu_open {
             surface = surface.child(self.navigation(None, show_panel, false, cx));
         }
-        let filtering = matches!(self.form, Some(Form::ActionFilter));
+        let filtering = matches!(self.form, Some(Form::ActionFilter | Form::QuickOpen));
         if !closing
             && !filtering
             && let Some(form) = &self.form
@@ -1755,8 +1813,9 @@ impl Render for Workspace {
             // a background tap to change the destination of an open form.
             let browsing_actions = wide
                 && show_panel
-                && self.panel == Panel::Actions
-                && matches!(self.form, Some(Form::Find | Form::ActionFilter));
+                && (matches!(self.form, Some(Form::QuickOpen))
+                    || self.panel == Panel::Actions
+                        && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
             center = center.relative().child(
                 div()
                     .absolute()
@@ -1790,9 +1849,31 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
-            .on_action(cx.listener(|workspace, _: &FindProject, window, cx| {
-                workspace.open_project_find(window, cx)
+            .on_action(
+                cx.listener(|workspace, action: &workspace::DeploySearch, window, cx| {
+                    workspace.deploy_search(action.clone(), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, action: &finder::ToggleFileFinder, window, cx| {
+                    workspace.open_finder(action, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |workspace, _: &editor::actions::ToggleGoToLine, window, cx| {
+                    if workspace.form.is_none() && !workspace.tabs.is_empty() {
+                        workspace.present(Form::GoToLine, window, cx);
+                    }
+                },
+            ))
+            .on_action(cx.listener(|workspace, _: &workspace::GoBack, window, cx| {
+                workspace.navigate_history(true, window, cx)
             }))
+            .on_action(
+                cx.listener(|workspace, _: &workspace::GoForward, window, cx| {
+                    workspace.navigate_history(false, window, cx)
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
                 workspace.present(Form::Find, window, cx)
             }))
@@ -1829,7 +1910,7 @@ impl Render for Workspace {
                     if workspace.form.is_some()
                         && !matches!(workspace.form, Some(Form::Close(..) | Form::Trust(..)))
                     {
-                        if matches!(workspace.form, Some(Form::ActionFilter)) {
+                        if matches!(workspace.form, Some(Form::ActionFilter | Form::QuickOpen)) {
                             if workspace.palette_target(window, cx) == 0
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
@@ -1955,6 +2036,11 @@ impl PanelAction {
             Self::Editor(name) => format!("editor::{name}"),
             Self::File("undo") => "editor::Undo".into(),
             Self::File("redo") => "editor::Redo".into(),
+            Self::File("replace-project") => "pane::DeploySearch replace_enabled".into(),
+            Self::File("quick-open") => "file_finder::Toggle".into(),
+            Self::File("back") => "pane::GoBack".into(),
+            Self::File("forward") => "pane::GoForward".into(),
+            Self::File("go-line") => "go_to_line::Toggle".into(),
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
             Self::File("new") => "workspace::NewFile".into(),
             Self::File("copy-as") => "workspace::SaveAs".into(),
@@ -1973,6 +2059,11 @@ impl PanelAction {
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
+            Self::File("replace-project") => Some("⇧⌘H"),
+            Self::File("back") => Some("⌃−"),
+            Self::File("forward") => Some("⌃⇧−"),
+            Self::File("quick-open") => Some("⌘P"),
+            Self::File("go-line") => Some("⌃G"),
             Self::File("undo") => Some("⌘Z"),
             Self::File("redo") => Some("⇧⌘Z"),
             Self::File("save") => Some("⌘S"),

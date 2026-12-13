@@ -1685,6 +1685,10 @@ async fn save_and_close_on_disk(
         git_block_buttons(&view, cx).await?;
         agent_buttons(&view, cx).await?;
         project_results(&view, &directory, cx).await?;
+        quick_open(&view, &directory, cx).await?;
+        if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
+            remote_replacement(&view, cx).await?;
+        }
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -2301,7 +2305,7 @@ async fn project_results(
     SEARCH_HIT.set(None);
     commands.send(Command::FindProject)?;
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
-        ensure!(matches!(workspace.form, Some(Form::ProjectFind)));
+        ensure!(matches!(workspace.form, Some(Form::ProjectFind(_))));
         workspace.project_find.query.filters = "sources/*.rs".into();
         workspace
             .input
@@ -2428,16 +2432,26 @@ async fn replace_three(
     std::fs::write(&last, "// café\n")?;
     let draft = "// Café et café\n";
     REPLACE_BUTTON.set(None);
-    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+    let (commands, editor_id) = view.update_in(cx, |workspace, window, cx| -> Result<_> {
         workspace.open_document("sources/menu.rs".into(), draft.into(), window, cx);
-        workspace.panel = Panel::Search;
-        workspace.compact_panel = true;
-        workspace.project_find.query = crate::project_search::Query {
-            text: "café".into(),
-            filters: "sources/*.rs".into(),
-            ..Default::default()
-        };
-        workspace.present(Form::ProjectReplace, window, cx);
+        window.request_virtual_keyboard();
+        Ok((
+            EditorCommands::for_window(window).context("No UIKit")?,
+            workspace.tabs[0].editor.entity_id(),
+        ))
+    })??;
+    wait_responder(&commands, editor_id, true, cx).await?;
+    commands.send(Command::ReplaceProject)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            matches!(&workspace.form,Some(Form::ProjectFind(action)) if action.replace_enabled)
+        );
+        workspace.project_find.query.filters = "sources/*.rs".into();
+        workspace
+            .input
+            .update(cx, |edit, cx| edit.set_text("café", window, cx));
+        workspace.submit_return(window, cx);
+        ensure!(matches!(workspace.form, Some(Form::ProjectReplace)));
         workspace
             .input
             .update(cx, |edit, cx| edit.set_text("thé", window, cx));
@@ -2538,7 +2552,390 @@ async fn replace_three(
     ensure!(std::fs::read_to_string(source.join("app.rs"))? == "// 🦀\r\nfn café() {}\r\n");
     ensure!(std::fs::read_to_string(source.join("menu.rs"))? == "// carte\n");
     eprintln!(
-        "ZED_IOS_PROJECT_REPLACE_OK three files · conflict · selection · undo · disk unchanged"
+        "ZED_IOS_PROJECT_REPLACE_OK UIKit · three files · conflict · selection · undo · disk unchanged"
     );
+    Ok(())
+}
+
+async fn remote_replacement(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let pair = storage::paired().context("Missing QA Mac")?;
+    let project = Project::Server(pair.server);
+    let prefix = format!("replace-{}", uuid::Uuid::new_v4());
+    let files = [format!("{prefix}-a.rs"), format!("{prefix}-b.rs")];
+    let executor = cx.background_executor().clone();
+    let request = async |index: usize, op: Operation| -> Result<Reply> {
+        let project = project.clone();
+        let path = files[index].clone();
+        let pin = pair.pin.clone();
+        executor
+            .spawn(async move { storage::perform(&project, &path, &op, Some(pin)) })
+            .await
+    };
+    let initial = "// 🦀\r\nfn café() {}\r\n";
+    for index in 0..2 {
+        ensure!(matches!(
+            request(index, Operation::Copy(initial.into())).await?,
+            Reply::Created(_)
+        ));
+    }
+    let previous = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        ensure!(workspace.tabs.is_empty());
+        let previous = workspace.project.clone().context("Local fixture")?;
+        workspace.settings = WorkspaceSettings::load()?;
+        workspace.open_project(project.clone(), window, cx);
+        Ok(previous)
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            workspace.project.as_ref() == Some(&project),
+            "Open SSH: {}",
+            workspace.notice
+        );
+        workspace.open_finder(&Default::default(), window, cx);
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text(files[0].clone(), window, cx));
+        Ok(())
+    })??;
+    wait_finder(view, cx, &files[0]).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            workspace.finder.rows.first() == Some(&files[0]),
+            "Missing SSH path {}",
+            workspace.finder.message
+        );
+        workspace.submit_return(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let tab = workspace.tabs.first().context("SSH document")?;
+        ensure!(tab.path == files[0]);
+        tab.editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(0..0, window, cx);
+            editor.replace_text_in_range(None, "// brouillon\n", window, cx);
+        });
+        workspace.project_find.query = crate::project_search::Query {
+            text: r"(caf)é".into(),
+            regex: true,
+            filters: format!("{prefix}-*.rs"),
+            replacement: Some("${1}etière".into()),
+            ..Default::default()
+        };
+        workspace.run_project_find(cx);
+        Ok(())
+    })??;
+    wait_project_search(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let state = &workspace.project_find;
+        let result = state
+            .result
+            .as_ref()
+            .with_context(|| format!("SSH search: {}", state.error))?;
+        ensure!(result.hits.len() == 2 && result.hits[0].line == 3 && result.hits[1].line == 2);
+        workspace.replace_selected(state.generation, window, cx)
+    })??;
+    wait_project_search(view, cx).await?;
+    view.read_with(cx,|workspace,cx|->Result<()>{
+        ensure!(workspace.tabs.len()==2 && workspace.tabs.iter().all(|tab|tab.dirty && tab.editor.read(cx).text(cx).contains("fn cafetière()")),"SSH replacement: {}",workspace.notice);
+        Ok(())
+    })??;
+    for index in 0..2 {
+        ensure!(
+            matches!(request(index,Operation::Read).await?,Reply::Document(text,..) if text==initial)
+        );
+        view.update_in(cx, |workspace, window, cx| {
+            workspace.activate(index, window, cx);
+            workspace.save(window, cx);
+        })?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |workspace, _| -> Result<()> {
+            ensure!(
+                !workspace.tabs[index].dirty && !workspace.error,
+                "SSH save: {}",
+                workspace.notice
+            );
+            Ok(())
+        })??;
+        let expected = format!(
+            "{}// 🦀\r\nfn cafetière() {{}}\r\n",
+            if index == 0 { "// brouillon\r\n" } else { "" }
+        );
+        ensure!(
+            matches!(request(index,Operation::Read).await?,Reply::Document(text,..) if text==expected)
+        );
+    }
+    view.update_in(cx, |workspace, window, cx| {
+        workspace.settings = WorkspaceSettings::default();
+        workspace.open_project(previous, window, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |workspace, _| -> Result<()> {
+        ensure!(matches!(workspace.project, Some(Project::Local(_))) && workspace.tabs.is_empty());
+        Ok(())
+    })??;
+    eprintln!("ZED_IOS_FINDER_SSH_OK");
+    eprintln!(
+        "ZED_IOS_PROJECT_REPLACE_SSH_OK open draft · closed file · regex · explicit saves · CRLF"
+    );
+    Ok(())
+}
+
+async fn wait_finder(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+    query: &str,
+) -> Result<()> {
+    for _ in 0..400 {
+        if view.read_with(cx, |workspace, cx| {
+            matches!(workspace.form, Some(Form::QuickOpen))
+                && !workspace.finder.pending()
+                && workspace.finder.ready_for(query)
+                && workspace.input.read(cx).text(cx) == query
+        })? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Picker did not finish")
+}
+
+async fn wait_responder(
+    commands: &EditorCommands,
+    target: gpui::EntityId,
+    editor: bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..250 {
+        if commands.responder_ready(target) && commands.check_enabled(editor).is_ok() {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Keyboard target not ready")
+}
+
+async fn quick_open(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let source = directory.join("app");
+    let original = "export {}\n🦀 café\nconst name = 'Duo'\n";
+    for folder in ["api", "components", "tests", "generated"] {
+        std::fs::create_dir_all(source.join(folder))?;
+        std::fs::write(source.join(folder).join("RequestBuilder.ts"), original)?;
+    }
+    std::fs::write(source.join(".ignore"), "generated/\n")?;
+    std::fs::write(source.join("api/RequestBody.ts"), original)?;
+    std::fs::write(source.join("tests/RequestBuilder.test.ts"), original)?;
+    let (editor, commands) = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        ensure!(workspace.tabs.is_empty());
+        workspace.open_document("app/api/RequestBody.ts".into(), original.into(), window, cx);
+        window.request_virtual_keyboard();
+        Ok((
+            workspace.tabs[0].editor.clone(),
+            EditorCommands::for_window(window).context("No UIKit")?,
+        ))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::QuickOpen)?;
+    let filter = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        ensure!(matches!(workspace.form, Some(Form::QuickOpen)));
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text("reqb", window, cx));
+        Ok(workspace.input.entity_id())
+    })??;
+    wait_finder(view, cx, "reqb").await?;
+    wait_responder(&commands, filter, false, cx).await?;
+    view.read_with(cx, |workspace, _| -> Result<()> {
+        let rows = &workspace.finder.rows;
+        ensure!(
+            rows.len() == 5 && !rows.iter().any(|s| s.contains("generated/")),
+            "Finder: {rows:?} {}",
+            workspace.finder.message
+        );
+        Ok(())
+    })??;
+    commands.send(Command::Next)?;
+    ensure!(view.read_with(cx, |w, _| w.finder.selected == 1)?);
+    if std::env::var_os("ZED_IOS_FINDER_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_FINDER_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    commands.send(Command::Previous)?;
+    ensure!(view.read_with(cx, |w, _| w.finder.selected == 0)?);
+    commands.send(Command::Dismiss)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.form.is_none() && w.tabs.len() == 1 && !w.compact_panel);
+        window.request_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::QuickOpen)?;
+    let query = "components/reqb:2:3";
+    let filter = view.update_in(cx, |w, window, cx| {
+        w.input
+            .update(cx, |input, cx| input.set_text(query, window, cx));
+        w.input.entity_id()
+    })?;
+    wait_finder(view, cx, query).await?;
+    wait_responder(&commands, filter, false, cx).await?;
+    commands.send(Command::Confirm)?;
+    wait_for_storage(view, cx).await?;
+    let target = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let tab = w.tabs.get(w.active).context("File not opened")?;
+        ensure!(
+            tab.path == "app/components/RequestBuilder.ts",
+            "Selected {}",
+            tab.path
+        );
+        let selected = tab.editor.update(cx, |editor, cx| {
+            editor.selected_text_range(false, window, cx)
+        });
+        ensure!(
+            selected.map(|s| s.range) == Some(13..13),
+            "Unexpected column after emoji"
+        );
+        window.request_virtual_keyboard();
+        Ok(tab.editor.clone())
+    })??;
+    for (input, position) in [("+1", 18), ("1:3", 2), ("3", 18), ("b2", 0)] {
+        wait_responder(&commands, target.entity_id(), true, cx).await?;
+        commands.send(Command::GoToLine)?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(matches!(w.form, Some(Form::GoToLine)));
+            w.input
+                .update(cx, |field, cx| field.set_text(input, window, cx));
+            w.apply(window, cx)?;
+            let selection = target
+                .update(cx, |editor, cx| {
+                    editor.selected_text_range(false, window, cx)
+                })
+                .context("No caret")?
+                .range;
+            ensure!(
+                selection == (position..position),
+                "Go to {input}: {selection:?}"
+            );
+            window.request_virtual_keyboard();
+            cx.notify();
+            Ok(())
+        })??;
+    }
+    let range = "app/components/RequestBuilder.ts:1-2";
+    view.update_in(cx, |w, window, cx| {
+        w.open_finder(&Default::default(), window, cx);
+        w.input
+            .update(cx, |input, cx| input.set_text(range, window, cx));
+    })?;
+    wait_finder(view, cx, range).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.submit_return(window, cx);
+        ensure!(w.form.is_none() && w.tabs.len() == 2 && target == w.tabs[w.active].editor);
+        let selection = target
+            .update(cx, |editor, cx| {
+                editor.selected_text_range(false, window, cx)
+            })
+            .context("No selection")?
+            .range;
+        ensure!(selection == (0..18), "Selected {selection:?}");
+        ensure!(target.read(cx).text(cx) == original);
+        w.history = Default::default();
+        target.update(cx, |field, cx| {
+            field.set_selected_text_range(13..17, window, cx)
+        });
+        w.activate(0, window, cx);
+        target.update(cx, |field, cx| {
+            field.replace_text_in_range(Some(0..0), "// ", window, cx)
+        });
+        window.request_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Back)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 1 && w.history.available(false));
+        target.update(cx, |field, cx| -> Result<()> {
+            let range = field
+                .selected_text_range(false, window, cx)
+                .context("No historical selection")?
+                .range;
+            ensure!(range == (16..20), "Shifted range {range:?}");
+            field.undo(&Undo, window, cx);
+            ensure!(field.text(cx) == original);
+            field.set_selected_text_range(13..17, window, cx);
+            Ok(())
+        })?;
+        window.request_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    wait_responder(&commands, target.entity_id(), true, cx).await?;
+    commands.send(Command::Forward)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 0 && w.history.available(true));
+        w.close(1, window, cx);
+        ensure!(w.tabs.len() == 1);
+        w.navigate_history(true, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 1 && w.tabs.len() == 2);
+        let reopened = &w.tabs[1].editor;
+        ensure!(reopened != &target);
+        let range = reopened
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx))
+            .context("Reopened selection")?
+            .range;
+        ensure!(range == (13..17), "Reopened {range:?}");
+        eprintln!("ZED_IOS_HISTORY_OK UIKit · back · forward · anchor · reopen");
+        w.close(1, window, cx);
+        w.open_finder(
+            &workspace::ToggleFileFinder {
+                include_ignored: Some(true),
+                separate_history: true,
+            },
+            window,
+            cx,
+        );
+        Ok(())
+    })??;
+    wait_finder(view, cx, "").await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.finder
+                .rows
+                .first()
+                .is_some_and(|s| s == "app/components/RequestBuilder.ts")
+        );
+        ensure!(
+            w.finder
+                .rows
+                .iter()
+                .any(|s| s == "app/generated/RequestBuilder.ts")
+        );
+        w.dismiss(window, cx);
+        w.close(0, window, cx);
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    std::fs::remove_dir_all(source)?;
+    eprintln!("ZED_IOS_FINDER_OK UIKit · filters · history · UTF-16 · absolute · relative · range");
     Ok(())
 }

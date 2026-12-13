@@ -721,9 +721,7 @@ impl Workspace {
                 } else {
                     query.text.clone()
                 }))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.present(Form::ProjectFind, window, cx)),
-                ),
+                .on_click(cx.listener(|this, _, window, cx| this.open_project_find(window, cx))),
         );
         let mut options = row().flex_none().justify_around();
         for (index, (glyph, active)) in [
@@ -971,5 +969,103 @@ impl Workspace {
                 .h(px(44.)),
             ),
         )
+    }
+}
+
+impl Workspace {
+    pub(super) fn finder_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        use theme::ActiveTheme;
+        let finder = &self.finder;
+        let header = header
+            .pl_1()
+            .h(px(46.))
+            .child(form_field(cx.theme()).child(self.input.clone()))
+            .child(
+                button(
+                    cx,
+                    "finder-keyboard",
+                    "keyboard",
+                    "",
+                    MUTED,
+                    |_, window, _| window.dismiss_virtual_keyboard(),
+                )
+                .size(px(44.)),
+            );
+        let mut list = div()
+            .id("finder-results")
+            .track_scroll(&self.action_scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        let revision = finder.revision;
+        if finder.pending() {
+            list = list.child(note("Recherche…", BLUE));
+        } else if self.input.read(cx).text(cx).len() > 1024 {
+            list = list.child(note("Recherche trop longue", ORANGE));
+        } else if finder.rows.is_empty() && finder.message.is_empty() {
+            list = list.child(note("Aucun fichier trouvé", MUTED));
+        }
+        for (index, path) in finder.rows.iter().enumerate() {
+            let open = self.tabs.iter().find(|t| t.path == *path);
+            let detail = if parent(path).is_empty() {
+                "Racine du projet"
+            } else {
+                parent(path)
+            };
+            let item = row()
+                .id(("finder-row", index))
+                .gap_2()
+                .px_3()
+                .min_h(px(48.))
+                .py_1()
+                .when(index == finder.selected, |el| el.bg(rgb(SELECT)))
+                .child(file_icon(path))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().truncate().child(leaf(path).to_owned()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(detail.to_owned()),
+                        ),
+                )
+                .when_some(open, |el, tab| {
+                    el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(BLUE))
+                            .child(if tab.dirty { "Modifié" } else { "Ouvert" }),
+                    )
+                })
+                .when(open.is_none() && finder.recent(path), |el| {
+                    el.child(icon("clock", MUTED))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_path(revision, index, window, cx)
+                }));
+            list = list.child(item);
+        }
+        if !finder.message.is_empty() {
+            list = list.child(note(finder.message.clone(), ORANGE));
+        }
+        list = list.child(
+            button(
+                cx,
+                "finder-ignored",
+                if finder.ignored { "check" } else { "circle" },
+                "Inclure les fichiers ignorés",
+                if finder.ignored { BLUE } else { MUTED },
+                |this, _, cx| {
+                    this.finder.ignored = !this.finder.ignored;
+                    this.scan_paths(cx);
+                },
+            )
+            .h(px(44.)),
+        );
+        panel.child(header).child(list)
     }
 }

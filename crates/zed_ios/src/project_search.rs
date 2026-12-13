@@ -23,7 +23,7 @@ pub struct Query {
 }
 
 pub struct Plan {
-    pattern: Regex,
+    pattern: Option<Regex>,
     include: Gitignore,
     exclude: Gitignore,
     pub query: Query,
@@ -53,6 +53,7 @@ pub struct Hit {
 
 #[derive(Default)]
 pub struct Report {
+    pub paths: Vec<String>,
     pub hits: Vec<Hit>,
     pub skipped: usize,
     pub scanned: usize,
@@ -111,7 +112,7 @@ impl Query {
             builder.add_line(None, line)?;
         }
         Ok(Plan {
-            pattern,
+            pattern: Some(pattern),
             include: include.build()?,
             exclude: exclude.build()?,
             query: self,
@@ -122,6 +123,21 @@ impl Query {
 }
 
 impl Plan {
+    #[cfg(target_os = "ios")]
+    pub fn file_names(ignored: bool, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            pattern: None,
+            include: Gitignore::empty(),
+            exclude: Gitignore::empty(),
+            query: Query {
+                ignored,
+                ..Default::default()
+            },
+            buffers: Default::default(),
+            cancelled,
+        }
+    }
+
     fn accepts(&self, path: &str, folder: bool) -> bool {
         !self
             .exclude
@@ -141,7 +157,13 @@ impl Plan {
         let mut line = 1;
         let mut column = 1;
         let digest = std::cell::OnceCell::new();
-        for (index, captures) in self.pattern.captures_iter(text).enumerate() {
+        for (index, captures) in self
+            .pattern
+            .as_ref()
+            .context("Motif manquant")?
+            .captures_iter(text)
+            .enumerate()
+        {
             let found = captures.get(0).context("Correspondance absente")?;
             if self.cancelled.load(Ordering::Relaxed)
                 || report.hits.len() >= LIMIT
@@ -287,6 +309,10 @@ impl Plan {
                     folders.push((path, rules.clone()));
                     continue;
                 }
+                if self.pattern.is_none() {
+                    report.paths.push(path);
+                    continue;
+                }
                 if let Some(text) = self.buffers.get(&path) {
                     bytes += text.len();
                     self.collect(&path, text, &mut report)?;
@@ -336,6 +362,7 @@ mod tests {
         assert_eq!(results.hits[1].column, 9);
         assert_eq!(hit.path, "src/ui/lib.rs");
         assert_eq!(results.skipped, 0);
+        assert!(results.paths.is_empty());
         assert!(plan.buffers.is_empty() && !plan.query.ignored);
         assert_eq!(hit.preview, "CAFÉ et café");
         assert_eq!(hit.hash, hash(text));

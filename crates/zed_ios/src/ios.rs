@@ -49,6 +49,8 @@ pub(crate) mod modal;
 use editor_commands::{Command, EditorCommands};
 #[path = "entry_rename.rs"]
 mod entry_rename;
+#[path = "ex.rs"]
+mod ex;
 #[path = "finder.rs"]
 mod finder;
 #[path = "html.rs"]
@@ -156,6 +158,7 @@ struct Document {
     query: String,
     find_draft: Option<Entity<Editor>>,
     find: search::Controls,
+    ex_history: crate::buffer_find::History,
     _subscription: gpui::Subscription,
     _completion_observer: gpui::Subscription,
 }
@@ -242,6 +245,7 @@ enum Form {
     Address,
     Find,
     ModalFind,
+    Ex,
     Trust(Remote, String),
     Close(Entity<Editor>, String, tab_session::Batch),
     Copy,
@@ -435,6 +439,7 @@ struct Workspace {
     project_find: project_find::State,
     search: Option<search::Search>,
     modal_find: Option<modal_find::Session>,
+    ex: Option<ex::Session>,
 }
 
 impl Workspace {
@@ -513,6 +518,7 @@ impl Workspace {
             project_find: Default::default(),
             search: None,
             modal_find: None,
+            ex: None,
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -636,6 +642,7 @@ impl Workspace {
             Form::ProjectFind(_) => "Rechercher dans le projet",
             Form::ProjectFilter => "*.rs, src/**, !tests/",
             Form::Find => "Rechercher dans le fichier",
+            Form::Ex => "Commande Vim",
             Form::ModalFind => "Motif de recherche",
             Form::Project => "Nom du projet",
             Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
@@ -643,10 +650,14 @@ impl Workspace {
             Form::Trust(..) | Form::Close(..) => "",
         };
         self.tree_menu = false;
-        if matches!(form, Form::Find | Form::ModalFind | Form::GoToLine) {
+        if matches!(
+            form,
+            Form::Find | Form::ModalFind | Form::Ex | Form::GoToLine
+        ) {
             self.preview.hide_single();
         }
         self.suspend_find();
+        self.clear_ex(window, cx);
         self.clear_modal_find(window, cx);
         self.clear_find(cx);
         let mut target = self
@@ -715,6 +726,8 @@ impl Workspace {
                                 this.palette.selected = None;
                                 this.action_scroll.scroll_to_item(0);
                                 cx.notify();
+                            } else if matches!(this.form, Some(Form::Ex)) {
+                                this.ex_changed(window, cx);
                             } else if matches!(this.form, Some(Form::ModalFind)) {
                                 this.update_modal_find(false, window, cx);
                             } else {
@@ -768,6 +781,7 @@ impl Workspace {
         cx.notify();
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_ex(window, cx);
         self.clear_modal_find(window, cx);
         if matches!(self.form, Some(Form::Find))
             && let Some(tab) = self.tabs.get_mut(self.active)
@@ -1136,6 +1150,7 @@ impl Workspace {
                 self.dismiss(window, cx);
                 self.run_project_find(cx);
             }
+            Form::Ex => self.submit_ex(window, cx)?,
             Form::ModalFind => self.update_modal_find(true, window, cx),
             Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
@@ -1954,6 +1969,7 @@ impl Workspace {
             query: String::new(),
             find_draft: None,
             find: Default::default(),
+            ex_history: Default::default(),
             _subscription: subscription,
             _completion_observer: completion_observer,
         }

@@ -1,3 +1,7 @@
+#[cfg(target_os = "ios")]
+#[path = "ios_ex.rs"]
+pub(super) mod ios_ex;
+
 use anyhow::{Result, anyhow};
 use collections::{HashMap, HashSet};
 use command_palette_hooks::{CommandInterceptItem, CommandInterceptResult};

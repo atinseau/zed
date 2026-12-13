@@ -246,3 +246,15 @@ impl IosSearchMotion {
         });
     }
 }
+
+pub fn ios_substituted(editor: &Entity<Editor>, query: String, window: &mut Window, cx: &mut App) {
+    if let Some(addon) = editor.read(cx).addon::<VimAddon>().cloned() {
+        addon.entity.update(cx, |v, cx| {
+            if v.mode.is_visual() {
+                v.switch_mode(Mode::Normal, false, window, cx);
+            }
+            v.search.direction = workspace::searchable::Direction::Next;
+            Vim::globals(cx).registers.insert('/', query.into());
+        });
+    }
+}

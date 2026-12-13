@@ -816,6 +816,37 @@ impl Vim {
 }
 
 impl Replacement {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn for_ios(
+        self,
+        previous: &str,
+        scope: std::ops::Range<usize>,
+        cx: &gpui::App,
+    ) -> crate::IosSubstitution {
+        let query = if self.search.is_empty() {
+            previous.to_owned()
+        } else {
+            self.search
+        };
+        let settings = EditorSettings::get_global(cx);
+        let case = self.case_sensitive.unwrap_or_else(|| {
+            if settings.use_smartcase_search {
+                query.chars().any(char::is_uppercase)
+            } else {
+                settings.search.case_sensitive
+            }
+        });
+        crate::IosSubstitution {
+            query,
+            scope,
+            replacement: self.replacement,
+            case,
+            global: VimSettings::get_global(cx).gdefault != self.flag_g,
+            count_only: self.flag_n,
+            confirm: self.flag_c,
+        }
+    }
+
     // convert a vim query into something more usable by zed.
     // we don't attempt to fully convert between the two regex syntaxes,
     // but we do flip \( and \) to ( and ) (and vice-versa) in the pattern,

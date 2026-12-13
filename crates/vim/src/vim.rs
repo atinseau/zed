@@ -5,6 +5,11 @@ mod test;
 
 mod change_list;
 mod command;
+#[cfg(target_os = "ios")]
+pub use command::{
+    CountCommand, VisualCommand,
+    ios_ex::{IosEx, IosSubstitution, parse_ios_ex},
+};
 mod digraph;
 mod helix;
 mod indent;
@@ -279,7 +284,7 @@ actions!(
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
-pub use ios::{IosQuery, IosSearch, IosSearchMotion, ios_mode, ios_tab_count};
+pub use ios::{IosQuery, IosSearch, IosSearchMotion, ios_mode, ios_substituted, ios_tab_count};
 #[cfg(target_os = "ios")]
 pub use normal::search::SearchSubmit as IosSearchSubmit;
 #[cfg(target_os = "ios")]
@@ -530,6 +535,9 @@ pub(crate) struct Vim {
     pub(crate) replacements: Vec<(Range<editor::Anchor>, String)>,
 
     pub(crate) stored_visual_mode: Option<(Mode, Vec<bool>)>,
+    // The mobile editor has no desktop Workspace or workspace database.
+    #[cfg(target_os = "ios")]
+    ios_marks: HashMap<String, (gpui::EntityId, Vec<Anchor>)>,
 
     pub(crate) current_tx: Option<TransactionId>,
     pub(crate) current_anchor: Option<Selection<Anchor>>,
@@ -599,6 +607,8 @@ impl Vim {
             replacements: Vec::new(),
 
             stored_visual_mode: None,
+            #[cfg(target_os = "ios")]
+            ios_marks: HashMap::default(),
             current_tx: None,
             undo_last_line_tx: None,
             current_anchor: None,

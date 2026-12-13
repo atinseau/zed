@@ -272,9 +272,6 @@ impl Vim {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(workspace) = self.workspace(window, cx) else {
-            return;
-        };
         if name == "`" {
             name = "'".to_string();
         }
@@ -282,6 +279,14 @@ impl Vim {
             // Not allowed marks
             return;
         }
+        let Some(workspace) = self.workspace(window, cx) else {
+            #[cfg(target_os = "ios")]
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.ios_marks
+                    .insert(name, (buffer_entity.entity_id(), anchors));
+            }
+            return;
+        };
         let entity_id = workspace.entity_id();
         Vim::update_globals(cx, |vim_globals, cx| {
             let Some(marks_state) = vim_globals.marks.get(&entity_id) else {
@@ -323,6 +328,13 @@ impl Vim {
                 .collect::<Vec<Anchor>>();
             return Some(Mark::Local(anchors));
         }
+        #[cfg(target_os = "ios")]
+        if let Some((id, anchors)) = self.ios_marks.get(name) {
+            let snapshot = editor.buffer().read(cx).read(cx);
+            return (*id == editor.buffer().entity_id()
+                && anchors.iter().all(|a| a.is_valid(&snapshot)))
+            .then(|| Mark::Local(anchors.clone()));
+        }
         VimGlobals::update_global(cx, |globals, cx| {
             let workspace_id = self.workspace(window, cx)?.entity_id();
             globals
@@ -333,13 +345,17 @@ impl Vim {
     }
 
     pub fn delete_mark(
-        &self,
+        &mut self,
         name: String,
         editor: &mut Editor,
         window: &mut Window,
         cx: &mut App,
     ) {
         let Some(workspace) = self.workspace(window, cx) else {
+            #[cfg(target_os = "ios")]
+            if name != "'" && name != "`" {
+                self.ios_marks.remove(&name);
+            }
             return;
         };
         if name == "`" || name == "'" {

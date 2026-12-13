@@ -220,6 +220,17 @@ pub(crate) fn step(current: Option<usize>, count: usize, direction: Direction) -
     })
 }
 
+/// Without the global flag Ex replaces the first match of each line.
+/// Ranges are sorted byte offsets returned by Zed's search engine.
+pub(crate) fn first_per_line(text: &str, hits: &mut Vec<Range<usize>>) {
+    let mut previous = None;
+    hits.retain(|hit| {
+        let first = previous.is_none_or(|start| text[start..hit.start].contains('\n'));
+        previous = Some(hit.start);
+        first
+    });
+}
+
 /// Vim starts strictly beyond the current match, wraps in either direction and
 /// accepts counts that can be much larger than the number of matches.
 pub(crate) fn modal_match_index(
@@ -265,6 +276,13 @@ mod tests {
         ] {
             assert_eq!(modal_match_index(&h, cursor, backwards, count), Some(index));
         }
+    }
+
+    #[test]
+    fn ex_first_match_on_each_line() {
+        let mut hits = vec![0..2, 2..4, 5..5, 6..10, 10..11, 13..14];
+        first_per_line("éé\n\n🍎z\n\nz", &mut hits);
+        assert_eq!(hits, [0..2, 5..5, 6..10, 13..14]);
     }
 
     fn offsets(text: &str, query: &str) -> Vec<Range<usize>> {

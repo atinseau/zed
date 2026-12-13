@@ -276,6 +276,7 @@ impl Workspace {
                     "Dans la sélection".into()
                 }
                 Form::Find => "Chercher".into(),
+                Form::Ex => "Commande Vim".into(),
                 Form::ModalFind => self
                     .tabs
                     .get(self.active)
@@ -2733,6 +2734,49 @@ impl Workspace {
             Form::ThreadName(..) => "Renommer",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
+            Form::Ex => {
+                let Some(state) = self.ex.as_ref() else {
+                    return prompt;
+                };
+                let mut bar = row()
+                    .gap_1()
+                    .child(div().px_1().text_color(rgb(BLUE)).child(":"));
+                if let Some(position) = state.review_position() {
+                    bar = bar.track_focus(&state.review_focus).child(label(position));
+                    for (id, text, choice) in [
+                        ("ex-yes", "Oui", ex::Choice::Yes),
+                        ("ex-no", "Non", ex::Choice::No),
+                        ("ex-all", "Tout", ex::Choice::All),
+                    ] {
+                        bar = bar.child(
+                            button(cx, id, "", text, BLUE, move |w, window, cx| {
+                                w.ex_choice(choice, window, cx)
+                            })
+                            .h(px(44.)),
+                        );
+                    }
+                } else {
+                    bar = bar.child(form_field(cx.theme()).child(self.input.clone()));
+                    for (id, icon, older) in [
+                        ("ex-older", "chevron_up", true),
+                        ("ex-newer", "chevron_down", false),
+                    ] {
+                        bar = bar.child(
+                            button(cx, id, icon, "", TEXT, move |w, window, cx| {
+                                w.ex_history(older, window, cx)
+                            })
+                            .size(px(44.)),
+                        );
+                    }
+                    bar = bar.child(
+                        button(cx, "ex-submit", "check", "", BLUE, |w, window, cx| {
+                            w.submit_return(window, cx)
+                        })
+                        .size(px(44.)),
+                    );
+                }
+                return prompt.py_1().child(bar);
+            }
             Form::ModalFind => {
                 let Some(state) = self.modal_find.as_ref() else {
                     return prompt;
@@ -3927,20 +3971,37 @@ impl Render for Workspace {
             .when(
                 self.settings.editing_mode != modal::EditingMode::Standard,
                 |root| {
-                    root.on_action(cx.listener(Workspace::start_modal_find))
-                        .on_action(cx.listener(|w, _: &vim::IosSearchSubmit, window, cx| {
-                            if matches!(w.form, Some(Form::ModalFind)) {
-                                w.submit_return(window, cx);
+                    root.capture_action(cx.listener(|w, _: &vim::CountCommand, window, cx| {
+                        cx.stop_propagation();
+                        let count = vim::ios_tab_count(cx).unwrap_or(1);
+                        w.open_ex(
+                            if count > 1 {
+                                format!(".,.+{}", count - 1)
                             } else {
-                                cx.propagate();
-                            }
-                        }))
-                        .on_action(cx.listener(|w, _: &vim::IosGoToTab, window, cx| {
-                            w.modal_tab(true, window, cx)
-                        }))
-                        .on_action(cx.listener(|w, _: &vim::IosGoToPreviousTab, window, cx| {
-                            w.modal_tab(false, window, cx)
-                        }))
+                                ".".into()
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .capture_action(cx.listener(|w, _: &vim::VisualCommand, window, cx| {
+                        cx.stop_propagation();
+                        w.open_ex("'<,'>".into(), window, cx);
+                    }))
+                    .on_action(cx.listener(Workspace::start_modal_find))
+                    .on_action(cx.listener(|w, _: &vim::IosSearchSubmit, window, cx| {
+                        if matches!(w.form, Some(Form::ModalFind)) {
+                            w.submit_return(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|w, _: &vim::IosGoToTab, window, cx| {
+                        w.modal_tab(true, window, cx)
+                    }))
+                    .on_action(cx.listener(
+                        |w, _: &vim::IosGoToPreviousTab, window, cx| w.modal_tab(false, window, cx),
+                    ))
                 },
             )
             .on_action(cx.listener(|w, _: &vim::ToggleVimMode, window, cx| {
@@ -4103,6 +4164,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &ShowProjects, window, cx| {
                 workspace.toggle(Panel::Projects, window, cx)
             }))
+            .on_action(
+                cx.listener(|w, _: &zed_actions::command_palette::Toggle, window, cx| {
+                    if w.settings.editing_mode != modal::EditingMode::Standard
+                        && w.accepts_editor_commands(window, cx)
+                    {
+                        w.open_ex(String::new(), window, cx);
+                    } else {
+                        w.open_palette(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &ShowActions, window, cx| {
                 workspace.open_palette(window, cx)
             }))
@@ -4152,6 +4224,12 @@ impl Render for Workspace {
                     if workspace.form.is_some()
                         && !matches!(workspace.form, Some(Form::Close(..) | Form::Trust(..)))
                     {
+                        if matches!(workspace.form, Some(Form::Ex))
+                            && workspace.ex_key(&event.keystroke.key, window, cx)
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if matches!(
                             workspace.form,
                             Some(

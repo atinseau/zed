@@ -9,6 +9,8 @@ struct Files {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
     interrupted: bool,
     remaining: Option<usize>,
+    short_read_on: Option<usize>,
+    source_opens: usize,
 }
 
 impl russh_sftp::server::Handler for Files {
@@ -65,6 +67,9 @@ impl russh_sftp::server::Handler for Files {
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        if path == "/project/source" {
+            self.source_opens += 1;
+        }
         if flags.contains(OpenFlags::CREATE) {
             if !flags.contains(OpenFlags::EXCLUDE) || self.files.contains_key(path.as_bytes()) {
                 return Err(StatusCode::Failure);
@@ -86,6 +91,11 @@ impl russh_sftp::server::Handler for Files {
         _: u64,
         mut data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if self.short_read_on == Some(2) {
+            // The source grows between the two save comparisons.
+            self.files
+                .insert(b"/project/source".to_vec(), b"abcdef".to_vec());
+        }
         let file = self
             .files
             .get_mut(handle.as_bytes())
@@ -101,6 +111,19 @@ impl russh_sftp::server::Handler for Files {
         }
         file.extend(data);
         Err(StatusCode::Ok)
+    }
+    async fn fsetstat(
+        &mut self,
+        _: u32,
+        _: SftpHandle,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        Err(StatusCode::Ok)
+    }
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
+        let path =
+            String::from_utf8(handle.as_bytes().to_vec()).map_err(|_| StatusCode::Failure)?;
+        self.lstat(id, path.into()).await
     }
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
         self.lstat(id, path).await
@@ -126,6 +149,13 @@ impl russh_sftp::server::Handler for Files {
             .files
             .get(handle.as_bytes())
             .ok_or(StatusCode::NoSuchFile)?;
+        let file = if handle.as_bytes() == b"/project/source"
+            && self.short_read_on == Some(self.source_opens)
+        {
+            file.get(..3).ok_or(StatusCode::Failure)?
+        } else {
+            file.as_slice()
+        };
         let data = file
             .get(offset as usize..)
             .filter(|bytes| !bytes.is_empty())
@@ -256,6 +286,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(!session.try_exists("/project/code/cancel").await?);
             let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
             ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
+            check_short_reads().await?;
             check_descendants().await?;
             let mut alias = remote.clone();
             let mut file = create(&session,"/other/file").await?;
@@ -298,6 +329,35 @@ async fn check_descendants() -> Result<()> {
         };
         let result = resolve(&remote, "src/config", &operation, redirected).await;
         ensure!(result.is_err());
+    }
+    Ok(())
+}
+
+async fn check_short_reads() -> Result<()> {
+    let save = Operation::Save {
+        base: "abc".into(),
+        text: "edited".into(),
+    };
+    let remote = Remote::parse("test@host")?;
+    for (operation, short_read) in [(&Operation::Read, 1), (&save, 1), (&save, 2)] {
+        let (client, server) = tokio::io::duplex(65536);
+        let source = if short_read == 1 { "abcdef" } else { "abc" };
+        let files = Files {
+            files: BTreeMap::from([(b"/project/source".to_vec(), source.as_bytes().to_vec())]),
+            interrupted: true,
+            short_read_on: Some(short_read),
+            ..Default::default()
+        };
+        let task = tokio::spawn(russh_sftp::server::run(server, files));
+        let session = SftpSession::new(client).await?;
+        let error = transfer(&session, &remote, "source", operation)
+            .await
+            .err()
+            .context("accepted short read")?;
+        ensure!(error.to_string().contains("Lecture SFTP incomplète"));
+        ensure!(read(&session, "/project/source").await? == "abcdef");
+        session.close().await?;
+        task.abort();
     }
     Ok(())
 }

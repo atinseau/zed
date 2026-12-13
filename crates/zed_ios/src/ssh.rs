@@ -96,13 +96,39 @@ async fn read(session: &SftpSession, path: &str) -> Result<String> {
         attributes.is_regular() && attributes.len() <= storage::MAX,
         "Fichier non standard ou supérieur à 2 Mio"
     );
+    let mut file = session.open(path).await?;
+    let opened_size = match file.metadata().await {
+        Ok(opened) => {
+            ensure!(
+                opened.permissions.is_none() || opened.is_regular(),
+                "Fichier distant non standard"
+            );
+            opened.size
+        }
+        Err(SftpError::Status(status))
+            if status.status_code == russh_sftp::protocol::StatusCode::OpUnsupported =>
+        {
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let expected = opened_size
+        .or(attributes.size)
+        .context("Taille distante inconnue")?;
+    ensure!(
+        expected <= storage::MAX && attributes.size.is_none_or(|size| size == expected),
+        "Taille du fichier distant modifiée"
+    );
     let mut bytes = Vec::new();
-    session
-        .open(path)
-        .await?
+    (&mut file)
         .take(storage::MAX + 1)
         .read_to_end(&mut bytes)
         .await?;
+    file.close().await?;
+    ensure!(
+        bytes.len() as u64 == expected,
+        "Lecture SFTP incomplète ou fichier modifié"
+    );
     storage::decode(bytes)
 }
 

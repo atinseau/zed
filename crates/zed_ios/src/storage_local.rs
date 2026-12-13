@@ -61,6 +61,16 @@ pub(super) fn check(status: c_int) -> io::Result<()> {
     }
 }
 
+pub(super) fn preserve_permissions(file: &File, original: &std::fs::Metadata) -> Result<()> {
+    let staged = file.metadata()?;
+    ensure!(
+        staged.uid() == original.uid() && staged.gid() == original.gid(),
+        "Propriétaire ou groupe différent. Enregistrez une copie."
+    );
+    file.set_permissions(original.permissions())?;
+    Ok(())
+}
+
 pub(super) struct Directory(File);
 
 impl Directory {
@@ -206,7 +216,7 @@ impl Directory {
                     bytes == base.as_bytes(),
                     "Conflit de versions. Enregistrez une copie."
                 );
-                file.set_permissions(metadata.permissions())?;
+                preserve_permissions(&file, &metadata)?;
                 ensure!(
                     self.document(&temporary)?.metadata()?.ino() == file.metadata()?.ino(),
                     "Copie temporaire modifiée"
@@ -392,7 +402,12 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     );
     ensure!(!file.try_exists()?);
     fs::write(&file, "base")?;
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640))?;
+    let original = file.metadata()?;
     project.publish(c"document", Some("base"), "edit", || Ok(()))?;
+    let saved = file.metadata()?;
+    ensure!(saved.uid() == original.uid() && saved.gid() == original.gid());
+    ensure!(saved.mode() & 0o777 == 0o640);
     ensure!(fs::read_to_string(&file)? == "edit");
     let copy = root.join("project/copy");
     ensure!(

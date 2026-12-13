@@ -12,6 +12,21 @@ struct Files {
     short_read_on: Option<usize>,
     source_opens: usize,
     staging_open: Option<StageOpen>,
+    source_owner: Option<(u32, u32)>,
+    staged_owner: Option<(u32, u32)>,
+    staged_path: Arc<OnceLock<String>>,
+    applied_mode: Arc<OnceLock<u32>>,
+}
+
+impl Files {
+    fn with_source(contents: &str) -> Self {
+        Self {
+            files: BTreeMap::from([(b"/project/source".to_vec(), contents.as_bytes().to_vec())]),
+            source_owner: Some((501, 20)),
+            staged_owner: Some((501, 20)),
+            ..Default::default()
+        }
+    }
 }
 
 enum StageOpen {
@@ -71,7 +86,7 @@ impl russh_sftp::server::Handler for Files {
         id: u32,
         path: SftpString,
         flags: OpenFlags,
-        _: FileAttributes,
+        attributes: FileAttributes,
     ) -> Result<Handle, StatusCode> {
         if path == "/project/source" {
             self.source_opens += 1;
@@ -82,6 +97,12 @@ impl russh_sftp::server::Handler for Files {
             }
             if matches!(self.staging_open, Some(StageOpen::Refuse)) {
                 return Err(StatusCode::PermissionDenied);
+            }
+            if attributes.permissions != Some(0o600) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if path.as_bytes().starts_with(b"/project/.zed-") {
+                self.staged_path.get_or_init(|| path.to_string());
             }
             self.files.insert(path.as_bytes().to_vec(), Vec::new());
             if matches!(self.staging_open, Some(StageOpen::Delay)) {
@@ -145,9 +166,15 @@ impl russh_sftp::server::Handler for Files {
     async fn fsetstat(
         &mut self,
         _: u32,
-        _: SftpHandle,
-        _: FileAttributes,
+        handle: SftpHandle,
+        attributes: FileAttributes,
     ) -> Result<Status, StatusCode> {
+        if !self.files.contains_key(handle.as_bytes()) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.applied_mode
+            .set(attributes.permissions.ok_or(StatusCode::Failure)?)
+            .map_err(|_| StatusCode::Failure)?;
         Err(StatusCode::Ok)
     }
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
@@ -164,6 +191,19 @@ impl russh_sftp::server::Handler for Files {
             .get(path.as_bytes())
             .ok_or(StatusCode::NoSuchFile)?;
         let mut attrs = FileAttributes::empty();
+        let (owner, mode) = if path == "/project/source" {
+            (self.source_owner, 0o640)
+        } else {
+            (
+                self.staged_owner,
+                self.applied_mode.get().copied().unwrap_or(0o600),
+            )
+        };
+        if let Some((uid, gid)) = owner {
+            attrs.uid = Some(uid);
+            attrs.gid = Some(gid);
+        }
+        attrs.permissions = Some(mode);
         attrs.set_regular(true);
         attrs.size = Some(file.len() as u64);
         Ok(Attrs { id, attrs })
@@ -319,6 +359,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created(DocumentParent::Untracked)));
             check_delayed_creates().await?;
             check_staging_open().await?;
+            check_save_access().await?;
             check_short_reads().await?;
             check_descendants().await?;
             let mut alias = remote.clone();
@@ -414,6 +455,54 @@ async fn check_descendants() -> Result<()> {
     Ok(())
 }
 
+async fn check_save_access() -> Result<()> {
+    let remote = Remote::parse("test@host")?;
+    let save = Operation::Save {
+        parent: DocumentParent::Untracked,
+        base: "original".into(),
+        text: "edited".into(),
+    };
+    let owner = Some((501, 20));
+    for (source_owner, staged_owner) in [
+        (owner, Some((501, 80))),
+        (owner, Some((502, 20))),
+        (owner, None),
+        (None, None),
+        (owner, owner),
+    ] {
+        let files = Files {
+            interrupted: true,
+            source_owner,
+            staged_owner,
+            ..Files::with_source("original")
+        };
+        let applied = files.applied_mode.clone();
+        let staged = files.staged_path.clone();
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(russh_sftp::server::run(server, files));
+        let session = SftpSession::new(client).await?;
+        let error = transfer(&session, &remote, "source", &save)
+            .await
+            .err()
+            .context("unexpected replacement")?;
+        if source_owner == owner && staged_owner == owner {
+            // This fixture does not advertise POSIX rename.
+            ensure!(error.to_string().contains("remplacement atomique"));
+            ensure!(applied.get() == Some(&0o640));
+        } else {
+            ensure!(error.to_string() == ACCESS_ERROR);
+            ensure!(applied.get().is_none());
+        }
+        if let Some(path) = staged.get() {
+            ensure!(!session.try_exists(path).await?);
+        }
+        ensure!(read(&session, "/project/source").await? == "original");
+        session.close().await?;
+        task.abort();
+    }
+    Ok(())
+}
+
 async fn check_short_reads() -> Result<()> {
     let save = Operation::Save {
         parent: DocumentParent::Untracked,
@@ -425,10 +514,9 @@ async fn check_short_reads() -> Result<()> {
         let (client, server) = tokio::io::duplex(65536);
         let source = if short_read == 1 { "abcdef" } else { "abc" };
         let files = Files {
-            files: BTreeMap::from([(b"/project/source".to_vec(), source.as_bytes().to_vec())]),
             interrupted: true,
             short_read_on: Some(short_read),
-            ..Default::default()
+            ..Files::with_source(source)
         };
         let task = tokio::spawn(russh_sftp::server::run(server, files));
         let session = SftpSession::new(client).await?;
@@ -455,9 +543,8 @@ async fn check_staging_open() -> Result<()> {
         let delayed = matches!(response, StageOpen::Delay);
         let (client, server) = tokio::io::duplex(65536);
         let files = Files {
-            files: BTreeMap::from([(b"/project/source".to_vec(), b"original".to_vec())]),
             staging_open: Some(response),
-            ..Default::default()
+            ..Files::with_source("original")
         };
         let task = tokio::spawn(russh_sftp::server::run(server, files));
         let session = SftpSession::new(client).await?;

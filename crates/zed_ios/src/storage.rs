@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -312,12 +313,16 @@ pub fn leaf(path: &str) -> &str {
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let directory = path.parent().context("Dossier absent")?;
     let temporary = directory.join(format!(".zed-{}", Uuid::new_v4()));
-    let mut file = fs::File::create_new(&temporary)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        if path.exists() {
-            fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
+        if path.try_exists()? {
+            local::preserve_permissions(&file, &fs::metadata(path)?)?;
         }
         fs::rename(&temporary, path)?;
         Ok(())

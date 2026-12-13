@@ -91,6 +91,13 @@ fn run_request<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 async fn read(session: &SftpSession, path: &str) -> Result<String> {
+    Ok(read_with_attributes(session, path).await?.0)
+}
+
+async fn read_with_attributes(
+    session: &SftpSession,
+    path: &str,
+) -> Result<(String, FileAttributes)> {
     let attributes = session.symlink_metadata(path).await?;
     ensure!(
         attributes.is_regular() && attributes.len() <= storage::MAX,
@@ -129,7 +136,35 @@ async fn read(session: &SftpSession, path: &str) -> Result<String> {
         bytes.len() as u64 == expected,
         "Lecture SFTP incomplète ou fichier modifié"
     );
-    storage::decode(bytes)
+    Ok((storage::decode(bytes)?, attributes))
+}
+
+const ACCESS_ERROR: &str =
+    "Impossible de conserver le propriétaire, le groupe ou les droits. Enregistrez une copie.";
+
+#[derive(PartialEq, Eq)]
+struct FileAccess {
+    owner: (u32, u32),
+    mode: u32,
+}
+
+impl FileAccess {
+    fn from_attributes(attributes: &FileAttributes) -> Result<Self> {
+        ensure!(attributes.is_regular(), ACCESS_ERROR);
+        Ok(Self {
+            owner: attributes.uid.zip(attributes.gid).context(ACCESS_ERROR)?,
+            mode: attributes.permissions.context(ACCESS_ERROR)? & 0o777,
+        })
+    }
+
+    fn check_private_stage(&self, attributes: &FileAttributes) -> Result<()> {
+        let staged = Self::from_attributes(attributes)?;
+        ensure!(
+            staged.owner == self.owner && staged.mode & 0o077 == 0,
+            ACCESS_ERROR
+        );
+        Ok(())
+    }
 }
 
 async fn create(
@@ -568,12 +603,13 @@ async fn transfer(
         }
         Operation::Read => Ok(Reply::Document(read(session, &path).await?, parent)),
         Operation::Copy(text) | Operation::Save { text, .. } => {
-            let mode = if let Operation::Save { base, .. } = operation {
+            let original = if let Operation::Save { base, .. } = operation {
+                let (contents, attributes) = read_with_attributes(session, &path).await?;
                 ensure!(
-                    &read(session, &path).await? == base,
+                    &contents == base,
                     "Conflit de versions. Enregistrez une copie."
                 );
-                session.metadata(&path).await?.permissions
+                Some((base, FileAccess::from_attributes(&attributes)?))
             } else {
                 None
             };
@@ -589,27 +625,42 @@ async fn transfer(
                 }
             };
             pending.staged = Some(Stage::Owned(temporary.clone()));
+            if let Some((_, access)) = &original {
+                access.check_private_stage(&file.metadata().await.context(ACCESS_ERROR)?)?;
+            }
             file.write_all(text.as_bytes()).await?;
             file.flush().await?;
-            if let Some(mode) = mode {
+            if let Some((_, access)) = &original {
+                // A new file can inherit a different group from its directory.
+                // Check the open handle before granting any of the original rights.
+                let current = session.symlink_metadata(&path).await?;
+                ensure!(
+                    FileAccess::from_attributes(&current)? == *access,
+                    ACCESS_ERROR
+                );
+                access.check_private_stage(&file.metadata().await.context(ACCESS_ERROR)?)?;
                 let mut attributes = FileAttributes::empty();
-                attributes.permissions = Some(mode & 0o777);
-                file.set_metadata(attributes).await?;
+                attributes.permissions = Some(access.mode);
+                file.set_metadata(attributes).await.context(ACCESS_ERROR)?;
             }
             file.shutdown().await?;
-            ensure!(
-                &read(session, &temporary).await? == text,
-                "Écriture incomplète"
-            );
-            let Operation::Save { base, .. } = operation else {
+            let (staged, attributes) = read_with_attributes(session, &temporary).await?;
+            ensure!(&staged == text, "Écriture incomplète");
+            let Some((base, access)) = original else {
                 // SFTP v3 RENAME must fail if the destination exists.
                 pending.destination = Some((path.clone(), parent.clone()));
                 session.rename(&temporary, &path).await?;
                 return Ok(Reply::Created(parent));
             };
             ensure!(
-                &read(session, &path).await? == base,
-                "Fichier modifié pendant le transfert"
+                FileAccess::from_attributes(&attributes)? == access,
+                ACCESS_ERROR
+            );
+            let (current, attributes) = read_with_attributes(session, &path).await?;
+            ensure!(&current == base, "Fichier modifié pendant le transfert");
+            ensure!(
+                FileAccess::from_attributes(&attributes)? == access,
+                ACCESS_ERROR
             );
             pending.destination = Some((path.clone(), parent));
             ensure!(

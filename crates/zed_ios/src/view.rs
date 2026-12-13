@@ -177,17 +177,32 @@ impl Workspace {
             >= px(650.)
     }
     fn copy_key(&mut self, cx: &mut Cx) {
-        match self
-            .profiles
-            .require_key_ready()
-            .and_then(|_| ssh::public_key())
-        {
-            Ok(key) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(key));
-                self.message("Clé publique copiée", false, cx);
-            }
-            Err(error) => self.message(error.to_string(), true, cx),
+        if self.busy {
+            return;
         }
+        if let Err(error) = self.profiles.require_key_ready() {
+            self.message(error.to_string(), true, cx);
+            return;
+        }
+        self.busy = true;
+        self.message("Lecture de la clé publique…", false, cx);
+        let job = cx.background_spawn(async { ssh::public_key() });
+        cx.spawn(async move |workspace, cx| {
+            let result = job.await;
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace.busy = false;
+                match result {
+                    Ok(key) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(key));
+                        workspace.message("Clé publique copiée", false, cx);
+                    }
+                    Err(error) => workspace.message(format!("SSH · {error:#}"), true, cx),
+                }
+            }) {
+                eprintln!("SSH: {error}");
+            }
+        })
+        .detach();
     }
     fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
         let mut header = row()

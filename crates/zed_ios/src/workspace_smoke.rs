@@ -91,6 +91,10 @@ fn check_documents(
     relative.root = "work".into();
     ensure!(view::remote_detail(&relative).ends_with("22\nwork"));
     workspace.project = None;
+    workspace.profiles.preparing_key = true;
+    ensure!(workspace.profiles.require_key_ready().is_err());
+    workspace.profiles.preparing_key = false;
+    workspace.profiles.require_key_ready()?;
     let missing = (0..12)
         .map(|index| format!("{} {index}.txt", "long ".repeat(36)))
         .collect::<Vec<_>>();
@@ -141,6 +145,14 @@ fn check_documents(
     let first = workspace.tabs[0].editor.clone();
     first.update(cx, |editor, cx| editor.set_text("unsaved", window, cx));
     workspace.tabs[0].dirty = true;
+    workspace.present(Form::Project, window, cx);
+    workspace
+        .input
+        .update(cx, |input, cx| input.set_text("created", window, cx));
+    workspace.busy = true;
+    workspace.project_created("created".into(), Ok(()), window, cx);
+    ensure!(!workspace.busy && workspace.error && workspace.notice.contains("modifiés"));
+    ensure!(workspace.project.is_none() && workspace.tabs[0].editor == first);
     ensure!(workspace.sidebar && workspace.header_title(true, true) == "● a.txt");
     ensure!(workspace.header_title(true, false) == "Zed");
     // Files may have removed the path even though its editor is still alive.
@@ -747,6 +759,31 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            workspace.present(Form::Project, window, cx);
+            workspace
+                .input
+                .update(cx, |input, cx| input.set_text(project.name(), window, cx));
+            workspace.apply(window, cx)?;
+            ensure!(workspace.busy && !workspace.error && !workspace.notice.is_empty());
+            Ok(())
+        })??;
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+            if !view.read_with(cx, |workspace, _| workspace.busy)? {
+                break;
+            }
+        }
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            ensure!(
+                !workspace.busy && workspace.error && matches!(workspace.form, Some(Form::Project))
+            );
+            ensure!(workspace.input.read(cx).text(cx) == project.name());
+            workspace.dismiss(window, cx);
+            Ok(())
+        })??;
         for (path, operation) in [
             ("new.rs", Operation::NewFile),
             ("new.rs", Operation::Read),

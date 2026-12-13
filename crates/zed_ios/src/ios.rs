@@ -430,10 +430,21 @@ impl Workspace {
             }
             Form::Project => {
                 self.can_switch()?;
-                storage::new_project(&text)?;
-                self.refresh_projects(cx);
-                self.dismiss(window, cx);
-                self.open_project(Project::Local(text), window, cx);
+                self.busy = true;
+                self.message("Création du projet…", false, cx);
+                let job = cx.background_spawn(async move {
+                    let result = storage::new_project(&text);
+                    (text, result)
+                });
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let (name, result) = job.await;
+                    if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.project_created(name, result, window, cx);
+                    }) {
+                        eprintln!("Project creation: {error}");
+                    }
+                })
+                .detach();
             }
             Form::File | Form::Folder | Form::Copy => {
                 ensure!(
@@ -561,6 +572,29 @@ impl Workspace {
             self.tabs[index].dirty = false;
             self.close(index, window, cx);
         }
+    }
+
+    fn project_created(
+        &mut self,
+        name: String,
+        result: Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        if let Err(error) = result {
+            self.message(format!("Création du projet · {error:#}"), true, cx);
+            return;
+        }
+        self.refresh_projects(cx);
+        if !matches!(self.form, Some(Form::Project)) || self.input.read(cx).text(cx).trim() != name
+        {
+            self.message(format!("Projet créé · {name}"), false, cx);
+            return;
+        }
+        self.dismiss(window, cx);
+        // open_project checks for edits made while the directory was being created.
+        self.open_project(Project::Local(name), window, cx);
     }
 
     fn can_switch(&self) -> Result<()> {

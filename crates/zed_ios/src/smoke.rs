@@ -7,18 +7,27 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     run(&directory, Operation::NewFolder)?;
     let path = join(&directory, "été.rs");
     let source = "// édition depuis iOS 🦀\nfn main() {}\n".to_string();
-    ensure!(matches!(run(&path, Operation::NewFile)?, Reply::Created));
+    let Reply::Created(parent) = run(&path, Operation::NewFile)? else {
+        anyhow::bail!("missing file creation")
+    };
     ensure!(run(&path, Operation::NewFile).is_err());
     let save = Operation::Save {
+        parent: parent.clone(),
         base: String::new(),
         text: source.clone(),
     };
     ensure!(matches!(run(&path, save.clone())?, Reply::Saved));
     ensure!(run(&path, save).is_err());
-    ensure!(matches!(run(&path, Operation::Read)?, Reply::Document(text) if text == source));
+    ensure!(
+        matches!(run(&path, Operation::Read)?, Reply::Document(text, opened) if text == source && opened == parent)
+    );
     let copy = join(&directory, "copie.rs");
-    run(&copy, Operation::Copy(source.clone()))?;
-    ensure!(matches!(run(&copy, Operation::Read)?, Reply::Document(text) if text == source));
+    ensure!(
+        matches!(run(&copy, Operation::Copy(source.clone()))?, Reply::Created(created) if created == parent)
+    );
+    ensure!(
+        matches!(run(&copy, Operation::Read)?, Reply::Document(text, opened) if text == source && opened == parent)
+    );
     ensure!(
         matches!(run(&directory, Operation::List)?, Reply::Entries(entries) if entries.len() == 2)
     );

@@ -133,6 +133,10 @@ impl Remote {
             canonical_root: Default::default(),
         })
     }
+    pub(super) fn is_paired(&self) -> bool {
+        self.paired_project.is_some()
+    }
+
     // The SSH panel identifies a profile before its session root is resolved.
     // Project switches still compare the full Remote, including canonical_root.
     pub fn same_profile(&self, other: &Self) -> bool {
@@ -385,6 +389,12 @@ pub fn decode(bytes: Vec<u8>) -> Result<String> {
     validate_text(&bytes)?;
     String::from_utf8(bytes).context("Fichier non UTF-8")
 }
+#[derive(Clone, PartialEq, Eq)]
+pub enum DocumentParent {
+    Untracked,
+    Mac(String),
+}
+
 #[derive(Clone)]
 pub enum Operation {
     List,
@@ -392,12 +402,16 @@ pub enum Operation {
     NewFile,
     NewFolder,
     Copy(String),
-    Save { base: String, text: String },
+    Save {
+        base: String,
+        text: String,
+        parent: DocumentParent,
+    },
 }
 pub enum Reply {
     Entries(Vec<Entry>),
-    Document(String),
-    Created,
+    Document(String, DocumentParent),
+    Created(DocumentParent),
     Saved,
     Trust(String),
 }
@@ -443,6 +457,7 @@ pub(crate) fn check_regressions() -> Result<()> {
     for operation in [
         Operation::Copy(invalid.clone()),
         Operation::Save {
+            parent: DocumentParent::Untracked,
             base: "original".into(),
             text: invalid,
         },
@@ -666,6 +681,7 @@ fn check_pairing() -> Result<()> {
         .as_ref()
         .context("missing pairing")?;
     let refreshed = parse(&profile, 100).context("renewed pairing")?.server;
+    ssh::regressions::check_paired(&active, &refreshed)?;
     let retry = || current_pairing(&snapshot, parse(&profile, 100), Some(&new_pin));
     ensure!(
         project

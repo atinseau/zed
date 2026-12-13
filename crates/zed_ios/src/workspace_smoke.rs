@@ -233,13 +233,25 @@ fn full_directory(
             folder: false,
         })
         .collect();
-    workspace.created("src".into(), Operation::NewFolder, window, cx);
+    workspace.created(
+        "src".into(),
+        Operation::NewFolder,
+        DocumentParent::Untracked,
+        window,
+        cx,
+    );
     ensure!(
         workspace.entries.len() == 2
             && workspace.entries[0].name == "src"
             && workspace.entries[0].folder
     );
-    workspace.created("src".into(), Operation::NewFile, window, cx);
+    workspace.created(
+        "src".into(),
+        Operation::NewFile,
+        DocumentParent::Untracked,
+        window,
+        cx,
+    );
     ensure!(
         workspace.entries.len() == 2
             && workspace.entries[1].name == "src"
@@ -253,7 +265,13 @@ fn full_directory(
             folder: false,
         })
         .collect();
-    workspace.created("last".into(), Operation::NewFolder, window, cx);
+    workspace.created(
+        "last".into(),
+        Operation::NewFolder,
+        DocumentParent::Untracked,
+        window,
+        cx,
+    );
     for form in [Form::File, Form::Folder, Form::Copy] {
         workspace.present(form.clone(), window, cx);
         workspace
@@ -268,7 +286,13 @@ fn full_directory(
             workspace.dismiss(window, cx);
         }
     }
-    workspace.created("rescue".into(), Operation::Copy("draft".into()), window, cx);
+    workspace.created(
+        "rescue".into(),
+        Operation::Copy("draft".into()),
+        DocumentParent::Untracked,
+        window,
+        cx,
+    );
     ensure!(workspace.entries.len() == storage::MAX_ENTRIES);
     ensure!(workspace.tabs[workspace.active].base == "draft");
     ensure!(workspace.error && workspace.notice.contains(&storage::MAX_ENTRIES.to_string()));
@@ -1388,7 +1412,12 @@ async fn save_and_close_on_disk(
             entries: Vec::new(),
             documents: paths
                 .iter()
-                .map(|path| (path.clone(), PreparedText::new("// hello\r\n".into())))
+                .map(|path| {
+                    (
+                        path.clone(),
+                        PreparedText::new("// hello\r\n".into(), DocumentParent::Untracked),
+                    )
+                })
                 .collect(),
             skipped: Vec::new(),
             active: paths[11].clone(),

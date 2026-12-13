@@ -1,4 +1,4 @@
-use crate::storage::{self, Operation, Remote, Reply};
+use crate::storage::{self, DocumentParent, Operation, Remote, Reply};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use russh::{
@@ -285,7 +285,7 @@ enum Stage {
 #[derive(Default)]
 struct PendingWrite {
     staged: Option<Stage>,
-    destination: Option<String>,
+    destination: Option<(String, DocumentParent)>,
 }
 
 async fn transfer_before(
@@ -319,14 +319,14 @@ async fn transfer_before(
         Some(Stage::Owned(path)) => path,
     };
 
-    if let Some(destination) = pending.destination {
+    if let Some((destination, parent)) = pending.destination {
         let reconciliation = timeout(Duration::from_secs(2), async {
             if session.try_exists(&staged).await? {
                 return Ok(None);
             }
             let actual = read(session, &destination).await?;
             match operation {
-                Operation::Copy(text) if actual == *text => Ok(Some(Reply::Created)),
+                Operation::Copy(text) if actual == *text => Ok(Some(Reply::Created(parent))),
                 Operation::Save { text, .. } if actual == *text => Ok(Some(Reply::Saved)),
                 _ => Err(anyhow::anyhow!("Contenu distant différent")),
             }
@@ -388,7 +388,7 @@ async fn directory_request(
     pending: &mut Option<String>,
 ) -> Result<Reply> {
     session.init().await.context("Service SFTP indisponible")?;
-    let path = resolve(server, relative, operation, async |path| {
+    let canonicalize = async |path: &str| {
         let file = session
             .realpath(path)
             .await?
@@ -397,8 +397,8 @@ async fn directory_request(
             .next()
             .context("Chemin distant absent")?;
         protocol_path(file.filename)
-    })
-    .await?;
+    };
+    let path = resolve(server, relative, operation, &canonicalize).await?;
     if matches!(operation, Operation::List) {
         return Ok(Reply::Entries(list(session, &path).await?.finish()));
     }
@@ -407,6 +407,7 @@ async fn directory_request(
     list(session, if parent.is_empty() { "/" } else { parent })
         .await?
         .require_space()?;
+    let (path, parent) = document_path(server, path, operation, canonicalize).await?;
     *pending = Some(path.clone());
     // An exclusive OPEN publishes an empty file without any data writes.
     // Once acknowledged, even a failed CLOSE can leave the entry in place.
@@ -442,7 +443,7 @@ async fn directory_request(
         }
     }
     *pending = None;
-    Ok(Reply::Created)
+    Ok(Reply::Created(parent))
 }
 
 async fn list(session: &RawSftpSession, path: &str) -> Result<storage::Listing> {
@@ -523,6 +524,34 @@ async fn resolve(
     Ok(path)
 }
 
+async fn document_path(
+    server: &Remote,
+    path: String,
+    operation: &Operation,
+    canonicalize: impl AsyncFn(&str) -> Result<String>,
+) -> Result<(String, DocumentParent)> {
+    if !server.is_paired() || matches!(operation, Operation::NewFolder) {
+        return Ok((path, DocumentParent::Untracked));
+    }
+
+    // Only the paired Mac resolves this namespace. Each subsequent operation
+    // verifies the parent on the server, including staging and both renames.
+    let bound = canonicalize(&format!("//current{path}")).await?;
+    let identity = bound
+        .strip_prefix("//")
+        .and_then(|bound| bound.strip_suffix(&path))
+        .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .context("Dossier Ce Mac non vérifié. Relancez mac-ssh.sh.")?;
+    let current = DocumentParent::Mac(identity.to_owned());
+    if let Operation::Save { parent, .. } = operation {
+        ensure!(
+            parent == &current,
+            "Le dossier du fichier a changé. Enregistrez une copie."
+        );
+    }
+    Ok((bound, current))
+}
+
 async fn transfer(
     session: &SftpSession,
     server: &Remote,
@@ -530,15 +559,14 @@ async fn transfer(
     operation: &Operation,
     pending: &mut PendingWrite,
 ) -> Result<Reply> {
-    let path = resolve(server, relative_path, operation, async |path| {
-        protocol_path(session.canonicalize(path).await?)
-    })
-    .await?;
+    let canonicalize = async |path: &str| protocol_path(session.canonicalize(path).await?);
+    let path = resolve(server, relative_path, operation, &canonicalize).await?;
+    let (path, parent) = document_path(server, path, operation, canonicalize).await?;
     match operation {
         Operation::List | Operation::NewFile | Operation::NewFolder => {
             bail!("Opération de dossier non valide")
         }
-        Operation::Read => Ok(Reply::Document(read(session, &path).await?)),
+        Operation::Read => Ok(Reply::Document(read(session, &path).await?, parent)),
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let mode = if let Operation::Save { base, .. } = operation {
                 ensure!(
@@ -575,15 +603,15 @@ async fn transfer(
             );
             let Operation::Save { base, .. } = operation else {
                 // SFTP v3 RENAME must fail if the destination exists.
-                pending.destination = Some(path.clone());
+                pending.destination = Some((path.clone(), parent.clone()));
                 session.rename(&temporary, &path).await?;
-                return Ok(Reply::Created);
+                return Ok(Reply::Created(parent));
             };
             ensure!(
                 &read(session, &path).await? == base,
                 "Fichier modifié pendant le transfert"
             );
-            pending.destination = Some(path.clone());
+            pending.destination = Some((path.clone(), parent));
             ensure!(
                 session.posix_rename(&temporary, &path).await?,
                 "Le serveur ne permet pas le remplacement atomique"

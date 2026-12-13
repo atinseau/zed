@@ -1,5 +1,6 @@
 use super::{
-    DirectoryIdentity, Listing, LocalProject, MAX, Operation, Reply, decode, leaf, parent,
+    DirectoryIdentity, DocumentParent, Listing, LocalProject, MAX, Operation, Reply, decode, leaf,
+    parent,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -266,21 +267,21 @@ impl Directory {
                     directory.directory(leaf(path))?.list()?.finish(),
                 ));
             }
-            Operation::Read => Reply::Document(directory.read(&name)?),
+            Operation::Read => Reply::Document(directory.read(&name)?, DocumentParent::Untracked),
             Operation::NewFile => {
                 directory.directory(".")?.list()?.require_space()?;
                 directory.create(&name)?;
-                Reply::Created
+                Reply::Created(DocumentParent::Untracked)
             }
             Operation::NewFolder => {
                 directory.create_folder(leaf(path))?;
-                return Ok(Reply::Created);
+                return Ok(Reply::Created(DocumentParent::Untracked));
             }
             Operation::Copy(text) => {
                 directory.publish(&name, None, text, || Ok(()))?;
-                Reply::Created
+                Reply::Created(DocumentParent::Untracked)
             }
-            Operation::Save { base, text } => {
+            Operation::Save { base, text, .. } => {
                 ensure!(
                     document_parents()?.get(path) == Some(&parent_identity),
                     "Le dossier du fichier a changé. Enregistrez une copie."
@@ -361,6 +362,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         Operation::NewFile,
         Operation::Copy("copy".into()),
         Operation::Save {
+            parent: DocumentParent::Untracked,
             base: "original".into(),
             text: "edited".into(),
         },
@@ -429,6 +431,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     fs::create_dir_all(source.join("nested"))?;
     fs::write(source.join("config"), "template")?;
     let save_config = Operation::Save {
+        parent: DocumentParent::Untracked,
         base: "template".into(),
         text: "reopened".into(),
     };
@@ -455,6 +458,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     ] {
         fs::write(source.join(path), base)?;
         let save = Operation::Save {
+            parent: DocumentParent::Untracked,
             base: base.into(),
             text: "edits".into(),
         };
@@ -484,6 +488,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         (
             "document",
             Operation::Save {
+                parent: DocumentParent::Untracked,
                 base: "edit".into(),
                 text: "draft".into(),
             },
@@ -504,7 +509,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     documents.perform(&reopened, "", &Operation::List)?;
     ensure!(reopened != snapshot);
     ensure!(
-        matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text) if text == "edit")
+        matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text, _) if text == "edit")
     );
     Ok(())
 }

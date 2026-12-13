@@ -302,7 +302,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(!session.try_exists("/project/code/file").await?);
             ensure!(matches!(
                 transfer(&session, &remote, "file", &copy).await?,
-                Reply::Created
+                Reply::Created(DocumentParent::Untracked)
             ));
             ensure!(
                 transfer(&session, &remote, "file", &Operation::Copy("other".into()))
@@ -316,7 +316,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(error.to_string() == "Délai SSH dépassé");
             ensure!(!session.try_exists("/project/code/cancel").await?);
             let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
-            ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
+            ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created(DocumentParent::Untracked)));
             check_delayed_creates().await?;
             check_staging_open().await?;
             check_short_reads().await?;
@@ -326,7 +326,7 @@ pub(crate) fn check() -> Result<()> {
             file.write_all(b"contents").await?;
             file.shutdown().await?;
             alias.root = "/other".into();
-            let operation = Operation::Save {base:"contents".into(),text:"edit".into()};
+            let operation = Operation::Save {parent:DocumentParent::Untracked,base:"contents".into(),text:"edit".into()};
             let error = transfer(&session,&alias,"file",&operation).await.err().context("alias changed")?;
             ensure!(error.to_string().contains("dossier distant a changé"));
             let storage::Project::Server(reopened) = storage::Project::Server(alias).for_open() else {anyhow::bail!("server missing")};
@@ -336,6 +336,53 @@ pub(crate) fn check() -> Result<()> {
             task.abort();
             Ok(())
         })
+}
+
+pub(crate) fn check_paired(original: &Remote, renewed: &Remote) -> Result<()> {
+    run_request(async {
+        let path = "/src/config";
+        let lookup =
+            async |path: &str| Ok(path.replace("//current", &format!("//{}", "a".repeat(64))));
+        let replaced =
+            async |path: &str| Ok(path.replace("//current", &format!("//{}", "b".repeat(64))));
+        for operation in [
+            Operation::Read,
+            Operation::NewFile,
+            Operation::Copy("template".into()),
+        ] {
+            let (bound, parent) = document_path(original, path.into(), &operation, lookup).await?;
+            ensure!(bound == format!("//{}{path}", "a".repeat(64)));
+            let save = Operation::Save {
+                parent,
+                base: "template".into(),
+                text: "edited".into(),
+            };
+            ensure!(document_path(renewed, path.into(), &save, lookup).await?.0 == bound);
+            let (_, reopened) =
+                document_path(renewed, path.into(), &Operation::Read, replaced).await?;
+            ensure!(
+                document_path(renewed, path.into(), &save, replaced)
+                    .await
+                    .is_err()
+            );
+            let save = Operation::Save {
+                parent: reopened,
+                base: "template".into(),
+                text: "edited".into(),
+            };
+            document_path(renewed, path.into(), &save, replaced).await?;
+        }
+        for invalid in [path.to_string(), format!("//{}/src/other", "a".repeat(64))] {
+            ensure!(
+                document_path(original, path.into(), &Operation::Read, async |_: &str| Ok(
+                    invalid.clone()
+                ))
+                .await
+                .is_err()
+            );
+        }
+        Ok(())
+    })
 }
 
 async fn check_descendants() -> Result<()> {
@@ -351,6 +398,7 @@ async fn check_descendants() -> Result<()> {
         Operation::NewFolder,
         Operation::Copy("draft".into()),
         Operation::Save {
+            parent: DocumentParent::Untracked,
             base: "template".into(),
             text: "edit".into(),
         },
@@ -368,6 +416,7 @@ async fn check_descendants() -> Result<()> {
 
 async fn check_short_reads() -> Result<()> {
     let save = Operation::Save {
+        parent: DocumentParent::Untracked,
         base: "abc".into(),
         text: "edited".into(),
     };
@@ -398,6 +447,7 @@ async fn check_short_reads() -> Result<()> {
 async fn check_staging_open() -> Result<()> {
     let remote = Remote::parse("test@host")?;
     let save = Operation::Save {
+        parent: DocumentParent::Untracked,
         base: "original".into(),
         text: "edited".into(),
     };

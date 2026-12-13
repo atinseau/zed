@@ -1,6 +1,9 @@
 use crate::{
     languages, ssh,
-    storage::{self, Entry, Operation, Project, Remote, Reply, Settings, join, leaf, parent},
+    storage::{
+        self, DocumentParent, Entry, Operation, Project, Remote, Reply, Settings, join, leaf,
+        parent,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use assets::Assets;
@@ -74,6 +77,7 @@ impl LineEndings {
 }
 
 struct Document {
+    parent: DocumentParent,
     language: Option<std::sync::Arc<language::Language>>,
     path: String,
     editor: Entity<Editor>,
@@ -164,6 +168,7 @@ fn list_directory(project: &Project, path: &str, pin: Option<String>) -> Result<
 }
 
 struct PreparedText {
+    parent: DocumentParent,
     base: String,
     line_endings: LineEndings,
     normalized: language::Rope,
@@ -171,11 +176,12 @@ struct PreparedText {
 }
 
 impl PreparedText {
-    fn new(base: String) -> Self {
+    fn new(base: String, parent: DocumentParent) -> Self {
         let mut text = base.clone();
         let buffer_ending = language::LineEnding::detect(&text);
         language::LineEnding::normalize(&mut text);
         Self {
+            parent,
             line_endings: LineEndings::detect(&base),
             base,
             normalized: language::Rope::from(text.as_str()),
@@ -222,9 +228,9 @@ impl Session {
             .take(MAX_RESTORED_TABS)
         {
             match storage::perform(&project, &path, &Operation::Read, None) {
-                Ok(Reply::Document(text)) => {
+                Ok(Reply::Document(text, parent)) => {
                     prepare_document(&path, &Operation::Read);
-                    documents.push_back((path, PreparedText::new(text)));
+                    documents.push_back((path, PreparedText::new(text, parent)));
                 }
                 _ => skipped.push(path),
             }
@@ -712,11 +718,11 @@ impl Workspace {
                 _ => None,
             };
             let response = storage::perform(&request.0, &request.1, &request.2, pin.clone());
-            if matches!(response, Ok(Reply::Document(_) | Reply::Created)) {
+            if matches!(response, Ok(Reply::Document(..) | Reply::Created(_))) {
                 prepare_document(&request.1, &request.2);
             }
             // A rescue copy may exceed the directory limit even with fewer visible rows.
-            let listing = if matches!(response, Ok(Reply::Created))
+            let listing = if matches!(response, Ok(Reply::Created(_)))
                 && matches!(request.2, Operation::Copy(_))
             {
                 Some(list_directory(&request.0, parent(&request.1), pin))
@@ -754,8 +760,10 @@ impl Workspace {
                         this.compact_panel = true;
                         this.remember(cx);
                     }
-                    Ok(Reply::Document(text)) => this.open_document(path, text, window, cx),
-                    Ok(Reply::Created) => {
+                    Ok(Reply::Document(text, parent)) => {
+                        this.open_file(path, text, parent, window, cx)
+                    }
+                    Ok(Reply::Created(parent)) => {
                         let warning = match listing {
                             Some(Ok(entries)) => {
                                 this.entries = entries;
@@ -764,7 +772,7 @@ impl Workspace {
                             Some(Err(error)) => Some(error),
                             None => None,
                         };
-                        this.created(path, operation, window, cx);
+                        this.created(path, operation, parent, window, cx);
                         if let Some(error) = warning {
                             this.message(
                                 format!("Copie enregistrée · Liste inaccessible · {error:#}"),
@@ -793,6 +801,7 @@ impl Workspace {
         &mut self,
         path: String,
         operation: Operation,
+        parent: DocumentParent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -820,7 +829,7 @@ impl Workspace {
             } else {
                 String::new()
             };
-            self.open_document(path, text, window, cx);
+            self.open_file(path, text, parent, window, cx);
         }
         if new_entry && full {
             self.message(
@@ -936,10 +945,22 @@ impl Workspace {
             cx,
         );
     }
+    #[cfg(target_env = "sim")]
     fn open_document(
         &mut self,
         path: String,
         text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(path, text, DocumentParent::Untracked, window, cx);
+    }
+
+    fn open_file(
+        &mut self,
+        path: String,
+        text: String,
+        parent: DocumentParent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -948,7 +969,7 @@ impl Workspace {
             return;
         }
         self.skipped.retain(|skipped| skipped != &path);
-        let document = self.create_document(path, PreparedText::new(text), window, cx);
+        let document = self.create_document(path, PreparedText::new(text, parent), window, cx);
         self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -1019,6 +1040,7 @@ impl Workspace {
             path,
             editor,
             buffer,
+            parent: text.parent,
             line_endings: text.line_endings,
             base: text.base,
             dirty: false,
@@ -1100,7 +1122,11 @@ impl Workspace {
             self.start(
                 project,
                 path,
-                Operation::Save { base, text },
+                Operation::Save {
+                    base,
+                    text,
+                    parent: tab.parent.clone(),
+                },
                 Some(saving),
                 window,
                 cx,

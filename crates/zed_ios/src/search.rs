@@ -16,6 +16,13 @@ fn offsets(text: &str, query: &str) -> Vec<usize> {
         .collect()
 }
 
+fn active_match_index(offsets: &[usize], query_len: usize, cursor: usize) -> Option<usize> {
+    let last = offsets.len().checked_sub(1)?;
+    // Match the desktop editor's forward search without allocating anchors for every hit.
+    let index = offsets.partition_point(|offset| offset + query_len < cursor);
+    Some(index.min(last))
+}
+
 fn step(current: Option<usize>, count: usize, direction: Direction) -> Option<usize> {
     if count == 0 {
         return None;
@@ -59,15 +66,20 @@ impl Search {
 
     fn show(&mut self, tab: &mut Document, window: &mut Window, cx: &mut App) -> Result<()> {
         let navigate = !self.pending.is_empty();
-        if self.current.is_none() && self.query == tab.query {
+        let mut select = navigate;
+        if self.current.is_none() && (!navigate || self.query == tab.query) {
             let selection = self.editor.update(cx, |editor, cx| {
                 editor
                     .selections
                     .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
-                    .range()
             });
-            if selection.end.0 - selection.start.0 == self.query.len() {
+            if self.query == tab.query && selection.end.0 - selection.start.0 == self.query.len() {
                 self.current = self.offsets.binary_search(&selection.start.0).ok();
+            }
+            if !navigate && self.current.is_none() {
+                self.current =
+                    active_match_index(&self.offsets, self.query.len(), selection.head().0);
+                select = true;
             }
         }
         for direction in self.pending.drain(..) {
@@ -106,7 +118,7 @@ impl Search {
                 cx,
             );
             editor.clear_background_highlights(HighlightKey::SelectedTextHighlight, cx);
-            if navigate {
+            if select {
                 editor.change_selections(
                     SelectionEffects::scroll(Autoscroll::center())
                         .from_search(true)
@@ -134,9 +146,14 @@ impl Workspace {
     }
 
     pub(super) fn refresh_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.form, Some(Form::Find)) {
-            return;
+        if matches!(self.form, Some(Form::Find)) && self.index_find(window, cx) {
+            self.show_find(window, cx);
         }
+    }
+
+    // Report newly available results. A navigation request must get its first step
+    // before showing them, just like a request queued during background indexing.
+    fn index_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let query = self.input.read(cx).text(cx);
         if let Some(tab) = self.tabs.get(self.active)
             && self
@@ -144,16 +161,16 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|search| search.matches(tab, &query, cx))
         {
-            return;
+            return false;
         }
         self.clear_find(cx);
         self.notice.clear();
         cx.notify();
         let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
+            return false;
         };
         if query.is_empty() || query.contains(['\r', '\n']) {
-            return;
+            return false;
         }
         let snapshot = tab.buffer.read(cx).text_snapshot();
         let mut search = Search {
@@ -169,8 +186,7 @@ impl Workspace {
         if snapshot.len() <= 64 * 1024 {
             search.offsets = offsets(&snapshot.text(), &search.query);
             self.search = Some(search);
-            self.show_find(window, cx);
-            return;
+            return true;
         }
         let query = search.query.clone();
         let revision = search.revision;
@@ -208,6 +224,7 @@ impl Workspace {
             }
         }));
         self.search = Some(search);
+        false
     }
 
     fn show_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -231,7 +248,7 @@ impl Workspace {
         if self.busy || !matches!(self.form, Some(Form::Find)) {
             return Ok(());
         }
-        self.refresh_find(window, cx);
+        self.index_find(window, cx);
         let tab = self
             .tabs
             .get_mut(self.active)
@@ -250,5 +267,40 @@ impl Workspace {
         self.notice.clear();
         cx.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Direction::{Next, Previous};
+
+    #[test]
+    fn extending_query_activates_the_remaining_match() {
+        let text = "repere un\n🦀\nrepere deux";
+        let matches = offsets(text, "repere");
+        let first = active_match_index(&matches, "repere".len(), 0);
+        assert_eq!(first, Some(0));
+        assert_eq!(step(first, matches.len(), Next), Some(1));
+        assert_eq!(step(first, matches.len(), Previous), Some(1));
+
+        let query = "repere deux";
+        let matches = offsets(text, query);
+        let current = active_match_index(&matches, query.len(), "repere".len());
+        assert_eq!(matches, [15]);
+        assert_eq!(current, Some(0));
+        assert_eq!(active_match_index(&[], query.len(), 6), None);
+    }
+
+    #[test]
+    fn typing_follows_the_cursor_and_navigation_wraps() {
+        let matches = offsets("ab  ab  ab ", "ab");
+        for (cursor, expected) in [(0, 0), (2, 0), (3, 1), (5, 1), (10, 2), (11, 2)] {
+            assert_eq!(active_match_index(&matches, 2, cursor), Some(expected));
+        }
+        assert_eq!(step(None, matches.len(), Next), Some(0));
+        assert_eq!(step(None, matches.len(), Previous), Some(2));
+        assert_eq!(step(Some(2), matches.len(), Next), Some(0));
+        assert_eq!(step(Some(0), matches.len(), Previous), Some(2));
     }
 }

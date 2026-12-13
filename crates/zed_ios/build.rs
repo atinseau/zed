@@ -22,7 +22,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=JavaScriptCore");
     }
-    if std::env::var("TARGET").is_ok_and(|t| t.ends_with("-ios-sim")) {
+    if std::env::var("TARGET").is_ok_and(|target| target.ends_with("-ios-sim")) {
         let root = env!("CARGO_MANIFEST_DIR");
         println!("cargo:rerun-if-changed=simulator.plist");
         for argument in simulator_link_args(root) {

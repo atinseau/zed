@@ -78,6 +78,9 @@ for (const [source, label, expected] of [
     ['<div data-user></div><div data-u|="42"></div>', "data-user", '<div data-user></div><div data-user|="42"></div>'],
     ["🦀<div data-us|er  = '42'>", "data-user", "🦀<div data-user|  = '42'>"],
     ['<div data-| = "42">', "data-", '<div data-| = "42">'],
+    ['<div data-|>', "data-", '<div data-|="">'],
+    ['<div data-item$1></div><div data-it| data-item="old"></div>', "data-item$1", '<div data-item$1></div><div data-item$1="|" data-item="old"></div>'],
+    ['<div data-${1:🦀}$0></div><div data-|="42">', "data-${1:🦀}$0", '<div data-${1:🦀}$0></div><div data-${1:🦀}$0|="42">'],
     ['<input type= |"email">', "text", '<input type= "text"|>'],
     ["<input type=|  'email' disabled>", "text", "<input type=  'text'| disabled>"],
     ["<input type=|'email'>", "text", "<input type='text'|>"],
@@ -108,6 +111,7 @@ test("skip other attributes on the same tag regardless of ASCII case", () => {
         ['<img s|rc="a" src="b">', "src"],
         ['<input dis| DISABLED>', "disabled"],
         ['<div data-user></div><div data-u| DATA-User="42">', "data-user"],
+        ['<div data-item$1></div><div data-it| DATA-Item$1="old">', "data-item$1"],
         ['<button oncli| ONCLICK="click()">', "onclick"],
     ]) {
         const {items} = request("complete", source.replace("|", ""), source.indexOf("|"))

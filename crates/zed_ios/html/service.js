@@ -6,10 +6,18 @@ const service=getLanguageService()
 const optional=new Set("html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th".split(" "))
 
 function completion(label, start, end, snippet) {
-    const value = snippet.replace(/\$\{\d+:([^}]*)\}/g, "$1")
-    const marker = value.search(/\$\d+/)
-    const insert = value.replace(/\$\d+/g, "")
-    return {label, start, end, insert, caret: marker < 0 ? insert.length : marker}
+    // Attribute names learned from the document can contain literal dollar
+    // signs. Only expand the exact templates emitted by the HTML service.
+    if (snippet === label + '="$1"') {
+        return {label, start, end, insert: label + '=""', caret: label.length + 2}
+    }
+    if (label === "data-" && snippet === 'data-$1="$2"') {
+        return {label, start, end, insert: 'data-=""', caret: label.length}
+    }
+    if (label.startsWith("</") && snippet === "$0" + label) {
+        return {label, start, end, insert: label, caret: 0}
+    }
+    return {label, start, end, insert: snippet, caret: snippet.length}
 }
 
 function prefix(value) {
@@ -301,7 +309,7 @@ function run({op,text,cursor}){
         const node = html.findNodeBefore(cursor)
         if (node.startTagEnd === cursor && node.endTagStart !== undefined) return {items}
         const close = service.doTagComplete(markup, position, html)
-        if (close) items.push(completion(close.replace('$0',''), cursor, cursor, close))
+        if (close?.startsWith("$0</")) items.push(completion(close.slice(2), cursor, cursor, close))
     }
     // Rejected candidates don't count toward the result limit. Thousands of
     // data attributes can share one long replacement prefix.

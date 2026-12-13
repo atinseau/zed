@@ -298,18 +298,6 @@ struct Workspace {
     search: Option<search::Search>,
 }
 
-fn take_return(text: &mut String, inserted: &str, marked: bool) -> Result<bool> {
-    let Some(offset) = text.find(['\r', '\n']) else {
-        return Ok(false);
-    };
-    ensure!(
-        !marked && matches!(inserted, "\n" | "\r") && !text[offset + 1..].contains(['\r', '\n']),
-        "Saisissez une seule ligne"
-    );
-    text.remove(offset);
-    Ok(true)
-}
-
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut notice = String::new();
@@ -441,28 +429,26 @@ impl Workspace {
                     if editor != &this.input {
                         return;
                     }
-                    if matches!(event, EditorEvent::BufferEdited) {
-                        if matches!(this.form, Some(Form::ActionFilter)) {
-                            this.action_scroll.scroll_to_item(0);
-                            cx.notify();
-                        } else {
-                            this.refresh_find(window, cx);
+                    match event {
+                        EditorEvent::BufferEdited => {
+                            if matches!(this.form, Some(Form::ActionFilter)) {
+                                this.action_scroll.scroll_to_item(0);
+                                cx.notify();
+                            } else {
+                                this.refresh_find(window, cx);
+                            }
                         }
-                    }
-                    if let EditorEvent::InputHandled { text: inserted, .. } = event
-                        && inserted.contains(['\r', '\n'])
-                    {
-                        let mut text = editor.read(cx).text(cx);
-                        let marked = editor.update(cx, |field, cx| {
-                            field.marked_text_range(window, cx).is_some()
-                        });
-                        match take_return(&mut text, inserted, marked) {
-                            Ok(true) => {}
-                            Ok(false) => return,
-                            Err(error) => return this.message(error.to_string(), true, cx),
+                        // UIKit sends Return as text. The single-line editor intercepted it
+                        // before it could replace the selection.
+                        EditorEvent::InputIgnored { text }
+                            if matches!(text.as_ref(), "\n" | "\r") =>
+                        {
+                            this.submit_return(window, cx);
                         }
-                        editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
-                        this.submit_return(window, cx);
+                        EditorEvent::InputHandled { text, .. } if text.contains(['\r', '\n']) => {
+                            this.message("Saisissez une seule ligne", true, cx);
+                        }
+                        _ => {}
                     }
                 },
             ));

@@ -135,23 +135,45 @@ fn endpoint(host: &str, port: u16) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct LocalProject {
+    pub name: String,
+    #[serde(skip)]
+    identity: std::sync::Arc<std::sync::OnceLock<(u64, u64)>>,
+}
+
+impl LocalProject {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            identity: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Project {
-    Local(String),
+    Local(LocalProject),
     Server(Remote),
 }
 impl Project {
+    pub fn local(name: String) -> Self {
+        Self::Local(LocalProject::new(name))
+    }
+
     // Only an explicit project open may select a new target for an alias.
     // Operation snapshots must share the root selected by the initial list.
     pub fn for_open(mut self) -> Self {
-        if let Self::Server(remote) = &mut self {
-            remote.canonical_root = Default::default();
+        match &mut self {
+            Self::Local(project) => project.identity = Default::default(),
+            Self::Server(remote) => remote.canonical_root = Default::default(),
         }
         self
     }
 
     pub fn name(&self) -> &str {
         match self {
-            Self::Local(name) => name,
+            Self::Local(project) => &project.name,
             Self::Server(server) => &server.label,
         }
     }
@@ -351,9 +373,9 @@ pub fn perform(
             );
             ssh::perform(server, relative_path, operation, pin)
         }
-        Project::Local(name) => {
-            ensure!(valid(name), "Projet non valide");
-            local::Directory::open(&projects())?.perform(name, relative_path, operation)
+        Project::Local(project) => {
+            ensure!(valid(&project.name), "Projet non valide");
+            local::Directory::open(&projects())?.perform(project, relative_path, operation)
         }
     }
 }
@@ -373,7 +395,7 @@ pub(crate) fn check_regressions() -> Result<()> {
         },
     ] {
         for project in [
-            Project::Local("..".into()),
+            Project::local("..".into()),
             Project::Server(Remote::parse("test@host")?),
         ] {
             let error = perform(&project, "../invalid", &operation, None)

@@ -1,4 +1,4 @@
-use super::{Listing, MAX, Operation, Reply, decode, leaf, parent};
+use super::{Listing, LocalProject, MAX, Operation, Reply, decode, leaf, parent};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -223,19 +223,27 @@ impl Directory {
 
     pub(super) fn perform(
         &self,
-        project: &str,
+        project: &LocalProject,
         path: &str,
         operation: &Operation,
     ) -> Result<Reply> {
-        let project = self.directory(project).context("Projet inaccessible")?;
+        let directory = self
+            .directory(&project.name)
+            .context("Projet inaccessible")?;
+        let metadata = directory.0.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        ensure!(
+            project.identity.get_or_init(|| identity) == &identity,
+            "Le dossier local a changé. Rouvrez explicitement le projet."
+        );
         if path.is_empty() {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
-            return Ok(Reply::Entries(project.list()?.finish()));
+            return Ok(Reply::Entries(directory.list()?.finish()));
         }
         let directory = if parent(path).is_empty() {
-            project
+            directory
         } else {
-            project.directory(parent(path))?
+            directory.directory(parent(path))?
         };
         let name = CString::new(leaf(path))?;
         match operation {
@@ -275,14 +283,19 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         File::create_new(large.join(index.to_string()))?;
     }
     let documents = Directory::open(root)?;
-    documents.perform("large", "last", &Operation::NewFile)?;
+    let large_project = LocalProject::new("large".into());
+    documents.perform(&large_project, "last", &Operation::NewFile)?;
     for operation in [Operation::NewFile, Operation::NewFolder] {
-        ensure!(documents.perform("large", "overflow", &operation).is_err());
+        ensure!(
+            documents
+                .perform(&large_project, "overflow", &operation)
+                .is_err()
+        );
         let reopened = Directory::open(&large)?;
         ensure!(reopened.create_folder("project").is_err());
         ensure!(reopened.list()?.finish().len() == super::MAX_ENTRIES - 1);
     }
-    documents.perform("large", "rescue", &Operation::Copy("draft".into()))?;
+    documents.perform(&large_project, "rescue", &Operation::Copy("draft".into()))?;
     ensure!(fs::read_to_string(large.join("rescue"))? == "draft");
     let error = Directory::open(&large)?
         .list()
@@ -290,6 +303,8 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         .context("unbounded listing")?;
     ensure!(error.to_string().contains("Dossier trop volumineux"));
     documents.create_folder("project")?;
+    let session = LocalProject::new("project".into());
+    documents.perform(&session, "", &Operation::List)?;
     documents.create_folder("outside")?;
     ensure!(!valid(".DS_Store") && !valid(&format!(".zed-{}", Uuid::new_v4())));
     for (name, operation) in [
@@ -297,8 +312,8 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         (".zed-file", Operation::NewFile),
     ] {
         ensure!(valid(name));
-        documents.perform("project", name, &operation)?;
-        let Reply::Entries(entries) = documents.perform("project", "", &Operation::List)? else {
+        documents.perform(&session, name, &operation)?;
+        let Reply::Entries(entries) = documents.perform(&session, "", &Operation::List)? else {
             anyhow::bail!("missing listing")
         };
         ensure!(
@@ -328,14 +343,14 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     ] {
         ensure!(
             documents
-                .perform("project", "folder/file", &operation)
+                .perform(&session, "folder/file", &operation)
                 .is_err()
         );
     }
     fs::hard_link(&outside, root.join("project/link"))?;
     ensure!(
         documents
-            .perform("project", "link", &Operation::Read)
+            .perform(&session, "link", &Operation::Read)
             .is_err()
     );
     ensure!(fs::read_to_string(outside)? == "original");
@@ -384,5 +399,41 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root.join("project"))? {
         ensure!(!super::reserved(&entry?.file_name().to_string_lossy()));
     }
+
+    let snapshot = session.clone();
+    fs::rename(root.join("project"), root.join("original"))?;
+    documents.create_folder("project")?;
+    fs::write(&file, "edit")?;
+    for (name, operation) in [
+        ("", Operation::List),
+        ("document", Operation::Read),
+        ("new", Operation::NewFile),
+        ("folder", Operation::NewFolder),
+        ("copy", Operation::Copy("draft".into())),
+        (
+            "document",
+            Operation::Save {
+                base: "edit".into(),
+                text: "draft".into(),
+            },
+        ),
+    ] {
+        let error = documents
+            .perform(&snapshot, name, &operation)
+            .err()
+            .context("project replaced")?;
+        ensure!(error.to_string().contains("dossier local a changé"));
+    }
+    ensure!(fs::read_to_string(&file)? == "edit");
+    ensure!(fs::read_to_string(root.join("original/document"))? == "edit");
+    ensure!(fs::read_dir(root.join("project"))?.count() == 1);
+    let super::Project::Local(reopened) = super::Project::Local(session).for_open() else {
+        anyhow::bail!("missing local project")
+    };
+    documents.perform(&reopened, "", &Operation::List)?;
+    ensure!(reopened != snapshot);
+    ensure!(
+        matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text) if text == "edit")
+    );
     Ok(())
 }

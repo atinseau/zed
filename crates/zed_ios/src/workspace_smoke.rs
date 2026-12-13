@@ -826,17 +826,46 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
-        view.update_in(cx, |workspace, window, cx| {
-            for index in 0..12 {
-                workspace.open_document(
-                    format!("long-document-name-{index}.txt"),
-                    String::new(),
-                    window,
-                    cx,
-                );
+        let paths: Vec<_> = (0..MAX_RESTORED_TABS)
+            .map(|index| format!("long-document-name-{index}.rs"))
+            .collect();
+        let session = Session {
+            project,
+            directory: String::new(),
+            entries: Vec::new(),
+            documents: paths
+                .iter()
+                .map(|path| (path.clone(), PreparedText::new("fn main() {}\r\n".into())))
+                .collect(),
+            skipped: Vec::new(),
+            active: paths[11].clone(),
+        };
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            workspace.settings.open_tabs = paths.clone();
+            workspace.restore_session(session, window, cx);
+            ensure!(workspace.busy && workspace.tabs.is_empty());
+            Ok(())
+        })??;
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+            if !view.read_with(cx, |workspace, _| workspace.busy)? {
+                break;
+            }
+        }
+        view.update(cx, |workspace, cx| -> Result<()> {
+            ensure!(!workspace.busy && workspace.active == 11);
+            ensure!(workspace.settings.open_tabs == paths && workspace.session_paths() == paths);
+            for tab in &workspace.tabs {
+                ensure!(tab.language_name().as_ref() == "Rust");
+                ensure!(tab.editor.read(cx).text(cx) == "fn main() {}\n");
+                ensure!(tab.contents(false, cx)? == "fn main() {}\r\n");
             }
             workspace.tabs[11].dirty = true;
-        })?;
+            cx.notify();
+            Ok(())
+        })??;
         for _ in 0..200 {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(10))

@@ -14,6 +14,7 @@ use gpui::{
     SharedString, UpdateGlobal, Window, WindowOptions, actions, div, prelude::*, px, rgb, svg,
 };
 use language::Buffer;
+use std::collections::VecDeque;
 
 #[path = "html.rs"]
 mod html;
@@ -160,11 +161,32 @@ fn list_directory(project: &Project, path: &str, pin: Option<String>) -> Result<
     Ok(entries)
 }
 
+struct PreparedText {
+    base: String,
+    line_endings: LineEndings,
+    normalized: language::Rope,
+    buffer_ending: language::LineEnding,
+}
+
+impl PreparedText {
+    fn new(base: String) -> Self {
+        let mut text = base.clone();
+        let buffer_ending = language::LineEnding::detect(&text);
+        language::LineEnding::normalize(&mut text);
+        Self {
+            line_endings: LineEndings::detect(&base),
+            base,
+            normalized: language::Rope::from(text.as_str()),
+            buffer_ending,
+        }
+    }
+}
+
 struct Session {
     project: Project,
     directory: String,
     entries: Vec<Entry>,
-    documents: Vec<(String, String)>,
+    documents: VecDeque<(String, PreparedText)>,
     skipped: Vec<String>,
     active: String,
 }
@@ -190,7 +212,7 @@ impl Session {
             paths.insert(0, active.clone());
         }
         let mut seen = std::collections::HashSet::new();
-        let mut documents = Vec::new();
+        let mut documents = VecDeque::new();
         let mut skipped = Vec::new();
         for path in paths
             .into_iter()
@@ -200,7 +222,7 @@ impl Session {
             match storage::perform(&project, &path, &Operation::Read, None) {
                 Ok(Reply::Document(text)) => {
                     prepare_document(&path, &Operation::Read);
-                    documents.push((path, text));
+                    documents.push_back((path, PreparedText::new(text)));
                 }
                 _ => skipped.push(path),
             }
@@ -909,17 +931,18 @@ impl Workspace {
             return;
         }
         self.skipped.retain(|skipped| skipped != &path);
-        self.add_document(path, text, window, cx);
+        let document = self.create_document(path, PreparedText::new(text), window, cx);
+        self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
-    fn add_document(
+    fn create_document(
         &mut self,
         path: String,
-        text: String,
+        text: PreparedText,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Document {
         let language = if html::matches(&path) {
             self.market
                 .html
@@ -936,9 +959,9 @@ impl Workspace {
             })
         };
         let buffer = cx.new(|cx| {
-            let mut buffer = Buffer::local(text.clone(), cx);
+            let mut buffer = Buffer::local_normalized(text.normalized, text.buffer_ending, cx);
             if let Some(language) = language.clone() {
-                buffer.set_language(Some(language), cx);
+                buffer.set_language_async(Some(language), cx);
             }
             buffer
         });
@@ -970,16 +993,16 @@ impl Workspace {
                 cx.notify();
             },
         );
-        self.tabs.push(Document {
+        Document {
             language,
             path,
             editor,
             buffer,
-            line_endings: LineEndings::detect(&text),
-            base: text,
+            line_endings: text.line_endings,
+            base: text.base,
             dirty: false,
             _subscription: subscription,
-        });
+        }
     }
     fn saved(
         &mut self,
@@ -1128,12 +1151,11 @@ impl Workspace {
         let job = cx.background_spawn(async move { Session::read(name, active, paths) });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = job.await;
-            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
-                workspace.busy = false;
-                workspace.notice.clear();
-                match result {
-                    Ok(session) => workspace.restore_session(session, window, cx),
-                    Err(error) => workspace.message(format!("Restauration · {error:#}"), true, cx),
+            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(session) => workspace.restore_session(session, window, cx),
+                Err(error) => {
+                    workspace.busy = false;
+                    workspace.message(format!("Restauration · {error:#}"), true, cx);
                 }
             }) {
                 eprintln!("Session: {error}");
@@ -1143,16 +1165,40 @@ impl Workspace {
     }
 
     fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.restore_next_tab(session, Vec::new(), window, cx);
+    }
+
+    fn restore_next_tab(
+        &mut self,
+        mut session: Session,
+        mut tabs: Vec<Document>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep partial tabs private so selection changes cannot checkpoint an
+        // incomplete session or overwrite a temporarily unavailable active path.
+        if let Some((path, text)) = session.documents.pop_front() {
+            tabs.push(self.create_document(path, text, window, cx));
+            if !session.documents.is_empty() {
+                cx.on_next_frame(window, move |workspace, window, cx| {
+                    workspace.restore_next_tab(session, tabs, window, cx);
+                });
+                return;
+            }
+        }
+        self.busy = false;
+        if !self.error {
+            self.notice.clear();
+        }
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
         self.entries = session.entries;
         self.skipped = session.skipped;
-        // The persisted session is already the checkpoint. Rewriting it while
-        // restoring could discard a temporarily unavailable file or active path.
-        for (path, text) in session.documents {
-            self.add_document(path, text, window, cx);
-        }
+        self.tabs = tabs;
+        // HTML support can finish loading between frames.
+        self.sync_html(cx);
         self.active = self
             .tabs
             .iter()

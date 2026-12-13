@@ -3268,17 +3268,25 @@ impl EntityInputHandler for Editor {
         }
 
         #[cfg(any(target_os = "ios", test))]
-        self.check_ios_composition_selection(window, cx);
-
-        #[cfg(any(target_os = "ios", test))]
-        if self.uses_ios_text_input()
-            && let Some(range) = &range_utf16
-            && self.marked_text_range(window, cx).as_ref() != Some(range)
-        {
-            // Only a replacement of the entire primary mark commits all marks.
-            // Other UIKit ranges are absolute, even during composition.
-            self.replace_ios_text_in_range(range.clone(), text, window, cx);
-            return;
+        if self.uses_ios_text_input() {
+            self.check_ios_composition_selection(window, cx);
+            // UIKit sends Return as text. A form must receive it before the
+            // newline can replace a selection, even for an explicit range.
+            if self.mode.is_single_line()
+                && matches!(text, "\n" | "\r")
+                && self.marked_text_range(window, cx).is_none()
+            {
+                cx.emit(EditorEvent::InputIgnored { text: text.into() });
+                return;
+            }
+            if let Some(range) = &range_utf16
+                && self.marked_text_range(window, cx).as_ref() != Some(range)
+            {
+                // Only a replacement of the entire primary mark commits all marks.
+                // Other UIKit ranges are absolute, even during composition.
+                self.replace_ios_text_in_range(range.clone(), text, window, cx);
+                return;
+            }
         }
 
         self.transact(window, cx, |this, window, cx| {

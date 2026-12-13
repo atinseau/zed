@@ -30,20 +30,6 @@ pub(super) fn check(window: &mut Window, cx: &mut App) -> Result<()> {
             start = page.end;
         }
     }
-    for input in ["\nmain.rs", "main\n.rs", "main.rs\n"] {
-        let mut text = input.to_owned();
-        ensure!(take_return(&mut text, "\n", false)? && text == "main.rs");
-        ensure!(!take_return(&mut text, "\n", false)?);
-    }
-    for (input, inserted, marked) in [
-        ("a\nb\nc", "\n", false),
-        ("alice@build\n.example", "alice@build\n.example", false),
-        ("main\n.rs", "\n", true),
-        ("main\n.rs", "\n.rs", false),
-    ] {
-        let mut text = input.to_owned();
-        ensure!(take_return(&mut text, inserted, marked).is_err() && text == input);
-    }
     for (path, expected) in [
         ("rs", "Texte"),
         ("src/rs", "Texte"),
@@ -144,6 +130,11 @@ fn check_documents(
     ensure!(storage::valid(".zed-notes"));
     for form in [Form::Project, Form::File, Form::Folder, Form::Copy] {
         workspace.present(form, window, cx);
+        workspace.input.update(cx, |field, cx| {
+            field.replace_text_in_range(None, "main\n.rs", window, cx);
+        });
+        ensure!(workspace.apply(window, cx).is_err());
+        ensure!(!workspace.busy && workspace.input.read(cx).text(cx) == "main\n.rs");
         for name in [
             "\tdraft.txt",
             "draft.txt\t",

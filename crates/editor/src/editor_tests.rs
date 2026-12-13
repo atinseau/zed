@@ -525,6 +525,48 @@ fn test_ios_text_input_notifications(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_single_line_return(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let ignored = Rc::new(RefCell::new(Vec::new()));
+    let field = cx.add_window(|window, cx| {
+        let mut field = Editor::single_line(window, cx);
+        field.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+        let ignored = ignored.clone();
+        cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+            if let EditorEvent::InputIgnored { text } = event {
+                ignored.borrow_mut().push(text.to_string());
+            }
+        })
+        .detach();
+        field
+    });
+    field
+        .update(cx, |field, window, cx| {
+            field.set_text("alpha beta", window, cx);
+            field.set_selected_text_range(6..10, window, cx);
+            for (range, text) in [(None, "\n"), (Some(6..10), "\r")] {
+                field.replace_text_in_range(range, text, window, cx);
+                assert_eq!(field.text(cx), "alpha beta");
+                assert_eq!(
+                    field
+                        .selected_text_range(false, window, cx)
+                        .expect("selection")
+                        .range,
+                    6..10
+                );
+            }
+            field.replace_text_in_range(None, "two\nlines", window, cx);
+            assert_eq!(field.text(cx), "alpha two\nlines");
+            field.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            field.replace_text_in_range(None, "\n", window, cx);
+            assert!(field.marked_text_range(window, cx).is_none());
+        })
+        .expect("enter form text");
+    assert_eq!(*ignored.borrow(), ["\n", "\r"]);
+}
+
+#[gpui::test]
 fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

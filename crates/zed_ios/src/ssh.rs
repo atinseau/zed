@@ -185,6 +185,7 @@ async fn create(
 }
 
 pub enum PairedRequest {
+    Toolchains(serde_json::Value),
     Debug(crate::ios::debug::Request),
     Tasks(crate::ios::tasks::Request),
     Trash(storage::TrashRequest),
@@ -250,6 +251,7 @@ async fn request(
         let subsystem = match &service {
             Some(PairedRequest::Trash(_)) => "zed-trash",
             Some(PairedRequest::Git(_)) => "zed-git",
+            Some(PairedRequest::Toolchains(_)) => "zed-toolchains",
             Some(PairedRequest::Debug(_)) => "zed-debug",
             Some(PairedRequest::Tasks(_)) => "zed-tasks",
             Some(PairedRequest::Navigation(_)) => "zed-navigation",
@@ -269,6 +271,7 @@ async fn request(
             PairedRequest::Tasks(_) | PairedRequest::Debug(_) => unreachable!(),
             PairedRequest::Trash(q) => (serde_json::to_vec(q)?, 16384, "Corbeille"),
             PairedRequest::Git(q) => (serde_json::to_vec(q)?, 16384, "Git"),
+            PairedRequest::Toolchains(q) => (serde_json::to_vec(q)?, 8192, "Environnements"),
             PairedRequest::Navigation(q) => (serde_json::to_vec(q)?, 4 * 1024 * 1024, "Navigation"),
         };
         timeout_at(deadline, async {
@@ -293,6 +296,9 @@ async fn request(
                 }
                 PairedRequest::Git(_) => {
                     serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Git)
+                }
+                PairedRequest::Toolchains(_) => {
+                    serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Toolchains)
                 }
                 PairedRequest::Navigation(_) => {
                     serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Navigation)

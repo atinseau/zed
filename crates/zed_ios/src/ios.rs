@@ -28,6 +28,8 @@ use zed_actions::debugger;
 pub(crate) mod tasks;
 #[path = "thread_history.rs"]
 mod thread_history;
+#[path = "toolchains.rs"]
+pub(crate) mod toolchains;
 use anyhow::{Context as _, Result, ensure};
 use assets::Assets;
 use editor::{
@@ -205,6 +207,7 @@ impl Document {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Environments,
     Debug,
     Tasks,
     Search,
@@ -224,6 +227,7 @@ enum Form {
     Symbols,
     Rename,
     RenameEntry(std::sync::Arc<storage::RenameSource>),
+    AddToolchain,
     GoToLine,
     ProjectFind(workspace::DeploySearch),
     ProjectReplace,
@@ -390,6 +394,8 @@ impl Session {
 
 struct Workspace {
     previous_drafts: Vec<std::path::PathBuf>,
+    environments: toolchains::Selector,
+    environment_focus: gpui::FocusHandle,
     debug: debug::State,
     debug_focus: gpui::FocusHandle,
     jobs: tasks::Jobs,
@@ -478,6 +484,8 @@ impl Workspace {
             snippet_sheet: None,
             settings,
             position_task: None,
+            environments: toolchains::Selector::default(),
+            environment_focus: cx.focus_handle(),
             debug: debug::State::default(),
             debug_focus: cx.focus_handle(),
             jobs: tasks::Jobs::default(),
@@ -655,6 +663,7 @@ impl Workspace {
             Form::Recents => "Nom, chemin ou serveur",
             Form::QuickOpen => "Nom ou chemin:ligne",
             Form::Rename => "Nouveau nom ou chemin relatif",
+            Form::AddToolchain => "Dossier du projet, par ex. outils/.venv",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
@@ -1154,6 +1163,14 @@ impl Workspace {
             Form::Symbols => self.symbol_key(Command::Confirm, window, cx),
             Form::Recents => self.recent_key(Command::Confirm, window, cx),
             Form::QuickOpen => self.finder_key(Command::Confirm, window, cx),
+            Form::AddToolchain => {
+                ensure!(
+                    !text.is_empty() && text.len() <= 1024,
+                    "Indiquez le chemin de l’environnement"
+                );
+                self.dismiss(window, cx);
+                self.open_toolchains(Some(text), window, cx);
+            }
             Form::GoToLine => {
                 let target = finder::Position::parse_line(&text)?;
                 self.record_location(cx);
@@ -1586,7 +1603,7 @@ impl Workspace {
                         }
                     }
                     Ok(
-                        Reply::DebugComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                        Reply::Toolchains(_) | Reply::DebugComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Some(item) = identity {
@@ -2477,6 +2494,7 @@ impl Workspace {
         self.history = Default::default();
         self.tree_selection = None;
         self.tree_menu = false;
+        self.environments = toolchains::Selector::default();
         self.debug = debug::State::default();
         self.jobs = tasks::Jobs::default();
         self.project = Some(session.project);
@@ -2852,6 +2870,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
+        KeyBinding::new("ctrl-alt-p", zed_actions::toolchain::Select, Some("Editor || DuoToolchain")),
+        KeyBinding::new("cmd-shift-a", zed_actions::toolchain::AddToolchain, Some("DuoToolchain")),
         KeyBinding::new("f4", debugger::Start, Some("Editor || DuoDebug")),
         KeyBinding::new("f5", debugger::Continue, Some("Editor || DuoDebug")),
         KeyBinding::new("shift-f5", debugger::Stop, Some("Editor || DuoDebug")),

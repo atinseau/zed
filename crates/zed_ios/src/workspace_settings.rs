@@ -113,6 +113,7 @@ impl WorkspaceSettings {
             ssh_sessions: self.ssh_sessions.clone(),
             recent_projects: self.recent_projects.clone(),
             recents_initialized: self.recents_initialized,
+            python_toolchains: self.python_toolchains.clone(),
             editor_theme: self.editor_theme.clone(),
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),

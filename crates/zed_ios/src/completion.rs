@@ -368,6 +368,7 @@ impl Pending {
             let name = w.navigation_server()?;
             let tab = w.tabs.get(w.active)?;
             let request = Request {
+                toolchain: toolchains::selection(&w.project, &w.settings, name),
                 path: tab.path.clone(),
                 offset,
                 method,
@@ -380,7 +381,14 @@ impl Pending {
                     .map(|tab| (tab.path.clone(), tab.editor.read(cx).text(cx)))
                     .collect(),
             };
-            Some((remote.clone(), request, diagnostics::inputs(w, name, cx)))
+            Some((
+                remote.clone(),
+                request,
+                (
+                    diagnostics::inputs(w, name, cx),
+                    toolchains::selection(&w.project, &w.settings, name),
+                ),
+            ))
         })?
         else {
             return Ok(T::default());
@@ -396,9 +404,10 @@ impl Pending {
             .await;
         owner.update_in(cx, |w, window, cx| {
             if !current(w, window, cx)
-                || !w
-                    .navigation_server()
-                    .is_some_and(|name| diagnostics::inputs(w, name, cx) == inputs)
+                || !w.navigation_server().is_some_and(|name| {
+                    diagnostics::inputs(w, name, cx) == inputs.0
+                        && toolchains::selection(&w.project, &w.settings, name) == inputs.1
+                })
             {
                 return Ok(T::default());
             }

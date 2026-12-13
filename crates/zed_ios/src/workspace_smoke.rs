@@ -7339,6 +7339,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-env-") {
+        return toolchain_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-debug-") {
         return debug_smoke::run(view, mode, id, cx).await;
     }
@@ -9651,3 +9654,5 @@ mod modal_smoke;
 mod prediction_smoke;
 #[path = "task_smoke.rs"]
 pub(super) mod task_smoke;
+#[path = "toolchain_smoke.rs"]
+mod toolchain_smoke;

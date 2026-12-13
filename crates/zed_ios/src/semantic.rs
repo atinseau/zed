@@ -103,6 +103,8 @@ impl Method {
 
 #[derive(Serialize)]
 pub(crate) struct Request {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toolchain: Option<toolchains::Selection>,
     path: String,
     method: Method,
     offset: usize,
@@ -299,6 +301,7 @@ impl Workspace {
         let editor_id = tab.editor.entity_id();
         let offset = cursor(tab, cx);
         let request = Request {
+            toolchain: toolchains::selection(&self.project, &self.settings, name),
             change: None,
             formatting: None,
             path: tab.path.clone(),

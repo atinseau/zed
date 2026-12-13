@@ -150,6 +150,7 @@ impl Workspace {
             let source = tab.editor.read(cx).text(cx);
             storage::validate_text(source.as_bytes())?;
             requests.push(Request {
+                toolchain: toolchains::selection(&self.project, &self.settings, server),
                 method,
                 path: tab.path.clone(),
                 offset: 0,

@@ -9,7 +9,7 @@ use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, Animation, AnimationExt, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, KeyContext, ParentElement, Render, Styled, Subscription, Task, WeakEntity, Window,
-    actions, pulsating_between,
+    pulsating_between,
 };
 use language::{LanguageName, Toolchain, ToolchainScope};
 use open_path_prompt::OpenPathDelegate;
@@ -28,15 +28,7 @@ use ui::{
 use util::{ResultExt, maybe, paths::PathStyle, rel_path::RelPath};
 use workspace::{ModalView, Workspace};
 
-actions!(
-    toolchain,
-    [
-        /// Selects a toolchain for the current project.
-        Select,
-        /// Adds a new toolchain for the current project.
-        AddToolchain
-    ]
-);
+pub use zed_actions::toolchain::{AddToolchain, Select};
 
 pub fn init(cx: &mut App) {
     cx.observe_new(ToolchainSelector::register).detach();

@@ -324,6 +324,12 @@ pub struct Settings {
     )]
     pub recent_projects: Vec<crate::ios::recents::Record>,
     pub recents_initialized: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::ios::toolchains::read_settings"
+    )]
+    pub python_toolchains: std::collections::BTreeMap<String, crate::ios::toolchains::Preferences>,
     pub editor_theme: Option<String>,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
@@ -755,6 +761,7 @@ pub enum Reply {
     Navigation(crate::ios::semantic::Report),
     TaskComplete,
     DebugComplete,
+    Toolchains(Vec<crate::ios::toolchains::Selection>),
 }
 
 pub fn tasks_enabled(server: &Remote) -> bool {

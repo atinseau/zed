@@ -171,7 +171,11 @@ fn context(tab: Option<&Document>, root: &Path, cx: &App) -> TaskContext {
     context
 }
 
-fn choices(catalog: &Catalog, ctx: &TaskContext) -> Result<Vec<Choice>> {
+fn choices(
+    catalog: &Catalog,
+    ctx: &TaskContext,
+    toolchain: Option<&toolchains::Selection>,
+) -> Result<Vec<Choice>> {
     let tasks: TaskTemplates =
         serde_json_lenient::from_str(&catalog.source).context("Vérifiez .zed/tasks.json")?;
     ensure!(tasks.0.len() <= 128, "Maximum de 128 tâches");
@@ -202,9 +206,13 @@ fn choices(catalog: &Catalog, ctx: &TaskContext) -> Result<Vec<Choice>> {
             if let Some(cwd) = task.cwd {
                 choice.directory = Path::new(&catalog.root).join(cwd).display().to_string();
             }
-            choice.request = serde_json::to_vec(&serde_json::json!({
+            let mut invocation = serde_json::json!({
                 "program":program,"args":args,"cwd":choice.directory,"env":task.env,"revision":catalog.revision
-            }))?;
+            });
+            if let Some(selected) = toolchain {
+                invocation["toolchain"] = serde_json::to_value(selected)?;
+            }
+            choice.request = serde_json::to_vec(&invocation)?;
             ensure!(choice.request.len() <= budget, "Tâches trop volumineuses");
             budget -= choice.request.len();
             if choice.request.len() > 65536 {
@@ -328,8 +336,16 @@ impl Workspace {
                                 .map(|t| (t.editor.entity_id(), t.path.clone())),
                         "Fichier actif modifié. Actualisez les tâches."
                     );
-                    let ctx = context(w.tabs.get(w.active), Path::new(&catalog.root), cx);
-                    let list = choices(&catalog, &ctx)?;
+                    let root = Path::new(&catalog.root);
+                    let mut ctx = context(w.tabs.get(w.active), root, cx);
+                    let selected = w.python_environment();
+                    if let Some(item) = &selected {
+                        ctx.task_variables.insert(
+                            Var::Custom("PYTHON_ACTIVE_ZED_TOOLCHAIN".into()),
+                            item.toolchain(root).path.to_string(),
+                        );
+                    }
+                    let list = choices(&catalog, &ctx, selected.as_ref())?;
                     if !catalog.revision.is_empty() {
                         w.jobs.root = catalog.root;
                     }
@@ -344,7 +360,10 @@ impl Workspace {
                         w.jobs.message = if list.is_empty() {
                             "Aucune tâche dans .zed/tasks.json".into()
                         } else {
-                            "Projet · .zed/tasks.json".into()
+                            w.python_environment().map_or_else(
+                                || "Projet · .zed/tasks.json".into(),
+                                |s| format!("Python {} · {}", s.version, s.directory),
+                            )
                         };
                         w.jobs.selected = list
                             .iter()

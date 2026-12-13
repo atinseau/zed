@@ -817,6 +817,19 @@ actions!(
     [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
 );
 
+pub mod toolchain {
+    use gpui::actions;
+    actions!(
+        toolchain,
+        [
+            /// Selects a toolchain for the current project.
+            Select,
+            /// Adds a new toolchain for the current project.
+            AddToolchain
+        ]
+    );
+}
+
 pub mod debugger {
     use gpui::actions;
     actions!(

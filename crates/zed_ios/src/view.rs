@@ -13,6 +13,8 @@ pub(super) mod preview;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path = "toolchain_view.rs"]
+mod toolchain_view;
 #[path = "tools_view.rs"]
 mod tools_view;
 use panes::Menu;
@@ -257,6 +259,7 @@ impl Workspace {
                 }
                 Form::Recents => "Projets récents".into(),
                 Form::QuickOpen => "Ouverture rapide".into(),
+                Form::AddToolchain => "Ajouter un environnement Python".into(),
                 Form::GoToLine => "Aller à la ligne".into(),
                 Form::ActionFilter => "Actions".into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
@@ -369,7 +372,12 @@ impl Workspace {
                 Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
             ) || matches!(
                 self.panel,
-                Panel::Debug | Panel::Tasks | Panel::Git | Panel::Agent | Panel::Search
+                Panel::Environments
+                    | Panel::Debug
+                    | Panel::Tasks
+                    | Panel::Git
+                    | Panel::Agent
+                    | Panel::Search
             ) {
                 300.
             } else if self.panel == Panel::Extensions {
@@ -455,6 +463,7 @@ impl Workspace {
                             | "check"
                             | "tasks"
                             | "debug"
+                            | "toolchain"
                             | "go-line"
                             | "outline"
                             | "project-symbols"
@@ -656,6 +665,7 @@ impl Workspace {
             return self.finder_panel(panel, header, cx);
         }
         match self.panel {
+            Panel::Environments => return self.environment_panel(panel, header, cx),
             Panel::Debug => return self.debug_panel(panel, header, cx),
             Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
@@ -1426,7 +1436,8 @@ impl Workspace {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
-                        Panel::Debug
+                        Panel::Environments
+                        | Panel::Debug
                         | Panel::Tasks
                         | Panel::Actions
                         | Panel::Git
@@ -1873,6 +1884,9 @@ impl Workspace {
         }) {
             commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
         }
+        if self.python_file() {
+            commands.push(("toolchain", "terminal", "Environnement Python…"));
+        }
         commands.push(("debug", "debug", "Déboguer…"));
         commands.push(("tasks", "play_outlined", "Tâches du projet…"));
         let predictions = self.prediction_options(cx);
@@ -2218,6 +2232,7 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            "toolchain" => self.open_toolchains(None, window, cx),
             "debug" => self.open_debug(window, cx),
             "tasks" => self.open_jobs(&zed_actions::Spawn::modal(), window, cx),
             "rerun" => self.rerun_job(&zed_actions::Rerun::default(), window, cx),
@@ -2843,6 +2858,7 @@ impl Workspace {
                     _ => "Récupérer",
                 }
             }
+            Form::AddToolchain => "Activer",
             Form::GoToLine => "Aller",
             Form::GitFilter | Form::BranchFilter => "Chercher",
             Form::TrackBranch(..) => "Créer",
@@ -3508,7 +3524,12 @@ impl Render for Workspace {
         let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
         let compact_debug =
             show_panel && !wide && self.form.is_none() && self.panel == Panel::Debug;
-        if compact_debug {
+        let environment = show_panel && self.form.is_none() && self.panel == Panel::Environments;
+        if environment && !wide {
+            if !self.environment_focus.is_focused(window) {
+                window.focus(&self.environment_focus, cx)
+            }
+        } else if compact_debug {
             if !self.debug_focus.is_focused(window) {
                 window.focus(&self.debug_focus, cx)
             }
@@ -3523,12 +3544,28 @@ impl Render for Workspace {
         } else if self.agent_focus.is_focused(window)
             || self.git_focus.is_focused(window)
             || self.debug_focus.is_focused(window)
+            || (!environment && self.environment_focus.is_focused(window))
         {
             self.focus(window, cx);
         }
         if show_panel {
             let panel = self
                 .panel_view(wide, cx)
+                .when(environment, |p| {
+                    p.track_focus(&self.environment_focus)
+                        .key_context("DuoToolchain")
+                        .on_key_down(cx.listener(|w, e: &gpui::KeyDownEvent, win, cx| {
+                            let key = e.keystroke.key.as_str();
+                            if e.keystroke.modifiers == gpui::Modifiers::default()
+                                && matches!(key, "up" | "down" | "enter" | "escape" | "backspace")
+                            {
+                                cx.stop_propagation();
+                                if let Err(e) = w.environment_key(key, win, cx) {
+                                    w.message(format!("{e:#}"), true, cx);
+                                }
+                            }
+                        }))
+                })
                 .when(compact_debug, |p| {
                     p.track_focus(&self.debug_focus).key_context("DuoDebug")
                 })
@@ -4364,6 +4401,22 @@ impl Render for Workspace {
                     workspace.open_remote_action(action, window, cx)
                 }),
             )
+            .capture_action(
+                cx.listener(|w, _: &zed_actions::toolchain::Select, window, cx| {
+                    if w.form.is_none() && w.python_file() {
+                        cx.stop_propagation();
+                        w.open_toolchains(None, window, cx)
+                    }
+                }),
+            )
+            .capture_action(cx.listener(
+                |w, _: &zed_actions::toolchain::AddToolchain, window, cx| {
+                    if w.form.is_none() && w.panel == Panel::Environments {
+                        cx.stop_propagation();
+                        w.add_toolchain(window, cx)
+                    }
+                },
+            ))
             .map(|root| debug_view::bind(root, cx))
             .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {
                 if w.form.is_none() {
@@ -4583,6 +4636,7 @@ impl PanelAction {
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
+            Self::File("toolchain") => "toolchain::Select".into(),
             Self::File("debug") => "debugger::Start".into(),
             Self::File("tasks") => "task::Spawn".into(),
             Self::File("rerun") => "task::Rerun".into(),

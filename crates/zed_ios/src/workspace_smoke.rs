@@ -1693,6 +1693,7 @@ async fn save_and_close_on_disk(
         quick_open(&view, &directory, cx).await?;
         symbol_navigation(&view, &directory, cx).await?;
         batch_save_local(&view, &directory, cx).await?;
+        word_completion(&view, &directory, cx).await?;
         if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
             remote_replacement(&view, cx).await?;
         }
@@ -3500,6 +3501,7 @@ async fn semantic_navigation(
     typescript_navigation(view, cx).await?;
     rust_navigation(view, cx).await?;
     file_diagnostics(view, cx).await?;
+    remote_completions(view, cx).await?;
     eprintln!(
         "ZED_IOS_LSP_OK basedpyright · UIKit F12 · back · references · homonym · UTF-16 · CRLF · draft unchanged"
     );
@@ -3589,6 +3591,250 @@ pub(super) fn locate_diagnostic_filter(header: gpui::Div) -> gpui::Div {
             DIAGNOSTIC_FILTER.set(Some(field.center()));
         }
     })
+}
+
+async fn completion_menu(
+    view: &gpui::WeakEntity<Workspace>,
+    editor: &Entity<Editor>,
+    label: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<gpui::Point<gpui::Pixels>> {
+    for _ in 0..1400 {
+        if let Some(point) = editor.read_with(cx, |editor, _| {
+            if !editor.has_visible_completions_menu() {
+                return None;
+            }
+            let menu = editor.context_menu().borrow();
+            let scroll = menu.as_ref()?.primary_scroll_handle();
+            let state = scroll.0.borrow();
+            let bounds = state.base_handle.bounds();
+            let row = state.last_item_size?.item.height;
+            let editor_bounds = editor.last_bounds()?;
+            if row < px(44.)
+                || bounds.size.height < row
+                || bounds.right() > editor_bounds.right()
+                || bounds.left() < editor_bounds.left()
+            {
+                return None;
+            }
+            Some(gpui::point(bounds.center().x, bounds.top() + row / 2.))
+        }) {
+            return Ok(point);
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let notice = view.read_with(cx, |w, _| w.notice.clone())?;
+    anyhow::bail!("No completion {label} {notice:?}")
+}
+
+async fn open_completion_file(
+    view: &gpui::WeakEntity<Workspace>,
+    path: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<(Entity<Editor>, EditorCommands)> {
+    view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+    wait_for_storage(view, cx).await?;
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let tab = w.tabs.get(w.active).context("Completion document")?;
+        ensure!(tab.path == path && w.tabs.len() == 1);
+        tab.editor.update(cx, |e, cx| {
+            let end = e.text(cx).encode_utf16().count();
+            e.set_selected_text_range(end..end, window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok((
+            tab.editor.clone(),
+            EditorCommands::for_window(window).context("UIKit completion")?,
+        ))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    Ok((editor, commands))
+}
+
+fn close_completion_file(
+    w: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    w.close(0, window, cx);
+    if matches!(w.form, Some(Form::Close(..))) {
+        w.discard(window, cx);
+    }
+    ensure!(w.tabs.is_empty());
+    window.dismiss_virtual_keyboard();
+    Ok(())
+}
+
+async fn word_completion(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let path = "vocabulaire.txt";
+    let source = "cafetière\n🍎 cafe";
+    std::fs::write(directory.join(path), source)?;
+    let (editor, commands) = open_completion_file(view, path, cx).await?;
+    commands.send(Command::WordCompletions)?;
+    completion_menu(view, &editor, "cafetière", cx).await?;
+    commands.send(Command::Confirm)?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == "cafetière\n🍎 cafetière",
+        "Local word {}",
+        editor.read_with(cx, |e, cx| e.text(cx))
+    );
+    commands.send(Command::Undo)?;
+    ensure!(editor.read_with(cx, |e, cx| e.text(cx)) == source);
+    view.update_in(cx, close_completion_file)??;
+    ensure!(std::fs::read_to_string(directory.join(path))? == source);
+    eprintln!("ZED_IOS_WORD_COMPLETION_OK UIKit · native menu · Unicode · undo · disk unchanged");
+    Ok(())
+}
+
+async fn remote_completions(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let pair = storage::paired().context("Mac completions")?;
+    let project = Project::Server(pair.server);
+    let path = "commande.ts";
+    let source = "import { panier } from './catalogue';\r\n";
+    let creation = cx
+        .background_executor()
+        .spawn(async move {
+            let catalogue = "export const panier = {montant:42, monnaie:'EUR', mois:5};";
+            let created = storage::perform(
+                &project,
+                "catalogue.ts",
+                &Operation::Copy(catalogue.into()),
+                Some(pair.pin.clone()),
+            )?;
+            ensure!(matches!(created, Reply::Created(_)));
+            storage::perform(
+                &project,
+                path,
+                &Operation::Copy(source.into()),
+                Some(pair.pin),
+            )
+        })
+        .await?;
+    ensure!(matches!(creation, Reply::Created(_)));
+    let (editor, commands) = open_completion_file(view, path, cx).await?;
+    let draft = "\"🍎\"; panier.mo";
+    let before = source.replace("\r\n", "\n") + draft;
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| {
+            e.replace_text_in_range(None, draft, window, cx);
+            e.buffer()
+                .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        })
+    })?;
+    commands.send(Command::Completions)?;
+    completion_menu(view, &editor, "montant", cx).await?;
+    if std::env::var_os("ZED_IOS_COMPLETION_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_COMPLETION_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    commands.send(Command::Next)?;
+    commands.send(Command::Previous)?;
+    commands.send(Command::Dismiss)?;
+    ensure!(
+        editor.read_with(cx, |e, cx| !e.has_visible_completions_menu()
+            && e.text(cx) == before),
+        "Escape rewrote draft"
+    );
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| {
+            e.replace_text_in_range(None, "n", window, cx);
+            e.replace_text_in_range(None, "t", window, cx);
+            e.buffer()
+                .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        })
+    })?;
+    let point = completion_menu(view, &editor, "montant", cx).await?;
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(point, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == before.clone() + "ntant",
+        "Touch {:?}",
+        editor.read_with(cx, |e, cx| e.text(cx))
+    );
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Undo)?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == before + "nt",
+        "Completion undo"
+    );
+    view.update_in(cx, close_completion_file)??;
+    for (path, draft, prefix, expected) in [
+        (
+            "pricing.py",
+            "\nclass Cart:\n    def price(self): return 42\nprint('🍎', Cart().pri)\n",
+            "Cart().pri",
+            "Cart().price",
+        ),
+        (
+            "boutique/lib.rs",
+            "\nstruct Cart;\nimpl Cart { fn price(&self, n:i32)->i32 {n*2} }\nfn run(){ let _ = \"🍎\"; Cart.pri }\n",
+            "Cart.pri",
+            "Cart.price(n)",
+        ),
+    ] {
+        let (editor, commands) = open_completion_file(view, path, cx).await?;
+        let source = view.update_in(cx, |_, window, cx| {
+            editor.update(cx, |e, cx| -> Result<_> {
+                e.replace_text_in_range(None, draft, window, cx);
+                let text = e.text(cx);
+                let index = text.rfind(prefix).context("Completion anchor")? + prefix.len();
+                let end = text[..index].encode_utf16().count();
+                e.set_selected_text_range(end..end, window, cx);
+                e.buffer()
+                    .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+                Ok(text)
+            })
+        })??;
+        commands.send(Command::Completions)?;
+        completion_menu(view, &editor, expected, cx).await?;
+        commands.send(Command::Confirm)?;
+        let result = editor.read_with(cx, |e, cx| e.text(cx));
+        ensure!(
+            result == source.replace(prefix, expected),
+            "Completion {path} {result:?}"
+        );
+        if path.ends_with(".rs") {
+            let placeholder = result.rfind("(n)").context("Rust argument")? + 1;
+            let position = result[..placeholder].encode_utf16().count();
+            let selected = view.update_in(cx, |_, window, cx| {
+                editor.update(cx, |e, cx| {
+                    e.selected_text_range(false, window, cx).map(|s| s.range)
+                })
+            })?;
+            ensure!(
+                selected == Some(position..position + 1),
+                "Snippet placeholder {selected:?}"
+            );
+        }
+        commands.send(Command::Undo)?;
+        ensure!(
+            editor.read_with(cx, |e, cx| e.text(cx)) == source,
+            "{path} undo"
+        );
+        view.update_in(cx, close_completion_file)??;
+    }
+    eprintln!(
+        "ZED_IOS_COMPLETION_OK vtsls · basedpyright · rust-analyzer · draft · import · native menu · UIKit · Escape · automatic · touch · snippet · undo"
+    );
+    Ok(())
 }
 
 async fn file_diagnostics(

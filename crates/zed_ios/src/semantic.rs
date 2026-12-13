@@ -1,4 +1,6 @@
 use super::*;
+#[path = "completion.rs"]
+pub(super) mod completion;
 #[path = "diagnostics.rs"]
 pub(super) mod diagnostics;
 #[path = "rename.rs"]
@@ -17,10 +19,12 @@ pub(super) enum Method {
     Hover,
     Rename,
     Diagnostics,
+    Completion,
 }
 
 impl Method {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::Completion,
         Self::Diagnostics,
         Self::Definition,
         Self::References,
@@ -37,6 +41,7 @@ impl Method {
             Self::Implementation => "editor::GoToImplementation",
             Self::Hover => "editor::Hover",
             Self::Diagnostics => "diagnostics::DeployCurrentFile",
+            Self::Completion => "editor::ShowCompletions",
             Self::Rename => "editor::Rename",
         }
     }
@@ -48,6 +53,7 @@ impl Method {
             Self::Implementation => "Implémentations",
             Self::Hover => "Documentation",
             Self::Diagnostics => "Diagnostics du fichier",
+            Self::Completion => "Compléter le code",
             Self::Rename => "Renommer le symbole…",
         }
     }
@@ -59,6 +65,7 @@ impl Method {
             Self::Implementation => "⇧F12",
             Self::Hover => "⌘K ⌘I",
             Self::Diagnostics => "F8",
+            Self::Completion => "⌃Espace",
             Self::Rename => "F2",
         }
     }
@@ -95,6 +102,8 @@ pub(crate) struct Report {
     pub partial: bool,
     pub description: String,
     hits: Vec<Hit>,
+    #[serde(default)]
+    suggestions: Vec<completion::Suggestion>,
 }
 
 pub(super) struct Lookup {
@@ -201,6 +210,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.busy || self.form.is_some() {
+            return;
+        }
+        if method == Method::Completion {
+            self.show_completions(false, window, cx);
             return;
         }
         let Some(name) = self.navigation_server() else {

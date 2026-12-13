@@ -33,6 +33,8 @@ pub(super) enum Command {
     SaveAs = 23,
     NextDiagnostic = 24,
     PreviousDiagnostic = 25,
+    Completions = 26,
+    WordCompletions = 27,
 }
 
 unsafe extern "C" {
@@ -155,6 +157,8 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         23 => perform(Command::SaveAs, editor_id),
         24 => perform(Command::NextDiagnostic, editor_id),
         25 => perform(Command::PreviousDiagnostic, editor_id),
+        26 => perform(Command::Completions, editor_id),
+        27 => perform(Command::WordCompletions, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -172,7 +176,7 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 255,
+        25, 26, 27, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -204,6 +208,8 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::SaveAs, u64::MAX - 23),
             (Command::NextDiagnostic, u64::MAX - 24),
             (Command::PreviousDiagnostic, u64::MAX - 25),
+            (Command::Completions, u64::MAX - 26),
+            (Command::WordCompletions, u64::MAX - 27),
         ]
     );
 }

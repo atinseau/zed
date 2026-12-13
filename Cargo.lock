@@ -23995,6 +23995,7 @@ dependencies = [
  "lsp",
  "objc2 0.6.3",
  "objc2-ui-kit",
+ "project",
  "rand 0.9.4",
  "raw-window-handle",
  "regex",

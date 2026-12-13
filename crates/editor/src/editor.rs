@@ -4921,9 +4921,17 @@ impl Editor {
         if !menu.visible() {
             return None;
         };
-        self.style
-            .as_ref()
-            .map(|style| menu.render(style, max_height_in_lines, window, cx))
+        self.style.as_ref().map(|style| {
+            menu.render(
+                style,
+                max_height_in_lines,
+                #[cfg(target_os = "ios")]
+                self.last_bounds
+                    .map_or(window.viewport_size().width, |b| b.size.width),
+                window,
+                cx,
+            )
+        })
     }
 
     fn render_context_menu_aside(

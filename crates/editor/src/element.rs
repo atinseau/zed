@@ -4025,6 +4025,11 @@ impl EditorElement {
                 ..Default::default()
             });
 
+        // A Duo can reserve part of the window for system controls. Keep the
+        // suggestions inside the editor even when the keyboard is visible.
+        #[cfg(target_os = "ios")]
+        let viewport_bounds = viewport_bounds.intersect(&text_hitbox.bounds);
+
         let min_height = height_above_menu + min_menu_height;
         let max_height = height_above_menu + max_menu_height;
         let (laid_out_popovers, y_flipped) = self.layout_popovers_above_or_below_line(
@@ -4259,7 +4264,7 @@ impl EditorElement {
 
             // If the min height doesn't fit within text bounds, instead fit within the window.
             if height < min_height {
-                let available_above = bottom_y_when_flipped;
+                let available_above = bottom_y_when_flipped - viewport_bounds.top();
                 let available_below = viewport_bounds.bottom() - target_position.y;
                 y_flipped = available_below <= min_height && available_above > available_below;
                 height = min_height.min(if y_flipped {

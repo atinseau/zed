@@ -37,6 +37,7 @@ gpui_platform.workspace = true
 gpui_platform_ios = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 language.workspace = true
 lsp.workspace = true
+project.workspace = true
 release_channel.workspace = true
 russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm"] }
 russh-sftp = "=4.0.0"

@@ -118,6 +118,7 @@ struct Document {
     query: String,
     find_draft: Option<Entity<Editor>>,
     _subscription: gpui::Subscription,
+    _completion_observer: gpui::Subscription,
 }
 impl Document {
     fn language_name(&self) -> SharedString {
@@ -1280,7 +1281,25 @@ impl Workspace {
             }
             buffer
         });
-        let editor = cx.new(|cx| Editor::for_buffer(buffer.clone(), None, window, cx));
+        let owner = cx.weak_entity();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
+            if !text.read_only
+                && semantic::server_name(&path).is_some()
+                && matches!(&self.project, Some(Project::Server(remote)) if remote.is_paired())
+            {
+                semantic::completion::attach(&mut editor, owner);
+            }
+            editor
+        });
+        let mut menu_visible = false;
+        let completion_observer = cx.observe(&editor, move |_, editor, cx| {
+            let visible = editor.read(cx).has_visible_completions_menu();
+            if visible != menu_visible {
+                menu_visible = visible;
+                cx.notify();
+            }
+        });
         let subscription = cx.subscribe_in(
             &editor,
             window,
@@ -1330,6 +1349,7 @@ impl Workspace {
             query: String::new(),
             find_draft: None,
             _subscription: subscription,
+            _completion_observer: completion_observer,
         }
     }
     fn saved(
@@ -1703,6 +1723,10 @@ async fn install_editor_commands(
                                     cx,
                                 );
                             }
+                            Command::WordCompletions => {
+                                workspace.show_completions(true, window, cx)
+                            }
+                            Command::Completions => workspace.show_completions(false, window, cx),
                             Command::Definition => {
                                 workspace.navigate_symbol(Method::Definition, window, cx)
                             }

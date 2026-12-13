@@ -182,13 +182,19 @@ impl CodeContextMenu {
         &self,
         style: &EditorStyle,
         max_height_in_lines: u32,
+        #[cfg(target_os = "ios")] editor_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
         match self {
-            CodeContextMenu::Completions(menu) => {
-                menu.render(style, max_height_in_lines, window, cx)
-            }
+            CodeContextMenu::Completions(menu) => menu.render(
+                style,
+                max_height_in_lines,
+                #[cfg(target_os = "ios")]
+                editor_width,
+                window,
+                cx,
+            ),
             CodeContextMenu::CodeActions(menu) => {
                 menu.render(style, max_height_in_lines, window, cx)
             }
@@ -934,6 +940,7 @@ impl CompletionsMenu {
         &self,
         style: &EditorStyle,
         max_height_in_lines: u32,
+        #[cfg(target_os = "ios")] editor_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
@@ -984,6 +991,8 @@ impl CompletionsMenu {
         let label_matches = self.label_match_state.label_matches.clone();
         let last_rendered_range = self.last_rendered_range.clone();
         let style = style.clone();
+        #[cfg(target_os = "ios")]
+        let touch_width = (editor_width - px(16.)).clamp(px(1.), px(360.));
         let list = uniform_list(
             "completions",
             self.entries.borrow().len(),
@@ -1178,10 +1187,14 @@ impl CompletionsMenu {
                         };
 
                         div()
-                            .min_w(COMPLETION_MENU_MIN_WIDTH)
+                            .when(!cfg!(target_os = "ios"), |this| {
+                                this.min_w(COMPLETION_MENU_MIN_WIDTH)
+                            })
+                            .when(cfg!(target_os = "ios"), |this| this.overflow_hidden())
                             .max_w(COMPLETION_MENU_MAX_WIDTH)
                             .child(
                                 ListItem::new(mat.candidate_id)
+                                    .when(cfg!(target_os = "ios"), |this| this.height(px(44.)))
                                     .inset(true)
                                     .toggle_state(item_ix == selected_item)
                                     .on_click(cx.listener(move |editor, _event, window, cx| {
@@ -1234,6 +1247,12 @@ impl CompletionsMenu {
         .track_scroll(&self.scroll_handle)
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .map(|this| {
+            #[cfg(target_os = "ios")]
+            {
+                let _ = widest_completion_ix;
+                this.w(touch_width)
+            }
+            #[cfg(not(target_os = "ios"))]
             if self.display_options.dynamic_width {
                 this.with_width_from_item(widest_completion_ix)
             } else {

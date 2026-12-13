@@ -28,6 +28,8 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedSaveAs = 23,
     ZedNextDiagnostic = 24,
     ZedPreviousDiagnostic = 25,
+    ZedCompletions = 26,
+    ZedWordCompletions = 27,
 };
 
 @class ZedEditorController;
@@ -102,6 +104,7 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
         action == @selector(zedSaveAll:) || action == @selector(zedSaveAs:) ||
         action == @selector(zedNextDiagnostic:) ||
         action == @selector(zedPreviousDiagnostic:) ||
+        action == @selector(zedCompletions:) || action == @selector(zedWordCompletions:) ||
         action == @selector(zedRename:) ||
         action == @selector(zedDefinition:) ||
         action == @selector(zedReferences:) ||
@@ -141,6 +144,14 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedPreviousDiagnostic:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedPreviousDiagnostic, self.editorHistory.editorID);
+}
+
+- (void)zedCompletions:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedCompletions, self.editorHistory.editorID);
+}
+
+- (void)zedWordCompletions:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedWordCompletions, self.editorHistory.editorID);
 }
 
 - (void)zedRename:(id)sender {
@@ -258,6 +269,8 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Enregistrer sous…", @selector(zedSaveAs:), @"s", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Diagnostic suivant", @selector(zedNextDiagnostic:), UIKeyInputF8, 0),
         editorCommand(@"Diagnostic précédent", @selector(zedPreviousDiagnostic:), UIKeyInputF8, UIKeyModifierShift),
+        editorCommand(@"Compléter", @selector(zedCompletions:), @" ", UIKeyModifierControl),
+        editorCommand(@"Compléter avec les mots du fichier", @selector(zedWordCompletions:), @" ", UIKeyModifierControl | UIKeyModifierShift),
         editorCommand(@"Renommer le symbole", @selector(zedRename:), UIKeyInputF2, 0),
         editorCommand(@"Aller à la définition", @selector(zedDefinition:), UIKeyInputF12, 0),
         editorCommand(@"Trouver les références", @selector(zedReferences:), UIKeyInputF12, UIKeyModifierAlternate | UIKeyModifierShift),
@@ -321,7 +334,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 21) return false;
+    if (controller.editorCommands.count != 23) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -349,7 +362,7 @@ uint64_t zed_editor_responder_target(UIView *view) {
 bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     ZedEditorController *controller = editorController(view);
     BOOL palette = command >= ZedPrevious && command <= ZedDismiss;
-    if (!zed_check_editor_commands(view, !palette)) return false;
+    if (!zed_check_editor_commands(view, !palette || controller.zedCanEdit)) return false;
     if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
     SEL action;
     NSString *input;
@@ -359,6 +372,8 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
         case ZedSaveAs: action = @selector(zedSaveAs:); input = @"s"; flags |= UIKeyModifierShift; break;
         case ZedNextDiagnostic: action = @selector(zedNextDiagnostic:); input = UIKeyInputF8; flags = 0; break;
         case ZedPreviousDiagnostic: action = @selector(zedPreviousDiagnostic:); input = UIKeyInputF8; flags = UIKeyModifierShift; break;
+        case ZedCompletions: action = @selector(zedCompletions:); input = @" "; flags = UIKeyModifierControl; break;
+        case ZedWordCompletions: action = @selector(zedWordCompletions:); input = @" "; flags = UIKeyModifierControl | UIKeyModifierShift; break;
         case ZedRename: action = @selector(zedRename:); input = UIKeyInputF2; flags = 0; break;
         case ZedDefinition: action = @selector(zedDefinition:); input = UIKeyInputF12; flags = 0; break;
         case ZedReferences: action = @selector(zedReferences:); input = UIKeyInputF12; flags = UIKeyModifierAlternate | UIKeyModifierShift; break;

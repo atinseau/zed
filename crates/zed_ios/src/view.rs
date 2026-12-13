@@ -1114,7 +1114,7 @@ impl Workspace {
             })
     }
 
-    fn html_active(&self) -> bool {
+    pub(super) fn html_active(&self) -> bool {
         self.market.html.is_some()
             && self
                 .tabs
@@ -1142,7 +1142,7 @@ impl Workspace {
         }
         if let Some(server) = self.navigation_server() {
             for method in Method::ALL {
-                if method == Method::Rename
+                if matches!(method, Method::Rename | Method::Completion)
                     && self
                         .tabs
                         .get(self.active)
@@ -1163,6 +1163,13 @@ impl Workspace {
                     method.caption(),
                 ));
             }
+        }
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| !tab.editor.read(cx).read_only(cx))
+        {
+            commands.push(("word-completion", "code", "Mots du fichier"));
         }
         if self.history.available(true) {
             commands.push(("back", "arrow_left", "Position précédente"));
@@ -1198,6 +1205,7 @@ impl Workspace {
         }
         match command {
             "save" | "save-plain" => self.save(window, cx),
+            "word-completion" => self.show_completions(true, window, cx),
             "save-all" => self.save_all(window, cx),
             "replace-project" => self.deploy_search(
                 workspace::DeploySearch {
@@ -2237,6 +2245,7 @@ impl PanelAction {
             Self::File("forward") => "pane::GoForward".into(),
             Self::File("outline") => "outline::Toggle".into(),
             Self::File("project-symbols") => "project_symbols::Toggle".into(),
+            Self::File("word-completion") => "editor::ShowWordCompletions".into(),
             Self::File("go-line") => "go_to_line::Toggle".into(),
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
             Self::File("new") => "workspace::NewFile".into(),
@@ -2266,6 +2275,7 @@ impl PanelAction {
             Self::File(command) if Method::from_command(command).is_some() => {
                 Method::from_command(command).map(|method| method.shortcut())
             }
+            Self::File("word-completion") => Some("⌃⇧Espace"),
             Self::File("quick-open") => Some("⌘P"),
             Self::File("outline") => Some("⇧⌘O"),
             Self::File("project-symbols") => Some("⌘T"),

@@ -16,6 +16,16 @@ impl Workspace {
     // Use the filter entity ID as the UIKit target. Never deliver a queued
     // confirmation to a newly opened filter, or intercept IME composition.
     pub(super) fn palette_target(&self, window: &mut Window, cx: &mut App) -> u64 {
+        if self.accepts_editor_commands(window, cx)
+            && let Some(tab) = self.tabs.get(self.active)
+            && tab.editor.read(cx).has_visible_completions_menu()
+            && tab
+                .editor
+                .update(cx, |e, cx| e.marked_text_range(window, cx))
+                .is_none()
+        {
+            return tab.editor.entity_id().as_u64();
+        }
         if matches!(
             self.form,
             Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
@@ -60,6 +70,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.form.is_none() {
+            if let Some(tab) = self.tabs.get(self.active)
+                && tab.editor.read(cx).has_visible_completions_menu()
+            {
+                tab.editor.update(cx, |editor, cx| match command {
+                    Command::Previous => {
+                        editor.context_menu_prev(&editor::actions::ContextMenuPrevious, window, cx)
+                    }
+                    Command::Next => {
+                        editor.context_menu_next(&editor::actions::ContextMenuNext, window, cx)
+                    }
+                    Command::Confirm => {
+                        if let Some(task) =
+                            editor.confirm_completion(&Default::default(), window, cx)
+                        {
+                            task.detach_and_log_err(cx);
+                        }
+                    }
+                    Command::Dismiss => {
+                        editor.dismiss_menus_and_popups(true, window, cx);
+                    }
+                    _ => {}
+                });
+            }
+            return;
+        }
         if matches!(self.form, Some(Form::Symbols)) {
             self.symbol_key(command, window, cx);
             return;

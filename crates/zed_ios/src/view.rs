@@ -137,7 +137,18 @@ fn button(
         .into_any_element()
 }
 impl Workspace {
-    pub(super) fn header_title(&self, tiny: bool, file_visible: bool) -> String {
+    pub(super) fn header_title(&self, tabs_hidden: bool, file_visible: bool) -> String {
+        if tabs_hidden
+            && (file_visible || matches!(self.form, Some(Form::Find)))
+            && let Some(tab) = self.tabs.get(self.active)
+        {
+            let filename = leaf(&tab.path);
+            return if tab.dirty {
+                format!("● {filename}")
+            } else {
+                filename.to_owned()
+            };
+        }
         if let Some(form) = &self.form {
             return match form {
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
@@ -151,17 +162,6 @@ impl Workspace {
                     .get(self.active)
                     .map(|tab| leaf(&tab.path).to_owned())
                     .unwrap_or_else(|| "Chercher".into()),
-            };
-        }
-        if tiny
-            && file_visible
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            let filename = leaf(&tab.path);
-            return if tab.dirty {
-                format!("● {filename}")
-            } else {
-                filename.to_owned()
             };
         }
         match &self.project {
@@ -1134,10 +1134,10 @@ impl Render for Workspace {
         if rail || top_nav {
             self.menu_open = false;
         }
-        let tiny = height < px(290.);
         let left_rail = rail && safe.left > safe.right;
         let right_rail = rail && !left_rail;
         let compact = height < px(385.);
+        let tabs_hidden = height < px(290.) || (self.form.is_some() && compact);
         let header_height = px(if compact { 40. } else { 46. });
         let show_keys = keyboard > safe.bottom + px(60.);
         let file_visible = !self.tabs.is_empty() && (wide || !show_panel) && self.form.is_none();
@@ -1218,7 +1218,7 @@ impl Render for Workspace {
                     },
                     BLUE,
                 ))
-                .child(label(self.header_title(tiny, file_visible))),
+                .child(label(self.header_title(tabs_hidden, file_visible))),
         );
         if self.form.is_some() && !closing {
             top = top.child(button(
@@ -1312,7 +1312,7 @@ impl Render for Workspace {
                         px(0.)
                     },
                 show_keys && self.form.is_none(),
-                tiny || (self.form.is_some() && compact),
+                tabs_hidden,
                 window,
                 cx,
             ));

@@ -155,6 +155,10 @@ fn check_documents(
     ensure!(workspace.project.is_none() && workspace.tabs[0].editor == first);
     ensure!(workspace.sidebar && workspace.header_title(true, true) == "● a.txt");
     ensure!(workspace.header_title(true, false) == "Zed");
+    workspace.present(Form::Find, window, cx);
+    ensure!(workspace.header_title(true, false) == "● a.txt");
+    ensure!(workspace.header_title(false, false) == "a.txt");
+    workspace.dismiss(window, cx);
     // Files may have removed the path even though its editor is still alive.
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);
@@ -453,6 +457,7 @@ fn literal_find(
             workspace.compact_panel = true;
             workspace.present(Form::Find, window, cx);
             ensure!(!workspace.compact_panel && workspace.header_title(false, false) == name);
+            ensure!(workspace.header_title(true, false) == name);
             workspace
                 .input
                 .update(cx, |field, cx| field.set_text(query, window, cx));

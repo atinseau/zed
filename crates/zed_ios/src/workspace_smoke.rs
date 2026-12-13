@@ -681,7 +681,8 @@ async fn save_and_close_on_disk(
     };
     ensure!(name.starts_with("Workspace-"));
     storage::new_project(&name)?;
-    let directory = storage::projects().join(name);
+    let directory = storage::projects().join(&name);
+    let project = Project::Local(name);
     let result = async {
         let path = directory.join("a.txt");
         view.update_in(cx, |workspace, window, cx| {
@@ -727,16 +728,21 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
-        for operation in [
-            Operation::NewFile,
-            Operation::Read,
-            Operation::Copy("fn main() {}".into()),
+        for (path, operation) in [
+            ("new.rs", Operation::NewFile),
+            ("new.rs", Operation::Read),
+            ("copy.rs", Operation::Copy("fn main() {}".into())),
+            ("rescue.rs", Operation::Copy("fn rescue() {}".into())),
         ] {
-            let path = if matches!(operation, Operation::Copy(_)) {
-                "copy.rs"
-            } else {
-                "new.rs"
-            };
+            if path == "rescue.rs" {
+                std::fs::File::create_new(directory.join(".DS_Store"))?;
+                for index in std::fs::read_dir(&directory)?.count()..storage::MAX_ENTRIES {
+                    std::fs::File::create_new(directory.join(index.to_string()))?;
+                }
+                let entries = list_directory(&project, "", None)?;
+                ensure!(entries.len() == storage::MAX_ENTRIES - 1);
+                view.update(cx, |workspace, _| workspace.entries = entries)?;
+            }
             view.update_in(cx, |workspace, window, cx| {
                 workspace.execute(path.into(), operation, window, cx);
             })?;
@@ -751,6 +757,16 @@ async fn save_and_close_on_disk(
             view.update_in(cx, |workspace, window, cx| -> Result<()> {
                 ensure!(!workspace.busy && workspace.tabs.len() == 1);
                 ensure!(workspace.tabs[0].language_name().as_ref() == "Rust");
+                if path == "rescue.rs" {
+                    let tab = &workspace.tabs[workspace.active];
+                    ensure!(tab.path == path && tab.base == "fn rescue() {}" && !tab.dirty);
+                    ensure!(std::fs::read_to_string(directory.join(path))? == tab.base);
+                    ensure!(workspace.entries.len() <= storage::MAX_ENTRIES);
+                    ensure!(workspace.error && workspace.notice.contains("Copie enregistrée"));
+                    ensure!(workspace.notice.contains(&storage::MAX_ENTRIES.to_string()));
+                } else {
+                    ensure!(!workspace.error);
+                }
                 workspace.close(0, window, cx);
                 Ok(())
             })??;

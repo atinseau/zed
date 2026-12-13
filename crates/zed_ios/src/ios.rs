@@ -139,6 +139,13 @@ fn prepare_document(path: &str, operation: &Operation) {
     }
 }
 
+fn list_directory(project: &Project, path: &str, pin: Option<String>) -> Result<Vec<Entry>> {
+    let Reply::Entries(entries) = storage::perform(project, path, &Operation::List, pin)? else {
+        anyhow::bail!("Dossier inaccessible")
+    };
+    Ok(entries)
+}
+
 struct Session {
     project: Project,
     directory: String,
@@ -152,17 +159,14 @@ impl Session {
     fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
         let project = Project::Local(name);
         let mut directory = parent(&active).to_owned();
-        let list = |path: &str| storage::perform(&project, path, &Operation::List, None);
-        let listing = list(&directory).or_else(|error| {
+        let list = |path: &str| list_directory(&project, path, None);
+        let entries = list(&directory).or_else(|error| {
             if directory.is_empty() {
                 return Err(error);
             }
             directory.clear();
             list(&directory)
         })?;
-        let Reply::Entries(entries) = listing else {
-            anyhow::bail!("Dossier inaccessible")
-        };
         if !active.is_empty()
             && !paths
                 .iter()
@@ -618,14 +622,22 @@ impl Workspace {
                 (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
                 _ => None,
             };
-            let response = storage::perform(&request.0, &request.1, &request.2, pin);
+            let response = storage::perform(&request.0, &request.1, &request.2, pin.clone());
             if matches!(response, Ok(Reply::Document(_) | Reply::Created)) {
                 prepare_document(&request.1, &request.2);
             }
-            response
+            // A rescue copy may exceed the directory limit even with fewer visible rows.
+            let listing = if matches!(response, Ok(Reply::Created))
+                && matches!(request.2, Operation::Copy(_))
+            {
+                Some(list_directory(&request.0, parent(&request.1), pin))
+            } else {
+                None
+            };
+            (response, listing)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let response = job.await;
+            let (response, listing) = job.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.notice.clear();
@@ -654,7 +666,24 @@ impl Workspace {
                         this.remember(cx);
                     }
                     Ok(Reply::Document(text)) => this.open_document(path, text, window, cx),
-                    Ok(Reply::Created) => this.created(path, operation, window, cx),
+                    Ok(Reply::Created) => {
+                        let warning = match listing {
+                            Some(Ok(entries)) => {
+                                this.entries = entries;
+                                None
+                            }
+                            Some(Err(error)) => Some(error),
+                            None => None,
+                        };
+                        this.created(path, operation, window, cx);
+                        if let Some(error) = warning {
+                            this.message(
+                                format!("Copie enregistrée · Liste inaccessible · {error:#}"),
+                                true,
+                                cx,
+                            );
+                        }
+                    }
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
                             && let Some(saving) = saving

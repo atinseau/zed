@@ -1622,6 +1622,12 @@ async fn save_and_close_on_disk(
         view.update_in(cx, |workspace, window, cx| {
             workspace.edit("draft", window, cx);
         })?;
+        view.read_with(cx, |workspace, cx| -> Result<()> {
+            let tab = workspace.tabs.first().context("missing edited tab")?;
+            let actual = tab.editor.read(cx).text(cx);
+            ensure!(actual == "🦀 draft", "Unexpected draft {actual:?}");
+            Ok(())
+        })??;
         for (replacement, edit, expected, draft) in [
             (Some("external"), false, "external", Some("🦀 draft")),
             (Some("🦀 text"), true, "🦀 draft", Some("🦀 draft!")),
@@ -1642,8 +1648,13 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
             wait_for_storage(&view, cx).await?;
-            ensure!(std::fs::read_to_string(&path)? == expected);
+            let actual = std::fs::read_to_string(&path)?;
             view.read_with(cx, |workspace, cx| -> Result<()> {
+                ensure!(
+                    actual == expected,
+                    "Expected {expected:?} on disk, got {actual:?} ({})",
+                    workspace.notice
+                );
                 ensure!(!workspace.busy);
                 if let Some(draft) = draft {
                     let tab = workspace.tabs.first().context("lost draft")?;

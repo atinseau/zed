@@ -26,6 +26,7 @@ const O_DIRECTORY: c_int = 0x100000;
 const O_CLOEXEC: c_int = 0x1000000;
 const O_NOFOLLOW_ANY: c_int = 0x20000000;
 const O_WRONLY: c_int = 1;
+const UF_TRACKED: u32 = 0x40;
 
 #[repr(C)]
 struct DirectoryEntry {
@@ -38,6 +39,8 @@ struct DirectoryEntry {
 }
 
 unsafe extern "C" {
+    #[cfg(any(target_env = "sim", test))]
+    fn fchflags(fd: c_int, flags: u32) -> c_int;
     fn openat(directory: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn mkdirat(directory: c_int, name: *const c_char, mode: u16) -> c_int;
     fn unlinkat(directory: c_int, name: *const c_char, flags: c_int) -> c_int;
@@ -306,8 +309,10 @@ impl Directory {
                     bytes == base.as_bytes(),
                     "Conflit de versions. Enregistrez une copie."
                 );
+                // Files can request a document ID. Darwin carries it across the
+                // atomic replacement, unlike arbitrary file flags.
                 ensure!(
-                    metadata.mode() & 0o7000 == 0 && metadata.st_flags() == 0,
+                    metadata.mode() & 0o7000 == 0 && metadata.st_flags() & !UF_TRACKED == 0,
                     METADATA_ERROR
                 );
                 let staged = file.metadata()?;
@@ -526,8 +531,19 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
             0,
         )
     })?;
+    const UF_NODUMP: u32 = 0x1;
+    check(unsafe { fchflags(File::open(&file)?.as_raw_fd(), UF_TRACKED | UF_NODUMP) })?;
+    let error = project
+        .publish(c"document", Some("base"), "lost", || Ok(()))
+        .err()
+        .context("unsupported file flags discarded")?;
+    ensure!(error.to_string() == METADATA_ERROR);
+    ensure!(fs::read_to_string(&file)? == "base");
+    check(unsafe { fchflags(File::open(&file)?.as_raw_fd(), UF_TRACKED) })?;
+    ensure!(file.metadata()?.st_flags() == UF_TRACKED);
     for text in ["base", "edit"] {
         project.publish(c"document", Some("base"), text, || Ok(()))?;
+        ensure!(file.metadata()?.st_flags() == UF_TRACKED, "tracking lost");
         ensure!(fs::read_to_string(&file)? == text);
         ensure!(attribute(&File::open(&file)?, tag, value.len())? == value);
     }

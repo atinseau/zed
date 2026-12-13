@@ -145,8 +145,13 @@ function run({op,text,cursor}){
     }
     const items=[]
     // After </ only doComplete supplies a replacement range for the tag name.
-    const close = text[cursor - 1] === ">" && service.doTagComplete(doc, position, html)
-    if(close)items.push(completion(close.replace('$0',''), cursor, cursor, close))
+    if (text[cursor - 1] === ">") {
+        // Both completion APIs can propose an insertion after an opening tag.
+        const node = html.findNodeBefore(cursor)
+        if (node.startTagEnd === cursor && node.endTagStart !== undefined) return {items}
+        const close = service.doTagComplete(doc, position, html)
+        if (close) items.push(completion(close.replace('$0',''), cursor, cursor, close))
+    }
     for(const entry of service.doComplete(doc,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit

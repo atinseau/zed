@@ -39,6 +39,20 @@ for (const [source, expected] of [
     })
 }
 
+test("skip both automatic closing edits when the opening tag already has a match", () => {
+    for (const source of [
+        "<section>|</section>",
+        "<section>|text</SECTION>",
+        '🦀<section id="a">|\n<section></section>\n</section>',
+    ]) {
+        const {items} = request("complete", source.replace("|", ""), source.indexOf("|"))
+        assert.deepEqual(items, [], source)
+    }
+    const text = "<section><section></section>"
+    const {items} = request("complete", text, "<section>".length)
+    assert.ok(items.some(item => item.insert === "</section>"))
+})
+
 test("skip closing edits that would leave a separated tag name behind", () => {
     for (const source of [
         "<section></| se>",

@@ -3,12 +3,19 @@
 use super::*;
 use editor::{MultiBufferOffset, SelectionEffects};
 use std::sync::Arc;
-use storage::RenameSource;
+use storage::{MoveTarget, RenameSource};
 
 actions!(
     project_panel,
     [
         Rename,
+        Cut,
+        Paste,
+        ExpandSelectedEntry,
+        CollapseSelectedEntry,
+        SelectParent,
+        SelectNextDirectory,
+        SelectPrevDirectory,
         OpenContextMenu,
         NewDirectory,
         NewFile,
@@ -26,19 +33,20 @@ pub(super) enum Direction {
 #[derive(Clone)]
 struct Step {
     source: Arc<RenameSource>,
-    name: String,
+    target: MoveTarget,
 }
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) cut: Option<Arc<RenameSource>>,
     undo: std::collections::VecDeque<Step>,
     redo: Vec<Step>,
 }
 impl History {
-    pub(super) fn refresh_parent(&mut self, path: &str, update: storage::ParentUpdate) {
+    pub(super) fn refresh_parent(&mut self, update: storage::ParentUpdate) {
         let Some(after) = update.after else { return };
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             if step.source.folder
-                && step.source.path == path
+                && step.source.path == update.relative
                 && step.source.version == update.before
             {
                 Arc::make_mut(&mut step.source).version = after.clone();
@@ -57,16 +65,31 @@ impl History {
             Direction::Undo => "Annuler",
             Direction::Redo => "Rétablir",
         };
-        Some(format!("{verb} · {} → {}", step.source.path, step.name))
+        Some(format!(
+            "{verb} · {} → {}",
+            step.source.path, step.target.path
+        ))
     }
     // Only advance after the filesystem has accepted the operation.
-    fn commit(&mut self, source: &RenameSource, new: &str, replay: Option<Direction>) {
+    fn commit(
+        &mut self,
+        source: &RenameSource,
+        new: &str,
+        destination: &DocumentParent,
+        replay: Option<Direction>,
+    ) {
+        self.cut = None;
         let inverse = Step {
             source: Arc::new(RenameSource {
                 path: new.to_owned(),
+                parent: destination.clone(),
                 ..source.clone()
             }),
-            name: leaf(&source.path).to_owned(),
+            target: MoveTarget {
+                path: source.path.clone(),
+                expected: Some(source.parent.clone()),
+                paste: None,
+            },
         };
         match replay {
             Some(Direction::Undo) => {
@@ -140,7 +163,80 @@ impl Workspace {
         window.dismiss_virtual_keyboard();
         cx.notify();
     }
+    pub(super) fn browse_directory(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.form.is_some() || self.panel != Panel::Files {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let (directory, select) = if up {
+            if self.directory.is_empty() {
+                return;
+            }
+            (
+                parent(&self.directory).to_owned(),
+                Some(self.directory.clone()),
+            )
+        } else {
+            let Some(entry) = self
+                .tree_index()
+                .and_then(|i| self.entries.get(i))
+                .filter(|e| e.folder)
+            else {
+                return;
+            };
+            (join(&self.directory, &entry.name), None)
+        };
+        self.tree_menu = false;
+        self.start(
+            project,
+            directory,
+            Operation::List,
+            Some(Completion::BrowseTree(select)),
+            window,
+            cx,
+        );
+    }
+    pub(super) fn step_directory(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.tree_index() else {
+            return;
+        };
+        let n = self.entries.len();
+        let selected = self
+            .tree_selection
+            .as_ref()
+            .is_some_and(|s| *s == join(&self.directory, &self.entries[current].name));
+        let next = (usize::from(selected)..n)
+            .map(|step| {
+                if previous {
+                    (current + n - step) % n
+                } else {
+                    (current + step) % n
+                }
+            })
+            .find(|&index| self.entries[index].folder);
+        if let Some(i) = next {
+            self.select_entry(i, false, window, cx);
+        }
+    }
     pub(super) fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "escape" && !self.tree_menu && !self.busy {
+            self.entry_history.cut = None;
+            self.notice.clear();
+            cx.notify();
+            return;
+        }
         let Some(i) = self.tree_index() else { return };
         match key {
             "up" => self.select_entry(i.saturating_sub(1), false, window, cx),
@@ -151,7 +247,11 @@ impl Workspace {
             }
             "open" => {
                 let e = &self.entries[i];
-                self.choose(join(&self.directory, &e.name), e.folder, window, cx)
+                if e.folder {
+                    self.browse_directory(false, window, cx);
+                } else {
+                    self.choose(join(&self.directory, &e.name), false, window, cx);
+                }
             }
             _ => {}
         }
@@ -169,7 +269,7 @@ impl Workspace {
         );
         Ok(())
     }
-    pub(super) fn inspect_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn inspect_entry(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() || self.panel != Panel::Files {
             return;
         }
@@ -182,10 +282,20 @@ impl Workspace {
         let folder = entry.folder;
         self.tree_selection = Some(path.clone());
         self.tree_menu = false;
-        self.execute(path, Operation::InspectRename { folder }, window, cx);
+        if let Some(project) = self.project.clone() {
+            self.start(
+                project,
+                path,
+                Operation::InspectRename { folder },
+                cut.then_some(Completion::CutEntry),
+                window,
+                cx,
+            );
+        }
     }
     pub(super) fn rename_prompt(
         &mut self,
+        cut: bool,
         source: Arc<RenameSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -201,6 +311,15 @@ impl Workspace {
             && tab.parent != source.parent
         {
             return self.message(storage::STALE_RENAME, true, cx);
+        }
+        if cut {
+            self.entry_history.cut = Some(source);
+            self.tree_menu = false;
+            self.file_scroll.scroll_to_item(0);
+            window.focus(&self.tree_focus, cx);
+            window.dismiss_virtual_keyboard();
+            cx.notify();
+            return;
         }
         let name = leaf(&source.path);
         let end = if source.folder {
@@ -234,23 +353,87 @@ impl Workspace {
             self.dismiss(window, cx);
             return Ok(());
         }
-        self.check_destination(&source, &name)?;
+        let target = MoveTarget {
+            path: join(parent(&source.path), &name),
+            expected: None,
+            paste: None,
+        };
+        self.check_destination(&source, &target)?;
         let path = source.path.clone();
         self.dismiss(window, cx);
-        self.execute(path, Operation::Rename { source, name }, window, cx);
+        self.execute(path, Operation::Rename { source, target }, window, cx);
         Ok(())
     }
-    fn check_destination(&self, source: &RenameSource, name: &str) -> Result<()> {
-        let new = source.destination(name)?;
+    fn check_destination(&self, source: &RenameSource, target: &MoveTarget) -> Result<()> {
+        target.validate(source)?;
+        let new = &target.path;
         ensure!(
-            parent(&source.path) != self.directory || !self.entries.iter().any(|e| e.name == name),
+            parent(new) != self.directory || !self.entries.iter().any(|e| e.name == leaf(new)),
             storage::NAME_TAKEN
         );
         ensure!(
-            !self.tabs.iter().any(|t| Change::under(&t.path, &new)),
+            !self.tabs.iter().any(|t| Change::under(&t.path, new)),
             "Destination déjà ouverte"
         );
         Ok(())
+    }
+    pub(super) fn paste_entry(
+        &mut self,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel != Panel::Files || self.form.is_some() {
+            return;
+        }
+        let Some(source) = self.entry_history.cut.clone() else {
+            return;
+        };
+        if let Err(e) = self.can_rename_entry() {
+            return self.message(e.to_string(), true, cx);
+        }
+        let mut dir = self.directory.clone();
+        if selected
+            && let Some(path) = &self.tree_selection
+            && path != &source.path
+            && self
+                .entries
+                .iter()
+                .any(|e| e.folder && join(&dir, &e.name) == *path)
+        {
+            dir = path.clone();
+        }
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let reserved = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                t.path
+                    .strip_prefix(&prefix)?
+                    .split('/')
+                    .next()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let target = MoveTarget {
+            path: join(&dir, leaf(&source.path)),
+            expected: None,
+            paste: Some(reserved),
+        };
+        if let Err(e) = target.validate(&source) {
+            return self.message(e.to_string(), true, cx);
+        }
+        self.tree_menu = false;
+        self.execute(
+            source.path.clone(),
+            Operation::Rename { source, target },
+            window,
+            cx,
+        );
     }
     pub(super) fn replay_entry(
         &mut self,
@@ -264,19 +447,19 @@ impl Workspace {
         let Some(project) = self.project.clone() else {
             return;
         };
-        let Some(Step { source, name }) = self.entry_history.next(direction).cloned() else {
+        let Some(Step { source, target }) = self.entry_history.next(direction).cloned() else {
             return;
         };
         if let Err(e) = self
             .can_rename_entry()
-            .and_then(|_| self.check_destination(&source, &name))
+            .and_then(|_| self.check_destination(&source, &target))
         {
             return self.message(e.to_string(), true, cx);
         }
         self.start(
             project,
             source.path.clone(),
-            Operation::Rename { source, name },
+            Operation::Rename { source, target },
             Some(Completion::ReplayEntry(direction)),
             window,
             cx,
@@ -285,12 +468,14 @@ impl Workspace {
     pub(super) fn entry_renamed(
         &mut self,
         source: &RenameSource,
-        name: &str,
+        new: String,
+        destination: DocumentParent,
         replay: Option<Direction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let new = join(parent(&source.path), name);
+        let name = leaf(&new);
+        let moved = parent(&source.path) != parent(&new);
         let change = Change {
             old: &source.path,
             new: &new,
@@ -310,15 +495,18 @@ impl Workspace {
         for p in &mut self.skipped {
             change.rebase(p);
         }
-        self.entry_history.commit(source, &new, replay);
+        self.entry_history
+            .commit(source, &new, &destination, replay);
         if parent(&source.path) == self.directory {
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.name == leaf(&source.path))
-            {
-                entry.name = name.to_owned();
-            }
+            self.entries.retain(|e| e.name != leaf(&source.path));
+            self.tree_selection = None;
+        }
+        if parent(&new) == self.directory {
+            self.entries.retain(|e| e.name != name);
+            self.entries.push(Entry {
+                name: name.to_owned(),
+                folder: source.folder,
+            });
             self.entries = storage::sorted(std::mem::take(&mut self.entries));
             self.tree_selection = Some(new.clone());
         } else {
@@ -361,10 +549,13 @@ impl Workspace {
             if !change.rebase(&mut t.path) {
                 continue;
             }
-            // Both names use the same parent descriptor. Descendant directories
-            // also keep their identity when their ancestor moves.
+            // Descendant directories retain their identity. A directly moved
+            // file must use its new parent for the next coordinated save.
+            if !source.folder {
+                t.parent = destination.clone();
+            }
             t.checkpoint(remote, cx);
-            if source.folder {
+            if source.folder || name == leaf(&source.path) {
                 continue;
             }
             let language = if html::matches(&t.path) {
@@ -412,6 +603,8 @@ impl Workspace {
                 true,
                 cx,
             );
+        } else if moved {
+            self.message(format!("Déplacé vers {new}"), false, cx);
         } else {
             self.message(format!("Renommé en {name}"), false, cx);
         }

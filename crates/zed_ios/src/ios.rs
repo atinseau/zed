@@ -89,6 +89,8 @@ actions!(
 );
 
 enum Completion {
+    CutEntry,
+    BrowseTree(Option<String>),
     ReplayEntry(entry_rename::Direction),
     Reopen(Box<tab_session::Closed>),
     RevealTab(gpui::EntityId),
@@ -571,7 +573,7 @@ impl Workspace {
         }
         .map(str::to_owned);
         let hint = match &form {
-            Form::RenameEntry(_) => "Nouveau nom",
+            Form::RenameEntry(_) => "Nouveau nom ou chemin relatif",
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
             Form::CloneUrl => "https://forge/organisation/projet.git",
@@ -580,7 +582,7 @@ impl Workspace {
             Form::RemoteUrl(_) => "https://forge/organisation/projet.git",
             Form::GitTransfer(..) | Form::CloneConfirm(..) => "Utilisateur:jeton · facultatif",
             Form::TrackBranch(..) => "Nom de la branche locale",
-            Form::RenameBranch(..) => "Nouveau nom",
+            Form::RenameBranch(..) => "Nouveau nom ou chemin relatif",
             Form::BranchFilter => "Nom de branche ou distant",
             Form::Branch => "Nom de la nouvelle branche",
             Form::ThreadName(..) => "Titre de la conversation",
@@ -596,7 +598,7 @@ impl Workspace {
             Form::Symbols => "Chercher un symbole",
             Form::Recents => "Nom, chemin ou serveur",
             Form::QuickOpen => "Nom ou chemin:ligne",
-            Form::Rename => "Nouveau nom",
+            Form::Rename => "Nouveau nom ou chemin relatif",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
@@ -1249,18 +1251,28 @@ impl Workspace {
                             this.present(Form::Trust(remote, key), window, cx);
                         }
                     }
-                    Ok(Reply::Inspected(source)) => this.rename_prompt(source, window, cx),
-                    Ok(Reply::Renamed(update)) => {
-                        if let Operation::Rename { source, name } = operation {
-                            let replay = match completion {
-                                Some(Completion::ReplayEntry(direction)) => Some(direction),
-                                _ => None,
-                            };
-                            if let Some(update) = update {
-                                this.entry_history
-                                    .refresh_parent(parent(&source.path), *update);
+                    Ok(Reply::Inspected(source)) => this.rename_prompt(
+                        matches!(completion, Some(Completion::CutEntry)),
+                        source,
+                        window,
+                        cx,
+                    ),
+                    Ok(Reply::Renamed {
+                        path,
+                        parent,
+                        updates,
+                    }) => {
+                        if let Operation::Rename { source, .. } = operation {
+                            let replay =
+                                if let Some(Completion::ReplayEntry(direction)) = completion {
+                                    Some(direction)
+                                } else {
+                                    None
+                                };
+                            for update in updates {
+                                this.entry_history.refresh_parent(update);
                             }
-                            this.entry_renamed(&source, &name, replay, window, cx);
+                            this.entry_renamed(&source, path, parent, replay, window, cx);
                         }
                     }
                     Ok(Reply::Entries(entries)) => {
@@ -1288,7 +1300,20 @@ impl Workspace {
                             this.git_report = None;
                             this.git_error.clear();
                         }
-                        if let Some(Completion::RevealTab(id)) = completion {
+                        let browsing = matches!(&completion, Some(Completion::BrowseTree(_)));
+                        if let Some(Completion::BrowseTree(ref selected)) = completion {
+                            let index = selected.as_ref().and_then(|sel| {
+                                entries
+                                    .iter()
+                                    .position(|e| e.folder && join(&path, &e.name) == *sel)
+                            });
+                            if index.is_some() {
+                                this.tree_selection = selected.clone();
+                            }
+                            this.file_scroll.scroll_to_item(index.map_or(0, |i| {
+                                i + 1 + usize::from(this.tabs.is_empty() && !this.closed.is_empty())
+                            }));
+                        } else if let Some(Completion::RevealTab(id)) = completion {
                             let Some(tab) = this
                                 .tabs
                                 .get(this.active)
@@ -1316,7 +1341,10 @@ impl Workspace {
                         this.panel = Panel::Files;
                         this.sidebar = true;
                         this.compact_panel = true;
-                        if !this.wide_layout(window) {
+                        if browsing || this.entry_history.cut.is_some() {
+                            window.focus(&this.tree_focus, cx);
+                            window.dismiss_virtual_keyboard();
+                        } else if !this.wide_layout(window) {
                             this.focus(window, cx);
                         }
                         this.remember(cx);
@@ -2558,6 +2586,29 @@ pub fn run() -> Result<()> {
                         recents::RemoveSelected,
                         Some("RecentProjects || (RecentProjects > Editor)"),
                     ),
+                    KeyBinding::new(
+                        "left",
+                        entry_rename::CollapseSelectedEntry,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new(
+                        "right",
+                        entry_rename::ExpandSelectedEntry,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("cmd-up", entry_rename::SelectParent, Some("ProjectPanel")),
+                    KeyBinding::new(
+                        "alt-down",
+                        entry_rename::SelectNextDirectory,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new(
+                        "alt-up",
+                        entry_rename::SelectPrevDirectory,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
+                    KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),
                     KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),
                     KeyBinding::new("cmd-shift-z", entry_rename::Redo, Some("ProjectPanel")),
                     KeyBinding::new("f2", entry_rename::Rename, Some("ProjectPanel")),

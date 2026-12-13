@@ -538,19 +538,101 @@ pub enum EntryVersion {
 // On a generic SFTP server, renaming a child changes the parent's mtime.
 // The second stat is best-effort, after acknowledgement of the rename.
 pub struct ParentUpdate {
+    pub relative: String,
     pub absolute: String,
     pub before: EntryVersion,
     pub after: Option<EntryVersion>,
 }
-impl RenameSource {
-    pub fn destination(&self, name: &str) -> Result<String> {
+#[derive(Clone)]
+pub struct MoveTarget {
+    pub path: String,
+    // Replay must not move an entry into an unrelated replacement directory.
+    pub expected: Option<DocumentParent>,
+    // Only a paste can disambiguate. Also reserve names of open buffers,
+    // including files which disappeared from the listing.
+    pub paste: Option<Vec<String>>,
+}
+impl MoveTarget {
+    pub fn validate(&self, source: &RenameSource) -> Result<()> {
+        validate(&source.path)?;
         validate(&self.path)?;
         ensure!(
-            !self.path.is_empty() && valid(name) && name.trim() == name,
+            !source.path.is_empty()
+                && !self.path.is_empty()
+                && self.path.split('/').all(|part| part.trim() == part),
             "Nom non valide ou réservé"
         );
-        ensure!(leaf(&self.path) != name, "Saisissez un nouveau nom");
-        Ok(join(parent(&self.path), name))
+        ensure!(
+            source.path != self.path || self.paste.is_some(),
+            "Saisissez un nouveau nom"
+        );
+        ensure!(
+            !source.folder
+                || !self
+                    .path
+                    .strip_prefix(&source.path)
+                    .is_some_and(|s| s.starts_with('/')),
+            "Impossible de déplacer un dossier dans lui-même"
+        );
+        Ok(())
+    }
+    pub(super) fn check_parent(
+        &self,
+        source: &RenameSource,
+        current: &DocumentParent,
+    ) -> Result<()> {
+        if parent(&source.path) == parent(&self.path) {
+            ensure!(current == &source.parent, STALE_RENAME);
+        }
+        ensure!(
+            self.expected.as_ref().is_none_or(|p| p == current),
+            STALE_RENAME
+        );
+        Ok(())
+    }
+    pub(super) fn choose(&self, source: &RenameSource, entries: Option<Listing>) -> Result<String> {
+        self.validate(source)?;
+        let cross = parent(&source.path) != parent(&self.path);
+        if cross {
+            entries
+                .as_ref()
+                .context("Dossier cible non vérifié")?
+                .require_space()?;
+        }
+        let Some(reserved) = &self.paste else {
+            return Ok(self.path.clone());
+        };
+        let listing = entries.context("Dossier cible non vérifié")?;
+        let name = leaf(&self.path);
+        let occupied = |candidate: &str| {
+            listing.entries.iter().any(|e| e.name == candidate)
+                || reserved.iter().any(|s| s == candidate)
+        };
+        if !occupied(name) {
+            return Ok(self.path.clone());
+        }
+        let stem = if source.folder {
+            name
+        } else {
+            std::path::Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name)
+        };
+        let extension = &name[stem.len()..];
+        for i in 0..=MAX_ENTRIES + reserved.len() {
+            let suffix = if i == 0 {
+                String::new()
+            } else {
+                format!(" {i}")
+            };
+            let candidate = format!("{stem} copy{suffix}{extension}");
+            ensure!(valid(&candidate), "Nom de destination trop long");
+            if !occupied(&candidate) {
+                return Ok(join(parent(&self.path), &candidate));
+            }
+        }
+        anyhow::bail!(NAME_TAKEN)
     }
 }
 pub const STALE_RENAME: &str = "L’entrée a changé. Actualisez le dossier puis recommencez.";
@@ -562,7 +644,7 @@ pub enum Operation {
     },
     Rename {
         source: Arc<RenameSource>,
-        name: String,
+        target: MoveTarget,
     },
     Search(Arc<crate::project_search::Plan>),
     List,
@@ -590,7 +672,11 @@ pub struct RemoteDocument {
 
 pub enum Reply {
     Inspected(Arc<RenameSource>),
-    Renamed(Option<Box<ParentUpdate>>),
+    Renamed {
+        path: String,
+        parent: DocumentParent,
+        updates: Vec<ParentUpdate>,
+    },
     Tabs(Vec<Option<RemoteDocument>>),
     Matches(crate::project_search::Report),
     Entries(Vec<Entry>),
@@ -644,9 +730,9 @@ pub fn perform(
         validate_text(text.as_bytes())?;
     }
     validate(relative_path)?;
-    if let Operation::Rename { source, name } = operation {
+    if let Operation::Rename { source, target } = operation {
         ensure!(source.path == relative_path, STALE_RENAME);
-        source.destination(name)?;
+        target.validate(source)?;
     }
     match project {
         Project::Server(server) => {

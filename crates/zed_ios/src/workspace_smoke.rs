@@ -8046,5 +8046,225 @@ async fn tree_stage(
         .timer(Duration::from_millis(420))
         .await;
     ensure!(recovery::previous()?.is_empty(), "Checkpoint left");
-    view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))?
+    view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))??;
+    move_stage(view, id, local, cx).await
+}
+
+thread_local! {
+    static CUT_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static PASTE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+}
+pub(super) fn locate_cut(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| CUT_POINT.set(b.first().map(|p| p.center())))
+}
+pub(super) fn locate_paste(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| PASTE_POINT.set(b.first().map(|p| p.center())))
+}
+async fn move_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    local: bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    const TARGET: &str = "src.v1-other/name copy 1.py";
+    const BEFORE: &str = "src.next/name.py";
+    let show = |w: &mut Workspace, dir: &str, window: &mut Window, cx: &mut Context<Workspace>| {
+        w.choose(dir.to_string(), true, window, cx)
+    };
+    let select = |w: &mut Workspace,
+                  name: &str,
+                  menu: bool,
+                  window: &mut Window,
+                  cx: &mut Context<Workspace>|
+     -> Result<()> {
+        let i = w
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| format!("Missing {name} in {}: {}", w.directory, w.notice))?;
+        w.select_entry(i, menu, window, cx);
+        Ok(())
+    };
+    let editor = view.update_in(cx, |w, window, cx| {
+        w.activate(0, window, cx);
+        let editor = w.tabs[0].editor.clone();
+        editor.update(cx, |e, cx| {
+            e.set_selected_text_range(0..2, window, cx);
+            e.replace_text_in_range(None, "44", window, cx);
+        });
+        show(w, "src.next", window, cx);
+        editor
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| select(w, "name.py", false, window, cx))??;
+    for key in ["cmd-x", "escape", "cmd-x"] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| w.entry_history.cut.is_some()
+                == (key != "escape")
+                && w.tabs[0].path == BEFORE)?,
+            "Cut or cancel {key}"
+        );
+    }
+    for (key, name) in [
+        ("left", "src.next"),
+        ("alt-down", "src.v1-other"),
+        ("alt-up", "src.next"),
+        ("alt-down", "src.v1-other"),
+    ] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                w.directory.is_empty()
+                    && w.tree_selection.as_deref() == Some(name)
+                    && w.entry_history.cut.is_some(),
+                "Browse {key} {:?} {}",
+                w.tree_selection,
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
+    for (key, expected) in [
+        ("cmd-v", TARGET),
+        ("cmd-z", BEFORE),
+        ("cmd-shift-z", TARGET),
+    ] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, cx| -> Result<()> {
+            ensure!(
+                w.entry_history.cut.is_none()
+                    && w.tabs[0].path == expected
+                    && w.tabs[0].dirty
+                    && w.tabs[0].pinned
+                    && w.tabs[0].editor == editor
+                    && editor.read(cx).text(cx) == "44\n",
+                "Move {key}: {} {}",
+                w.tabs[0].path,
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(330))
+        .await;
+    let drafts = recovery::previous()?;
+    ensure!(drafts.len() == 1, "Moved draft");
+    let draft: serde_json::Value = serde_json::from_slice(&std::fs::read(&drafts[0])?)?;
+    ensure!(
+        draft["path"] == TARGET && draft["text"] == "44\n",
+        "Moved recovery path"
+    );
+    view.update_in(cx, |w, window, cx| w.save(window, cx))?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.tabs[0].dirty, "Moved save {}", w.notice);
+        CUT_POINT.set(None);
+        select(w, "src.next", true, window, cx)
+    })??;
+    tap_control(view, &CUT_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .entry_history
+            .cut
+            .as_ref()
+            .is_some_and(|s| s.path == "src.next"))?,
+        "Touch cut"
+    );
+    picker_keystroke(view, "right", cx).await?;
+    wait_for_storage(view, cx).await?;
+    picker_keystroke(view, "cmd-v", cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            !w.busy && w.entry_history.cut.is_some() && w.notice.contains("lui-même"),
+            "Self-move {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    for key in ["cmd-up", "alt-down", "right"] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+    }
+    ensure!(
+        view.read_with(cx, |w, _| w.directory == "src.v1-other")?,
+        "Selected directory"
+    );
+    view.update_in(cx, |_, _, cx| {
+        PASTE_POINT.set(None);
+        cx.notify();
+    })?;
+    cx.background_executor()
+        .timer(Duration::from_millis(350))
+        .await;
+    if local {
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-paste-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1900))
+            .await;
+    }
+    tap_control(view, &PASTE_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    for (key, folder) in [
+        ("", "src.v1-other/src.next"),
+        ("cmd-z", "src.next"),
+        ("cmd-shift-z", "src.v1-other/src.next"),
+    ] {
+        if !key.is_empty() {
+            picker_keystroke(view, key, cx).await?;
+            wait_for_storage(view, cx).await?;
+        }
+        view.read_with(cx, |w, _| -> Result<()> {
+            for file in ["extras.txt", "closed.py"] {
+                ensure!(
+                    w.tabs.iter().any(|t| t.path == join(folder, file)),
+                    "Move folder {key} {file} {}",
+                    w.notice
+                );
+            }
+            ensure!(
+                w.entries.iter().any(|e| e.name == "src.next") == folder.contains('/'),
+                "Visible folder"
+            );
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |w, window, cx| {
+        select(w, "name copy 1.py", false, window, cx)
+    })??;
+    picker_keystroke(view, "f2", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::RenameEntry(_))),
+            "Nested rename {}",
+            w.notice
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text("archive/total.py", window, cx));
+        w.apply(window, cx)
+    })??;
+    wait_for_storage(view, cx).await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(450))
+        .await;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.tabs[0].path == "src.v1-other/archive/total.py"
+                && w.tabs[0].editor == editor
+                && !w.entries.iter().any(|e| e.name == "name copy 1.py"),
+            "Nested move: {}",
+            w.notice
+        );
+        Ok(())
+    })?
 }

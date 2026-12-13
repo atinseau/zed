@@ -461,13 +461,15 @@ async fn directory_before(
     .await
     .context("Délai SSH dépassé")
     .and_then(|result| result);
-    if let Ok(Reply::Renamed(Some(update))) = &mut result {
-        // A missing second stat must not turn a confirmed rename into an error.
-        if let Ok(Ok(response)) =
-            timeout(Duration::from_millis(650), session.lstat(&update.absolute)).await
-            && response.attrs.is_dir()
-        {
-            update.after = Some(sftp_version(&response.attrs, None));
+    if let Ok(Reply::Renamed { updates, .. }) = &mut result {
+        for update in updates {
+            // A missing second stat must not turn a confirmed rename into an error.
+            if let Ok(Ok(response)) =
+                timeout(Duration::from_millis(650), session.lstat(&update.absolute)).await
+                && response.attrs.is_dir()
+            {
+                update.after = Some(sftp_version(&response.attrs, None));
+            }
         }
     }
     let Some(path) = pending else {
@@ -650,31 +652,67 @@ async fn rename_entry(
         parent,
         version: sftp_version(&a, entry),
     };
-    let Operation::Rename { source, name } = operation else {
+    let Operation::Rename { source, target } = operation else {
         return Ok(Reply::Inspected(Arc::new(current)));
     };
     ensure!(current == **source, storage::STALE_RENAME);
-    let target = source.destination(name)?;
-    let to = resolve(server, &target, &Operation::NewFile, &canonicalize).await?;
-    let (to, parent) = document_path(server, to, &Operation::NewFile, canonicalize).await?;
-    ensure!(parent == current.parent, storage::STALE_RENAME);
+    let requested = resolve(server, &target.path, &Operation::NewFile, &canonicalize).await?;
+    let absolute_parent = storage::parent(&requested);
+    let absolute_parent = if absolute_parent.is_empty() {
+        "/"
+    } else {
+        absolute_parent
+    };
+    let (_, expected) = document_path(
+        server,
+        requested.clone(),
+        &Operation::NewFile,
+        &canonicalize,
+    )
+    .await?;
+    target.check_parent(source, &expected)?;
+    let entries =
+        if target.paste.is_some() || storage::parent(&target.path) != storage::parent(relative) {
+            Some(list(session, absolute_parent).await?)
+        } else {
+            None
+        };
+    let new = target.choose(source, entries)?;
+    let dest = format!(
+        "{}/{}",
+        absolute_parent.trim_end_matches('/'),
+        storage::leaf(&new)
+    );
+    let (to, parent) = document_path(server, dest, &Operation::NewFile, canonicalize).await?;
+    ensure!(parent == expected, storage::STALE_RENAME);
     match session.lstat(&to).await {
         Ok(_) => bail!(storage::NAME_TAKEN),
         Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
         Err(e) => return Err(e.into()),
     }
-    let update = if !server.is_paired() && relative.contains('/') {
-        let absolute = storage::parent(&path).to_owned();
-        let a = session.lstat(&absolute).await?.attrs;
-        ensure!(a.is_dir(), storage::STALE_RENAME);
-        Some(Box::new(storage::ParentUpdate {
-            absolute,
-            before: sftp_version(&a, None),
-            after: None,
-        }))
-    } else {
-        None
-    };
+    let mut updates = Vec::new();
+    if !server.is_paired() {
+        for (dir, absolute) in [
+            (storage::parent(relative), storage::parent(&path)),
+            (storage::parent(&new), absolute_parent),
+        ] {
+            if dir.is_empty()
+                || updates
+                    .iter()
+                    .any(|u: &storage::ParentUpdate| u.relative == dir)
+            {
+                continue;
+            }
+            let a = session.lstat(absolute).await?.attrs;
+            ensure!(a.is_dir(), storage::STALE_RENAME);
+            updates.push(storage::ParentUpdate {
+                relative: dir.to_owned(),
+                absolute: absolute.to_owned(),
+                before: sftp_version(&a, None),
+                after: None,
+            });
+        }
+    }
     *pending = Some(to.clone());
     if let Err(e) = session.rename(&from, &to).await {
         if matches!(e, SftpError::Status(_)) {
@@ -683,7 +721,11 @@ async fn rename_entry(
         return Err(e.into());
     }
     *pending = None;
-    Ok(Reply::Renamed(update))
+    Ok(Reply::Renamed {
+        path: new,
+        parent,
+        updates,
+    })
 }
 
 // Keep the directory and file reads on the same bounded SFTP channel.

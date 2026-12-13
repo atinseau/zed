@@ -515,6 +515,26 @@ impl Workspace {
         rows
     }
 
+    fn entry_history_controls(&self, mut line: gpui::Div, cx: &Cx) -> gpui::Div {
+        use entry_rename::Direction::*;
+        for (id, direction) in [("entry-undo", Undo), ("entry-redo", Redo)] {
+            if let Some(title) = self.entry_history.label(direction) {
+                line = line.child(
+                    row()
+                        .id(id)
+                        .h(px(44.))
+                        .px_3()
+                        .bg(rgb(TITLE))
+                        .text_color(rgb(BLUE))
+                        .child(label(title))
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.replay_entry(direction, window, cx)
+                        })),
+                );
+            }
+        }
+        line
+    }
     fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
         let mut header = row()
             .h(px(43.))
@@ -859,6 +879,37 @@ impl Workspace {
                     .track_scroll(&self.file_scroll)
                     .track_focus(&self.tree_focus)
                     .key_context("ProjectPanel")
+                    .on_action(
+                        cx.listener(|w, _: &entry_rename::SelectParent, window, cx| {
+                            w.browse_directory(true, window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(
+                        |w, _: &entry_rename::ExpandSelectedEntry, window, cx| {
+                            w.browse_directory(false, window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |w, _: &entry_rename::CollapseSelectedEntry, window, cx| {
+                            w.browse_directory(true, window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |w, _: &entry_rename::SelectNextDirectory, window, cx| {
+                            w.step_directory(false, window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |w, _: &entry_rename::SelectPrevDirectory, window, cx| {
+                            w.step_directory(true, window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(|w, _: &entry_rename::Cut, window, cx| {
+                        w.inspect_entry(true, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &entry_rename::Paste, window, cx| {
+                        w.paste_entry(true, window, cx)
+                    }))
                     .on_action(cx.listener(|w, _: &entry_rename::Undo, window, cx| {
                         w.replay_entry(entry_rename::Direction::Undo, window, cx)
                     }))
@@ -877,7 +928,7 @@ impl Workspace {
                         w.tree_key("open", window, cx)
                     }))
                     .on_action(cx.listener(|w, _: &entry_rename::Rename, window, cx| {
-                        w.inspect_entry(window, cx)
+                        w.inspect_entry(false, window, cx)
                     }))
                     .on_action(
                         cx.listener(|w, _: &entry_rename::OpenContextMenu, window, cx| {
@@ -902,14 +953,7 @@ impl Workspace {
                         "arrow_left",
                         "",
                         TEXT,
-                        |workspace, window, cx| {
-                            workspace.choose(
-                                parent(&workspace.directory).to_owned(),
-                                true,
-                                window,
-                                cx,
-                            )
-                        },
+                        |workspace, window, cx| workspace.browse_directory(true, window, cx),
                     ));
                 }
                 header = header
@@ -937,34 +981,61 @@ impl Workspace {
                         MUTED,
                         |workspace, window, cx| workspace.present(Form::Folder, window, cx),
                     ));
-                list = list.child(
-                    row()
-                        .justify_around()
+                if let Some(source) = &self.entry_history.cut {
+                    let paste = row()
+                        .h(px(44.))
+                        .bg(rgb(TITLE))
+                        .pl_2()
                         .child(
-                            button(
-                                cx,
-                                "quick-open",
-                                "file",
-                                "Ouvrir",
-                                BLUE,
-                                |this, window, cx| {
-                                    this.open_finder(&Default::default(), window, cx)
-                                },
-                            )
+                            button(cx, "paste-here", "", "Coller ici", BLUE, |w, window, cx| {
+                                w.paste_entry(false, window, cx)
+                            })
                             .h(px(44.)),
                         )
+                        .child(label(leaf(&source.path).to_owned()))
                         .child(
-                            button(
-                                cx,
-                                "project-find",
-                                "folder_search",
-                                "Chercher",
-                                BLUE,
-                                |this, window, cx| this.open_project_find(window, cx),
+                            button(cx, "cancel-cut", "close", "", MUTED, |w, _, cx| {
+                                if !w.busy {
+                                    w.entry_history.cut = None;
+                                    w.notice.clear();
+                                    cx.notify();
+                                }
+                            })
+                            .size(px(44.)),
+                        );
+                    #[cfg(target_env = "sim")]
+                    let paste = workspace_smoke::locate_paste(paste);
+                    list = list.child(paste);
+                } else {
+                    list = list.child(
+                        row()
+                            .justify_around()
+                            .child(
+                                button(
+                                    cx,
+                                    "quick-open",
+                                    "file",
+                                    "Ouvrir",
+                                    BLUE,
+                                    |this, window, cx| {
+                                        this.open_finder(&Default::default(), window, cx)
+                                    },
+                                )
+                                .h(px(44.)),
                             )
-                            .h(px(44.)),
-                        ),
-                );
+                            .child(
+                                button(
+                                    cx,
+                                    "project-find",
+                                    "folder_search",
+                                    "Chercher",
+                                    BLUE,
+                                    |this, window, cx| this.open_project_find(window, cx),
+                                )
+                                .h(px(44.)),
+                            ),
+                    );
+                }
                 if self.tabs.is_empty() && !self.closed.is_empty() {
                     list = list.child(button(
                         cx,
@@ -986,6 +1057,11 @@ impl Workspace {
                     let copy = path.clone();
                     let active = selected && self.tree_menu;
                     let origin = path.clone();
+                    let moving = self
+                        .entry_history
+                        .cut
+                        .as_ref()
+                        .is_some_and(|s| s.path == path);
                     let open = row()
                         .id(("entry", index))
                         .h(px(44.))
@@ -1000,6 +1076,7 @@ impl Workspace {
                             file_icon(&entry.name)
                         })
                         .child(label(entry.name.clone()))
+                        .when(moving, |e| e.child(icon("scissors", BLUE)))
                         .when(dirty, |e| e.child("•"))
                         .on_click(cx.listener(move |w, _, window, cx| {
                             w.choose(path.clone(), folder, window, cx)
@@ -1046,7 +1123,7 @@ impl Workspace {
                                     "pencil",
                                     "Renommer",
                                     BLUE,
-                                    |w, window, cx| w.inspect_entry(window, cx),
+                                    |w, window, cx| w.inspect_entry(false, window, cx),
                                 )
                                 .h(px(44.)),
                             )
@@ -1061,27 +1138,37 @@ impl Workspace {
                         #[cfg(target_env = "sim")]
                         let menu = workspace_smoke::locate_rename(menu);
                         line = line.child(menu);
-                        use entry_rename::Direction::*;
-                        for (id, direction) in [("entry-undo", Undo), ("entry-redo", Redo)] {
-                            if let Some(title) = self.entry_history.label(direction) {
-                                line = line.child(
-                                    row()
-                                        .id(id)
-                                        .h(px(44.))
-                                        .px_3()
-                                        .bg(rgb(TITLE))
-                                        .text_color(rgb(BLUE))
-                                        .child(label(title))
-                                        .on_click(cx.listener(move |w, _, window, cx| {
-                                            w.replay_entry(direction, window, cx)
-                                        })),
-                                );
-                            }
-                        }
+                        let cut = row()
+                            .bg(rgb(TITLE))
+                            .px_2()
+                            .child(
+                                button(
+                                    cx,
+                                    "tree-cut",
+                                    "scissors",
+                                    "Couper",
+                                    TEXT,
+                                    |w, window, cx| w.inspect_entry(true, window, cx),
+                                )
+                                .h(px(44.)),
+                            )
+                            .when(folder && !moving && self.entry_history.cut.is_some(), |r| {
+                                r.child(
+                                    button(cx, "paste-in", "", "Coller", BLUE, |w, window, cx| {
+                                        w.paste_entry(true, window, cx)
+                                    })
+                                    .h(px(44.)),
+                                )
+                            });
+                        #[cfg(target_env = "sim")]
+                        let cut = workspace_smoke::locate_cut(cut);
+                        line = line.child(cut);
+                        line = self.entry_history_controls(line, cx);
                     }
                     list = list.child(line);
                 }
                 if self.entries.is_empty() {
+                    list = list.child(self.entry_history_controls(div(), cx));
                     list = list.child(button(
                         cx,
                         "empty-add",

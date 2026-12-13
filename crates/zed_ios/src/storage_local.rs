@@ -410,6 +410,19 @@ impl Directory {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
             return Ok(Reply::Entries(directory.list()?.finish()));
         }
+        let destination = if let Operation::Rename { target, .. } = operation
+            && parent(&target.path) != parent(path)
+        {
+            Some(if parent(&target.path).is_empty() {
+                Self(directory.0.try_clone()?)
+            } else {
+                directory
+                    .directory(parent(&target.path))
+                    .context("Dossier de destination inaccessible")?
+            })
+        } else {
+            None
+        };
         let (directory, parent_identity) = if parent(path).is_empty() {
             (directory, identity)
         } else {
@@ -440,9 +453,17 @@ impl Directory {
                         version: super::EntryVersion::Local((m.dev(), m.ino()), m.created()?),
                     })
                 };
-                if let Operation::Rename { source, name: new } = operation {
-                    source.destination(new)?;
-                    let target = CString::new(new.as_str())?;
+                if let Operation::Rename { source, target } = operation {
+                    let output = destination.as_ref().unwrap_or(&directory);
+                    let parent = DocumentParent::Local(output.identity()?);
+                    target.check_parent(source, &parent)?;
+                    let entries = if destination.is_some() || target.paste.is_some() {
+                        Some(Self(output.0.try_clone()?).list()?)
+                    } else {
+                        None
+                    };
+                    let path = target.choose(source, entries)?;
+                    let target = CString::new(leaf(&path))?;
                     let fd = directory.0.as_raw_fd();
                     // Recheck the selected object inside the coordinated write.
                     // RENAME_EXCL closes the final destination existence race.
@@ -450,14 +471,24 @@ impl Directory {
                         ensure!(inspect()? == **source, super::STALE_RENAME);
                         const RENAME_EXCL: u32 = 4;
                         if let Err(e) = check(unsafe {
-                            renameatx_np(fd, name.as_ptr(), fd, target.as_ptr(), RENAME_EXCL)
+                            renameatx_np(
+                                fd,
+                                name.as_ptr(),
+                                output.0.as_raw_fd(),
+                                target.as_ptr(),
+                                RENAME_EXCL,
+                            )
                         }) {
                             ensure!(e.kind() != io::ErrorKind::AlreadyExists, super::NAME_TAKEN);
                             return Err(e.into());
                         }
                         Ok(())
                     })?;
-                    Ok(Reply::Renamed(None))
+                    Ok(Reply::Renamed {
+                        path,
+                        parent,
+                        updates: Vec::new(),
+                    })
                 } else {
                     Ok(Reply::Inspected(std::sync::Arc::new(inspect()?)))
                 }

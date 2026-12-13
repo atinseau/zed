@@ -122,6 +122,25 @@ fn check_documents(
         ensure!(workspace.market.query == "html" && workspace.market.pending == pending);
     }
     workspace.market = market::Market::default();
+    let mut menu_size = |path: &str| {
+        workspace.open_document(path.into(), String::new(), window, cx);
+        let size = workspace
+            .file_menu(false, px(400.), cx)
+            .into_any_element()
+            .layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+        workspace.close(workspace.active, window, cx);
+        size
+    };
+    let short = menu_size("index.html");
+    for folder in ["dev", "prod"] {
+        let long = menu_size(&format!(
+            "a-very-long-shared-directory-name/{folder}/index.html"
+        ));
+        ensure!(
+            long.width == short.width && long.height > short.height,
+            "File menu did not wrap {folder} path"
+        );
+    }
     ensure!(storage::valid(".zed-notes"));
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);

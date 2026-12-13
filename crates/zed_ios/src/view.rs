@@ -930,7 +930,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn file_menu(&self, show_keys: bool, max_height: gpui::Pixels, cx: &Cx) -> impl IntoElement {
+    pub(super) fn file_menu(
+        &self,
+        show_keys: bool,
+        max_height: gpui::Pixels,
+        cx: &Cx,
+    ) -> impl IntoElement {
         let mut menu = div()
             .id("document-options")
             .occlude()
@@ -959,7 +964,7 @@ impl Workspace {
                 div()
                     .px_3()
                     .py_2()
-                    .truncate()
+                    .whitespace_normal()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
                     .child(tab.path.clone()),

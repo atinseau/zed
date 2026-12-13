@@ -22,6 +22,8 @@ mod html;
 mod html_wasm;
 #[path = "market.rs"]
 mod market;
+#[path = "search.rs"]
+mod search;
 #[cfg(target_env = "sim")]
 #[path = "smoke.rs"]
 mod smoke;
@@ -271,6 +273,7 @@ struct Workspace {
     form: Option<Form>,
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
+    search: Option<search::Search>,
 }
 
 fn take_return(text: &mut String, inserted: &str, marked: bool) -> Result<bool> {
@@ -324,6 +327,7 @@ impl Workspace {
             form: None,
             input,
             input_events: None,
+            search: None,
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -374,6 +378,7 @@ impl Workspace {
             Form::Trust(..) | Form::Close(..) => "",
         };
         self.suspend_find();
+        self.clear_find(cx);
         let mut target = self
             .tabs
             .get_mut(self.active)
@@ -397,8 +402,13 @@ impl Workspace {
                 &self.input,
                 window,
                 |this, editor, event: &EditorEvent, window, cx| {
+                    if editor != &this.input {
+                        return;
+                    }
+                    if matches!(event, EditorEvent::BufferEdited) {
+                        this.refresh_find(window, cx);
+                    }
                     if let EditorEvent::InputHandled { text: inserted, .. } = event
-                        && editor == &this.input
                         && inserted.contains(['\r', '\n'])
                     {
                         let mut text = editor.read(cx).text(cx);
@@ -424,9 +434,11 @@ impl Workspace {
             self.compact_panel = false;
         }
         self.form = Some(form);
+        self.refresh_find(window, cx);
         cx.notify();
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_find(cx);
         self.form = None;
         self.input_events = None;
         self.notice.clear();
@@ -439,7 +451,15 @@ impl Workspace {
             return;
         }
         match self.apply(window, cx) {
-            Ok(()) if matches!(self.form, Some(Form::Find)) => self.dismiss(window, cx),
+            Ok(()) if matches!(self.form, Some(Form::Find)) => {
+                if !self
+                    .search
+                    .as_mut()
+                    .is_some_and(search::Search::dismiss_when_ready)
+                {
+                    self.dismiss(window, cx);
+                }
+            }
             Ok(()) => {}
             Err(error) => self.message(format!("{error:#}"), true, cx),
         }
@@ -456,11 +476,7 @@ impl Workspace {
         };
         let input = self.input.read(cx).text(cx);
         ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
-        let text = if matches!(form, Form::Find) {
-            input
-        } else {
-            input.trim().to_owned()
-        };
+        let text = input.trim().to_owned();
         if self.busy {
             return Ok(());
         }
@@ -521,47 +537,7 @@ impl Workspace {
                 self.dismiss(window, cx);
                 self.execute(path, operation, window, cx);
             }
-            Form::Find => {
-                ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
-                let tab = self
-                    .tabs
-                    .get_mut(self.active)
-                    .context("Ouvrez un fichier")?;
-                let full = tab.editor.read(cx).text(cx);
-                let selection = tab.editor.update(cx, |editor, cx| {
-                    editor
-                        .selections
-                        .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
-                        .range()
-                });
-                let start = if text == tab.query
-                    && full.get(selection.start.0..selection.end.0) == Some(text.as_str())
-                {
-                    selection.end.0
-                } else {
-                    0
-                };
-                let offset = full
-                    .get(start..)
-                    .and_then(|suffix| suffix.find(&text))
-                    .map(|offset| offset + start)
-                    .or_else(|| full.find(&text))
-                    .context("Aucun résultat")?;
-                tab.query = text;
-                tab.editor.update(cx, |editor, cx| {
-                    editor.change_selections(
-                        editor::SelectionEffects::scroll(Autoscroll::center()).unfold(),
-                        window,
-                        cx,
-                        |selections| {
-                            selections.select_ranges([editor::MultiBufferOffset(offset)
-                                ..editor::MultiBufferOffset(offset + tab.query.len())]);
-                        },
-                    );
-                });
-                self.notice.clear();
-                cx.notify();
-            }
+            Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
                 self.settings.require_readable()?;
                 let remote = Remote::parse(&text)?;
@@ -1001,11 +977,15 @@ impl Workspace {
                 let buffer = tab.buffer.read(cx);
                 tab.dirty = buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
-                if this
+                let active = this
                     .tabs
                     .get(this.active)
-                    .is_some_and(|tab| tab.editor == *editor && html::matches(&tab.path))
-                {
+                    .filter(|tab| tab.editor == *editor);
+                let is_html = active.is_some_and(|tab| html::matches(&tab.path));
+                if active.is_some() {
+                    this.refresh_find(window, cx);
+                }
+                if is_html {
                     this.html_items.clear();
                     this.html_generation += 1;
                     if auto {

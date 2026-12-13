@@ -116,7 +116,7 @@ fn button(
     title: &'static str,
     tint: u32,
     action: impl Fn(&mut Workspace, &mut Window, &mut Cx) + 'static,
-) -> gpui::AnyElement {
+) -> gpui::Stateful<gpui::Div> {
     row()
         .id(id)
         .h(px(40.))
@@ -134,7 +134,6 @@ fn button(
             element.child(icon(glyph, tint))
         })
         .when(!title.is_empty(), |element| element.child(title))
-        .into_any_element()
 }
 impl Workspace {
     pub(super) fn header_title(&self, tabs_hidden: bool, file_visible: bool) -> String {
@@ -157,7 +156,8 @@ impl Workspace {
                 Form::File => "Nouveau fichier".into(),
                 Form::Folder => "Nouveau dossier".into(),
                 Form::Copy => "Enregistrer sous…".into(),
-                Form::Find | Form::Close(..) => self
+                Form::Find => "Chercher".into(),
+                Form::Close(..) => self
                     .tabs
                     .get(self.active)
                     .map(|tab| leaf(&tab.path).to_owned())
@@ -1004,7 +1004,39 @@ impl Workspace {
                 "Faire confiance"
             }
             Form::Address => "Connexion",
-            Form::Find => "Suivant",
+            Form::Find => {
+                use theme::ActiveTheme;
+                let mut bar = row()
+                    .gap_1()
+                    .child(form_field(cx.theme()).child(self.input.clone()));
+                if let Some(search) = &self.search {
+                    bar = bar.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .text_size(px(12.))
+                            .child(search.position()),
+                    );
+                }
+                for (id, icon, direction) in [
+                    ("find-previous", "chevron_left", search::Direction::Previous),
+                    ("find-next", "chevron_right", search::Direction::Next),
+                ] {
+                    bar = bar.child(
+                        button(cx, id, icon, "", BLUE, move |workspace, window, cx| {
+                            if let Err(error) = workspace.navigate_find(direction, window, cx) {
+                                workspace.message(error.to_string(), true, cx);
+                            }
+                        })
+                        .size(px(44.)),
+                    );
+                }
+                #[cfg(target_env = "sim")]
+                if self.touch_test {
+                    bar = workspace_smoke::check_find_bar(bar);
+                }
+                return prompt.py_1().child(bar);
+            }
             Form::Extensions => "Chercher",
             Form::Copy
                 if self.tabs.get(self.active).is_some_and(|tab| {
@@ -1052,11 +1084,7 @@ impl Workspace {
         prompt.child(bar.child(button(
             cx,
             "ok",
-            if matches!(form, Form::Find) {
-                ""
-            } else {
-                "check"
-            },
+            "check",
             confirm,
             BLUE,
             |workspace, window, cx| workspace.submit(window, cx),

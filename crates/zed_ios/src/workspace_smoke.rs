@@ -157,7 +157,7 @@ fn check_documents(
     ensure!(workspace.header_title(true, false) == "Zed");
     workspace.present(Form::Find, window, cx);
     ensure!(workspace.header_title(true, false) == "● a.txt");
-    ensure!(workspace.header_title(false, false) == "a.txt");
+    ensure!(workspace.header_title(false, false) == "Chercher");
     workspace.dismiss(window, cx);
     // Files may have removed the path even though its editor is still alive.
     for form in [Form::File, Form::Copy, Form::Folder] {
@@ -185,6 +185,7 @@ fn check_documents(
     failed_profile_write(workspace, window, cx)?;
     resume_find(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
+    navigate_find(workspace, window, cx)?;
     folded_targets(workspace, window, cx)?;
     full_directory(workspace, window, cx)?;
     workspace.locals = vec!["known".into()];
@@ -521,7 +522,7 @@ fn literal_find(
         ] {
             workspace.compact_panel = true;
             workspace.present(Form::Find, window, cx);
-            ensure!(!workspace.compact_panel && workspace.header_title(false, false) == name);
+            ensure!(!workspace.compact_panel && workspace.header_title(false, false) == "Chercher");
             ensure!(workspace.header_title(true, false) == name);
             workspace
                 .input
@@ -547,6 +548,93 @@ fn literal_find(
         ensure!(workspace.header_title(false, false) != "Zed");
         workspace.dismiss(window, cx);
     }
+    Ok(())
+}
+
+fn navigate_find(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    use editor::HighlightKey::{BufferSearchHighlights, SelectedTextHighlight};
+    use search::Direction::{Next, Previous};
+    workspace.open_document("navigation.txt".into(), "🦀x x".into(), window, cx);
+    let editor = workspace.tabs[workspace.active].editor.clone();
+    workspace.present(Form::Find, window, cx);
+    workspace
+        .input
+        .update(cx, |field, cx| field.set_text("x", window, cx));
+    workspace.refresh_find(window, cx);
+    ensure!(
+        workspace
+            .search
+            .as_ref()
+            .context("missing count")?
+            .position()
+            == "0/2"
+    );
+    for (direction, position, expected) in [
+        (Previous, "2/2", 4..5),
+        (Next, "1/2", 2..3),
+        (Next, "2/2", 4..5),
+        (Previous, "1/2", 2..3),
+    ] {
+        workspace.navigate_find(direction, window, cx)?;
+        ensure!(
+            workspace
+                .search
+                .as_ref()
+                .context("missing count")?
+                .position()
+                == position
+        );
+        ensure!(workspace.input.focus_handle(cx).is_focused(window));
+        ensure!(
+            editor
+                .update(cx, |editor, cx| editor
+                    .selected_text_range(false, window, cx))
+                .map(|selection| selection.range)
+                == Some(expected)
+        );
+        let editor = editor.read(cx);
+        ensure!(editor.has_background_highlights(BufferSearchHighlights));
+        ensure!(!editor.has_background_highlights(SelectedTextHighlight));
+        ensure!(
+            editor
+                .text_highlights(BufferSearchHighlights, cx)
+                .is_some_and(|(style, ranges)| style.underline.is_some() && ranges.len() == 1)
+        );
+    }
+    editor.update(cx, |editor, cx| editor.set_text("🦀x", window, cx));
+    workspace.navigate_find(Next, window, cx)?;
+    ensure!(workspace.search.as_ref().context("stale count")?.position() == "1/1");
+    workspace
+        .input
+        .update(cx, |field, cx| field.set_text("absent", window, cx));
+    ensure!(workspace.navigate_find(Previous, window, cx).is_err());
+    ensure!(workspace.search.as_ref().context("empty count")?.position() == "0/0");
+    ensure!(
+        !editor
+            .read(cx)
+            .has_background_highlights(BufferSearchHighlights)
+    );
+    workspace
+        .input
+        .update(cx, |field, cx| field.set_text("🦀", window, cx));
+    workspace.navigate_find(Previous, window, cx)?;
+    workspace.dismiss(window, cx);
+    ensure!(workspace.search.is_none());
+    ensure!(
+        editor
+            .read(cx)
+            .text_highlights(BufferSearchHighlights, cx)
+            .is_none()
+    );
+    ensure!(
+        !editor
+            .read(cx)
+            .has_background_highlights(BufferSearchHighlights)
+    );
     Ok(())
 }
 
@@ -697,6 +785,23 @@ pub(super) fn tap_command(row: gpui::Div) -> gpui::Div {
     })
 }
 
+pub(super) fn check_find_bar(bar: gpui::Div) -> gpui::Div {
+    bar.on_children_prepainted(|bounds, window, _| {
+        assert!(bounds.len() >= 3);
+        assert!(
+            bounds
+                .first()
+                .is_some_and(|field| field.size.width >= px(64.))
+        );
+        for target in bounds.iter().rev().take(2) {
+            assert!(target.size.width >= px(44.) && target.size.height >= px(44.));
+            assert!(
+                target.right() <= window.viewport_size().width - window.insets().safe_area.right
+            );
+        }
+    })
+}
+
 pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool) -> gpui::Div {
     field.on_children_prepainted(move |bounds, window, _| {
         if finding && !FIND_RENDERED.replace(true) {
@@ -772,6 +877,55 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
     })
 }
 
+async fn background_find(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        workspace.open_document("long.txt".into(), "a b\n".repeat(17_000), window, cx);
+        workspace.present(Form::Find, window, cx);
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text("a", window, cx));
+        workspace.submit_return(window, cx);
+        ensure!(workspace.form.is_some());
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text("b", window, cx));
+        workspace.navigate_find(search::Direction::Previous, window, cx)?;
+        workspace.navigate_find(search::Direction::Previous, window, cx)?;
+        Ok(())
+    })??;
+    for _ in 0..200 {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+        if view.read_with(cx, |workspace, _| {
+            workspace
+                .search
+                .as_ref()
+                .is_some_and(|search| search.position() == "16999/17000")
+        })? {
+            break;
+        }
+    }
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            workspace
+                .search
+                .as_ref()
+                .context("pending find")?
+                .position()
+                == "16999/17000"
+        );
+        ensure!(workspace.tabs[workspace.active].query == "b");
+        ensure!(matches!(workspace.form, Some(Form::Find)));
+        workspace.dismiss(window, cx);
+        workspace.close(workspace.active, window, cx);
+        Ok(())
+    })?
+}
+
 async fn save_and_close_on_disk(
     view: gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
@@ -828,6 +982,7 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
             workspace

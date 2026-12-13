@@ -152,13 +152,26 @@ function run({op,text,cursor}){
         const close = service.doTagComplete(doc, position, html)
         if (close) items.push(completion(close.replace('$0',''), cursor, cursor, close))
     }
+    // Rejected candidates don't count toward the result limit. Thousands of
+    // data attributes can share one long replacement prefix.
+    const prefixes = new Map()
+    let remaining = maxBytes
     for(const entry of service.doComplete(doc,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
         const start = doc.offsetAt(edit.range.start)
+        const candidate = entry.filterText ?? entry.label
+        let typed = prefixes.get(start)
+        remaining -= candidate.length + 1
+        if (typed === undefined) remaining -= cursor - start
+        if (remaining < 0) return {error: "Document trop complexe à analyser"}
+        if (typed === undefined) {
+            typed = prefix(text.slice(start, cursor))
+            prefixes.set(start, typed)
+        }
+        if (!prefix(candidate).startsWith(typed)) continue
         let end = doc.offsetAt(edit.range.end)
-        if (!prefix(entry.filterText ?? entry.label).startsWith(prefix(text.slice(start, cursor)))) continue
         if (entry.label.startsWith("/")) {
             // The service's reindent edit ends at the cursor even inside a name.
             if (end === cursor) end += text.slice(cursor).match(/^[\w:.-]*/)[0].length

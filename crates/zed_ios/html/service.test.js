@@ -65,6 +65,29 @@ test("skip closing edits that would leave a separated tag name behind", () => {
     }
 })
 
+test("normalize a long nonmatching attribute prefix independently of candidate count", () => {
+    const typed = "X".repeat(8192)
+    const context = vm.createContext({typed})
+    vm.runInContext(bundle, context)
+    vm.runInContext(`
+        const lower = String.prototype.toLowerCase
+        globalThis.scans = 0
+        String.prototype.toLowerCase = function() {
+            if (String(this) === typed) globalThis.scans++
+            return lower.call(this)
+        }
+    `, context)
+    function scans(count) {
+        const names = Array.from({length: count}, (_, index) => "data-" + index)
+        const text = `<div ${names.join(" ")}></div><div ${typed}`
+        context.scans = 0
+        const response = context.htmlRequest(JSON.stringify({op: "complete", text, cursor: text.length}))
+        assert.deepEqual(JSON.parse(response).items, [])
+        return context.scans
+    }
+    assert.equal(scans(512), scans(1))
+})
+
 test("reject repeated deep mismatches before parsing and serve the next request", () => {
     const malformed = "<div>".repeat(129) + "</aside>".repeat(129)
     for (const operation of ["check", "complete", "auto"]) {

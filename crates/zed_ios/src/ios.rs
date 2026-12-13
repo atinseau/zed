@@ -1297,11 +1297,13 @@ async fn install_editor_commands(
     frame.await?;
     commands
         .context("Missing UIKit view")?
-        .install(move |command| {
+        .install(move |command, editor_id| {
             if let Err(error) =
                 workspace.update_in(&mut context.clone(), |workspace, window, cx| {
-                    // A menu or form may have opened since the last paint.
-                    if workspace.accepts_editor_commands(window, cx) {
+                    // A menu, form or different tab may have opened since the last paint.
+                    if workspace.accepts_editor_commands(window, cx)
+                        && workspace.tabs[workspace.active].editor.entity_id().as_u64() == editor_id
+                    {
                         match command {
                             Command::Save => workspace.save(window, cx),
                             Command::Undo => workspace.edit("undo", window, cx),

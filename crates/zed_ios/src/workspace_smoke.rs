@@ -1219,6 +1219,26 @@ async fn reopen_after_parent_swap(
     Ok(())
 }
 
+async fn wait_for_history(
+    responder: &objc2_ui_kit::UIView,
+    undo: bool,
+    redo: bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..200 {
+        if responder.isFirstResponder()
+            && let Some(manager) = responder.undoManager()
+            && (manager.canUndo(), manager.canRedo()) == (undo, redo)
+        {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Expected first responder history undo={undo} redo={redo}")
+}
+
 async fn editor_shortcuts(
     view: &gpui::WeakEntity<Workspace>,
     directory: &std::path::Path,
@@ -1237,7 +1257,11 @@ async fn editor_shortcuts(
         let tab = workspace.tabs.first().context("Missing shortcut fixture")?;
         ensure!(tab.path == "keys.txt" && !tab.dirty);
         let editor = tab.editor.clone();
-        for form in [Form::Find, Form::Close(editor.clone(), tab.path.clone())] {
+        for form in [
+            Form::Find,
+            Form::ActionFilter,
+            Form::Close(editor.clone(), tab.path.clone()),
+        ] {
             workspace.present(form, window, cx);
             workspace.focus(window, cx);
             ensure!(!workspace.accepts_editor_commands(window, cx));
@@ -1326,6 +1350,10 @@ async fn editor_shortcuts(
     // Send before the next paint to exercise the live guard on stale registration.
     view.update_in(cx, |workspace, _, _| workspace.file_menu_open = true)?;
     commands.send(Command::Undo)?;
+    responder
+        .undoManager()
+        .context("Missing undo manager")?
+        .undo();
     check(cx, "🦀 Nice !\n", true)?;
     view.update_in(cx, |workspace, _, _| workspace.file_menu_open = false)?;
     for (command, expected, dirty) in [
@@ -1340,6 +1368,58 @@ async fn editor_shortcuts(
     commands.send(Command::Save)?;
     wait_for_storage(view, cx).await?;
     ensure!(std::fs::read(&path)? == "🦀 Nice !\r\n".as_bytes());
+    check(cx, "🦀 Nice !\n", false)?;
+    // UIKit can bypass the key command selectors and ask the text responder
+    // for its undo manager, including when a saved tab is clean.
+    wait_for_history(&responder, true, false, cx).await?;
+    let history = responder.undoManager().context("Missing saved history")?;
+    history.undo();
+    check(cx, "🦀 Nice\n", true)?;
+    wait_for_history(&responder, true, true, cx).await?;
+    history.undo();
+    check(cx, "🦀 Lyon\n", true)?;
+    wait_for_history(&responder, false, true, cx).await?;
+    history.redo();
+    check(cx, "🦀 Nice\n", true)?;
+    wait_for_history(&responder, true, true, cx).await?;
+    history.redo();
+    check(cx, "🦀 Nice !\n", false)?;
+    wait_for_history(&responder, true, false, cx).await?;
+    view.update_in(cx, |workspace, window, cx| {
+        workspace.open_document("history.txt".into(), String::new(), window, cx);
+        workspace.edit("x", window, cx);
+        window.request_virtual_keyboard();
+    })?;
+    // The old manager can still be returned until the next paint.
+    history.undo();
+    view.read_with(cx, |workspace, cx| -> Result<()> {
+        let tab = workspace
+            .tabs
+            .get(workspace.active)
+            .context("Missing second tab")?;
+        ensure!(tab.editor.read(cx).text(cx) == "x");
+        Ok(())
+    })??;
+    for _ in 0..200 {
+        if !history.canUndo() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    ensure!(!history.canUndo() && !history.canRedo());
+    wait_for_history(&responder, true, false, cx).await?;
+    let second = responder.undoManager().context("Missing second history")?;
+    second.undo();
+    wait_for_history(&responder, false, true, cx).await?;
+    view.update_in(cx, |workspace, window, cx| workspace.edit("y", window, cx))?;
+    wait_for_history(&responder, true, false, cx).await?;
+    second.undo();
+    wait_for_history(&responder, false, true, cx).await?;
+    view.update_in(cx, |workspace, window, cx| workspace.close(1, window, cx))?;
+    wait_for_history(&responder, true, false, cx).await?;
+    ensure!(!second.canUndo() && !second.canRedo());
     check(cx, "🦀 Nice !\n", false)?;
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
         workspace.close(0, window, cx);

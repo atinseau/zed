@@ -1313,7 +1313,11 @@ impl Render for Workspace {
             self.file_menu_open = false;
         }
         if let Some(commands) = EditorCommands::for_window(window) {
-            commands.set_enabled(self.accepts_editor_commands(window, cx));
+            let document = self
+                .tabs
+                .get(self.active)
+                .filter(|_| self.accepts_editor_commands(window, cx));
+            commands.update(document, cx);
         }
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.

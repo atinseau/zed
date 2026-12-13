@@ -1,7 +1,11 @@
 use super::*;
 use crate::agent_review::{Input, MAX_BYTES, Review};
-use serde_json::{Value, json};
-use std::time::Duration;
+use serde_json::json;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(super) struct Thread {
@@ -14,10 +18,22 @@ pub(super) struct Thread {
     pub shown: usize,
     pub namespace: Option<String>,
     pub proposal: Option<Proposal>,
-    pub pending: Option<uuid::Uuid>,
+    pub pending: Option<Pending>,
+    pub retry: Option<(String, bool)>,
     pub attachments: Vec<gpui::EntityId>,
     pub picking: bool,
     pub error: String,
+}
+
+pub(super) struct Pending {
+    pub id: uuid::Uuid,
+    pub prompt: String,
+    pub edit: bool,
+    pub preview: String,
+    pub bytes: usize,
+    // Dropping the owner (including on tab closure or provider change)
+    // wakes the worker even if the server has not sent any headers yet.
+    _cancel: oneshot::Sender<()>,
 }
 
 pub(super) struct Proposal {
@@ -63,7 +79,24 @@ struct Request {
     edit: bool,
 }
 
+#[cfg(target_env = "sim")]
 fn request(input: Request) -> Result<(String, Option<Review>)> {
+    let (_keep, stop) = oneshot::channel();
+    let output = Arc::new(Mutex::new(String::new()));
+    let result = run_request(input, true, output.clone(), stop)?;
+    ensure!(
+        *output.lock().unwrap() == result.0,
+        "Le modèle local n’a pas émis de flux SSE"
+    );
+    Ok(result)
+}
+
+fn run_request(
+    input: Request,
+    streaming: bool,
+    output: Arc<Mutex<String>>,
+    stop: oneshot::Receiver<()>,
+) -> Result<(String, Option<Review>)> {
     let instructions = if input.edit && input.documents.len() > 1 {
         r#"Return only a JSON object with a files array. For each changed file return its original integer id and the complete updated text. Keep unchanged lines. Do not invent files or paths. No explanation, no markdown. Example: {"files":[{"id":0,"text":"x = 2
 "}]}"#
@@ -88,12 +121,12 @@ fn request(input: Request) -> Result<(String, Option<Review>)> {
     };
     messages.push(json!({"role":"user","content":content}));
     let payload = serde_json::to_vec(
-        &json!({"model":input.model,"messages":messages,"temperature":0,"max_tokens":2048,"stream":false}),
+        &json!({"model":input.model,"messages":messages,"temperature":0,"max_tokens":2048,"stream":streaming}),
     )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let response: Result<Vec<u8>> = runtime.block_on(async move {
+    let transfer = async move {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -103,6 +136,14 @@ fn request(input: Request) -> Result<(String, Option<Review>)> {
         let mut reply = client
             .post(input.url)
             .header("Content-Type", "application/json")
+            .header(
+                "Accept",
+                if streaming {
+                    "text/event-stream, application/json"
+                } else {
+                    "application/json"
+                },
+            )
             .body(payload)
             .send()
             .await
@@ -118,36 +159,61 @@ fn request(input: Request) -> Result<(String, Option<Review>)> {
             "Serveur IA · HTTP {}",
             reply.status().as_u16()
         );
+        let events = reply
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+        let mut decoder = crate::agent_stream::Stream::default();
         let mut bytes = Vec::new();
-        while let Some(chunk) = reply.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= 256 * 1024,
-                "Réponse de l’agent trop volumineuse"
-            );
-            bytes.extend_from_slice(&chunk);
+        while let Some(chunk) = reply.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                anyhow::anyhow!("Délai de l’agent dépassé")
+            } else {
+                anyhow::anyhow!("Connexion interrompue")
+            }
+        })? {
+            if events {
+                let delta = decoder.push(&chunk)?;
+                if !delta.is_empty() {
+                    output
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Affichage indisponible"))?
+                        .push_str(delta);
+                }
+                if decoder.done {
+                    break;
+                }
+            } else {
+                ensure!(
+                    bytes.len() + chunk.len() <= 256 * 1024,
+                    "Réponse de l’agent trop volumineuse"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
         }
-        Ok(bytes)
+        if events {
+            decoder.finish()
+        } else {
+            crate::agent_stream::complete(&bytes)
+        }
+    };
+    let response = runtime.block_on(async move {
+        tokio::select! {
+            biased;
+            _ = stop => Err(anyhow::anyhow!("Demande arrêtée")),
+            result = transfer => result,
+        }
     });
     runtime.shutdown_background();
-    let value: Value = serde_json::from_slice(&response?).context("Réponse IA invalide")?;
-    let choice = &value["choices"][0];
-    ensure!(
-        choice["finish_reason"] == "stop",
-        "Réponse interrompue ou format non pris en charge"
-    );
-    let answer = choice["message"]["content"]
-        .as_str()
-        .context("Réponse IA sans texte")?;
-    ensure!(
-        !answer.trim().is_empty() && answer.len() <= MAX_BYTES,
-        "Réponse vide ou trop longue"
-    );
+    let answer = response?;
     let change = if input.edit {
-        Some(Review::parse(input.documents, answer)?)
+        Some(Review::parse(input.documents, &answer)?)
     } else {
         None
     };
-    Ok((answer.to_owned(), change))
+    Ok((answer, change))
 }
 
 impl Workspace {
@@ -262,15 +328,61 @@ impl Workspace {
         tab.thread.picking = false;
         tab.thread.attachments.clear();
         tab.thread.error.clear();
-        tab.thread.pending = Some(id);
-        let job = cx.background_spawn(async move { request(input) });
+        tab.thread.retry = None;
+        let (cancel, stop) = oneshot::channel();
+        tab.thread.pending = Some(Pending {
+            id,
+            prompt: prompt.clone(),
+            edit,
+            preview: String::new(),
+            bytes: 0,
+            _cancel: cancel,
+        });
+        let streaming = !self.settings.agent_buffered;
+        let output = Arc::new(Mutex::new(String::new()));
+        let received = output.clone();
+        let job = cx.background_spawn(async move { run_request(input, streaming, output, stop) });
+        // Cap repaint frequency independently of token and transport boundaries.
+        let ticker = cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let active = view
+                    .update(cx, |w, cx| {
+                        let Some(pending) = w
+                            .tabs
+                            .iter_mut()
+                            .filter_map(|t| t.thread.pending.as_mut())
+                            .find(|p| p.id == id)
+                        else {
+                            return false;
+                        };
+                        if let Ok(text) = received.try_lock()
+                            && pending.bytes != text.len()
+                        {
+                            if !pending.edit {
+                                pending.preview.push_str(&text[pending.bytes..]);
+                            }
+                            pending.bytes = text.len();
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        });
         cx.spawn(async move |view, cx| {
             let answer = job.await;
+            drop(ticker);
             if let Err(error) = view.update(cx, |workspace, cx| {
                 let Some(tab) = workspace
                     .tabs
                     .iter_mut()
-                    .find(|tab| tab.thread.pending == Some(id))
+                    .find(|tab| tab.thread.pending.as_ref().is_some_and(|p| p.id == id))
                 else {
                     return;
                 };
@@ -292,7 +404,10 @@ impl Workspace {
                         let owner = tab.editor.entity_id();
                         workspace.save_thread(owner, cx);
                     }
-                    Err(error) => tab.thread.error = error.to_string(),
+                    Err(error) => {
+                        tab.thread.error = error.to_string();
+                        tab.thread.retry = Some((prompt, edit));
+                    }
                 }
                 cx.notify();
             }) {
@@ -302,6 +417,35 @@ impl Workspace {
         .detach();
         cx.notify();
         Ok(())
+    }
+
+    pub(super) fn stop_agent(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.thread.pending.as_ref().is_some_and(|p| p.id == id)
+            && let Some(pending) = tab.thread.pending.take()
+        {
+            tab.thread.retry = Some((pending.prompt, pending.edit));
+            tab.thread.error = "Demande arrêtée".into();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn retry_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.form.is_some() {
+            return;
+        }
+        let Some((prompt, edit)) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.thread.retry.clone())
+        else {
+            return;
+        };
+        self.present(Form::Prompt(edit), window, cx);
+        self.input
+            .update(cx, |e, cx| e.set_text(prompt, window, cx));
     }
 
     pub(super) fn update_review(

@@ -468,8 +468,50 @@ impl Workspace {
                 );
             } else if thread.options {
                 return self.thread_options(panel, thread, cx);
-            } else if thread.pending.is_some() {
-                panel = panel.child(note("Réponse en cours…", BLUE));
+            } else if let Some(pending) = &thread.pending {
+                let id = pending.id;
+                let stop = div().child(
+                    button(
+                        cx,
+                        "stop-agent",
+                        "stop",
+                        "Arrêter",
+                        0xffb3ae,
+                        move |w, _, cx| w.stop_agent(id, cx),
+                    )
+                    .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let stop = workspace_smoke::locate_stop(stop);
+                let caption = if pending.bytes == 0 {
+                    "En attente…".to_owned()
+                } else if pending.edit {
+                    format!("Modification · {} o", pending.bytes)
+                } else {
+                    "Réponse en cours…".into()
+                };
+                let status = row()
+                    .pl_3()
+                    .flex_none()
+                    .child(label(caption).text_color(rgb(BLUE)))
+                    .child(stop);
+                let mut body = div()
+                    .id("live-agent")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py_2()
+                    .child(note(tab.path.clone(), MUTED))
+                    .child(note(pending.prompt.clone(), BLUE));
+                if pending.edit {
+                    body = body.child(note(
+                        "Le diff sera disponible une fois la réponse complète et vérifiée.",
+                        MUTED,
+                    ));
+                } else if !pending.preview.is_empty() {
+                    body = body.child(note(pending.preview.clone(), TEXT));
+                }
+                return panel.child(status).child(body);
             } else if thread.failed {
                 let owner = tab.editor.entity_id();
                 panel = panel
@@ -596,7 +638,25 @@ impl Workspace {
             if !thread.error.is_empty() {
                 list = list.child(note(thread.error.clone(), ORANGE));
             }
-            if thread.record.turns.is_empty() && thread.proposal.is_none() {
+            if thread.retry.is_some() {
+                let retry = div().child(
+                    button(
+                        cx,
+                        "agent-retry",
+                        "refresh_title",
+                        "Revoir la demande",
+                        BLUE,
+                        |w, window, cx| w.retry_agent(window, cx),
+                    )
+                    .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let retry = workspace_smoke::locate_retry(retry);
+                list = list.child(retry).child(note(
+                    "Vérifiez les fichiers joints avant de renvoyer.",
+                    MUTED,
+                ));
+            } else if thread.record.turns.is_empty() && thread.proposal.is_none() {
                 let intro = "Posez une question ou demandez un changement. Relisez le diff avant de l’appliquer au brouillon.";
                 let privacy = "Le serveur reçoit le fichier actif, les fichiers cochés et les derniers échanges. Les pièces jointes valent pour un seul envoi.";
                 list = list.child(note(intro, TEXT)).child(note(privacy, MUTED));
@@ -665,6 +725,33 @@ impl Workspace {
                         BLUE,
                         |this, window, cx| this.present(Form::Model, window, cx),
                     )),
+            )
+            .child(
+                button(
+                    cx,
+                    "agent-stream",
+                    if self.settings.agent_buffered {
+                        "circle"
+                    } else {
+                        "check"
+                    },
+                    "Réponses progressives",
+                    if self.settings.agent_buffered {
+                        MUTED
+                    } else {
+                        BLUE
+                    },
+                    |w, _, cx| {
+                        if let Err(e) = w.settings.require_readable() {
+                            w.message(e.to_string(), true, cx);
+                            return;
+                        }
+                        w.settings.agent_buffered = !w.settings.agent_buffered;
+                        w.settings.checkpoint(cx);
+                        cx.notify();
+                    },
+                )
+                .h(px(44.)),
             );
         panel.child(list)
     }

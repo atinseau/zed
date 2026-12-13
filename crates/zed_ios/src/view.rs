@@ -2316,8 +2316,27 @@ impl Render for Workspace {
             );
         }
         let mut center = div().flex().flex_1().min_h_0();
+        // Compact panels replace the editor. Keep a non-text dispatch target
+        // while streaming so Escape reaches the workspace after input dismissal.
+        let streaming_panel = show_panel
+            && !wide
+            && self.form.is_none()
+            && self.panel == Panel::Agent
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.thread.pending.is_some());
+        if streaming_panel {
+            if !self.agent_focus.is_focused(window) {
+                window.focus(&self.agent_focus, cx);
+            }
+        } else if self.agent_focus.is_focused(window) {
+            self.focus(window, cx);
+        }
         if show_panel {
-            center = center.child(self.panel_view(wide, cx));
+            let panel = self.panel_view(wide, cx);
+            center =
+                center.child(panel.when(streaming_panel, |p| p.track_focus(&self.agent_focus)));
         }
         if wide || !show_panel {
             center = center.child(self.editor_view(
@@ -2914,6 +2933,24 @@ impl Render for Workspace {
             }))
             .capture_key_down(
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == gpui::Modifiers::default()
+                        && workspace.form.is_none()
+                        && !workspace.file_menu_open
+                        && !workspace.menu_open
+                        && workspace.panel == Panel::Agent
+                        && !workspace.wide_layout(window)
+                        && workspace.compact_panel
+                        && let Some(id) = workspace
+                            .tabs
+                            .get(workspace.active)
+                            .and_then(|t| t.thread.pending.as_ref())
+                            .map(|p| p.id)
+                    {
+                        workspace.stop_agent(id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if workspace.file_menu_open {
                         workspace.file_menu_open = false;
                         cx.notify();

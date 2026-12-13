@@ -110,6 +110,7 @@ impl WorkspaceSettings {
             editor_theme: self.editor_theme.clone(),
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
+            agent_buffered: self.agent_buffered,
         }
     }
 

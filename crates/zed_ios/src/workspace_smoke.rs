@@ -1693,6 +1693,9 @@ async fn save_and_close_on_disk(
         }
         agent_buttons(&view, cx).await?;
         thread_buttons(&view, &directory, cx).await?;
+        if let Ok(port) = std::env::var("ZED_DUO_TEST_AGENT") {
+            stream_buttons(&view, &directory, port.parse()?, cx).await?;
+        }
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
         symbol_navigation(&view, &directory, cx).await?;
@@ -6013,6 +6016,178 @@ async fn thread_buttons(
     std::fs::remove_file(file)?;
     eprintln!(
         "ZED_IOS_THREADS_OK rename · close · filter · tap · archive · restore · delete · private · model isolation · live={real}"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static RETRY_AGENT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static STOP_AGENT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_retry(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| RETRY_AGENT.set(bounds.first().map(|b| b.center())))
+}
+pub(super) fn locate_stop(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| STOP_AGENT.set(bounds.first().map(|b| b.center())))
+}
+
+async fn stream_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    port: u16,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    const QUESTION: &str = "Explique cette fonction";
+    let path = "maths.py";
+    let file = directory.join(path);
+    let code = "def double(n):\n    return n * 2\n";
+    std::fs::write(&file, code)?;
+    let (editor, _) = open_completion_file(view, path, cx).await?;
+    STOP_AGENT.set(None);
+    let old = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let old = (
+            w.settings
+                .agent_endpoint
+                .replace(format!("http://127.0.0.1:{port}/v1/chat/completions")),
+            w.settings.agent_model.take(),
+            w.settings.agent_buffered,
+        );
+        w.settings.agent_buffered = false;
+        w.toggle(Panel::Agent, window, cx);
+        window.dismiss_virtual_keyboard();
+        w.ask_agent(QUESTION.into(), false, cx)?;
+        Ok(old)
+    })??;
+    for _ in 0..400 {
+        if view.read_with(cx, |w, _| {
+            w.tabs[0]
+                .thread
+                .pending
+                .as_ref()
+                .is_none_or(|p| p.preview.contains("multiplié par deux"))
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    let old_id = view.read_with(cx, |w, _| -> Result<_> {
+        let t = &w.tabs[0].thread;
+        let p = t
+            .pending
+            .as_ref()
+            .with_context(|| format!("No stream: {}", t.error))?;
+        ensure!(p.preview.starts_with("La fonction") && p.preview.ends_with("par deux."));
+        ensure!(t.record.turns.is_empty() && t.proposal.is_none());
+        Ok(p.id)
+    })??;
+    if std::env::var_os("ZED_IOS_STREAM_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_STREAM_VISIBLE");
+        cx.background_executor().timer(Duration::from_secs(3)).await;
+    }
+    RETRY_AGENT.set(None);
+    tap_control(view, &STOP_AGENT, cx).await?;
+    tap_control(view, &RETRY_AGENT, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(t.pending.is_none() && t.record.turns.is_empty() && t.error == "Demande arrêtée");
+        ensure!(
+            matches!(w.form, Some(Form::Prompt(false))) && w.input.read(cx).text(cx) == QUESTION
+        );
+        ensure!(w.tabs[0].thread.pending.is_none());
+        w.apply(window, cx)?;
+        w.stop_agent(old_id, cx);
+        ensure!(w.tabs[0].thread.pending.is_some());
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(t.record.turns == vec![(QUESTION.to_owned(), "Résultat confirmé 🔎".to_owned())]);
+        let store =
+            crate::thread_store::Store::open(&thread_history::database(), w.agent_scope()?)?;
+        ensure!(store.get(&t.record.id)?.turns == t.record.turns);
+        w.ask_agent("Change la fonction".into(), true, cx)
+    })??;
+    for _ in 0..400 {
+        if view.read_with(cx, |w, _| w.tabs[0].thread.pending.is_none())? {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    view.update(cx, |w, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            t.error == "Flux interrompu avant confirmation",
+            "Interrupted edit: {}",
+            t.error
+        );
+        ensure!(
+            t.pending.is_none()
+                && t.proposal.is_none()
+                && t.retry.as_ref().is_some_and(|(_, edit)| *edit)
+        );
+        ensure!(t.record.turns.len() == 1 && editor.read(cx).text(cx) == code);
+        w.ask_agent("En attente".into(), false, cx)
+    })??;
+    cx.background_executor()
+        .timer(Duration::from_millis(450))
+        .await;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let p = w.tabs[0]
+            .thread
+            .pending
+            .as_ref()
+            .context("Waiting for response")?;
+        ensure!(p.bytes == 0);
+        if w.wide_layout(window) {
+            w.stop_agent(p.id, cx);
+            let _ = tx.send(false);
+        } else {
+            ensure!(w.compact_panel);
+            window.on_next_frame(move |window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+                let _ = tx.send(true);
+            });
+            cx.notify();
+        }
+        Ok(())
+    })??;
+    let escape = rx.await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            t.pending.is_none() && t.error == "Demande arrêtée",
+            "Pending request did not cancel before headers"
+        );
+        w.settings.agent_buffered = true;
+        w.ask_agent("Sans flux".into(), false, cx)
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(t.record.turns.len() == 2 && t.record.turns[1].1 == "JSON OK" && t.retry.is_none());
+        (
+            w.settings.agent_endpoint,
+            w.settings.agent_model,
+            w.settings.agent_buffered,
+        ) = old;
+        close_completion_file(w, window, cx)?;
+        w.panel = Panel::Files;
+        w.sidebar = false;
+        w.compact_panel = false;
+        cx.notify();
+        Ok(())
+    })??;
+    ensure!(std::fs::read_to_string(&file)? == code);
+    std::fs::remove_file(file)?;
+    eprintln!(
+        "ZED_IOS_STREAM_OK SSE · live preview · stop · disconnect · retry tap · incomplete edit · pre-header cancel · Escape={escape} · JSON"
     );
     Ok(())
 }

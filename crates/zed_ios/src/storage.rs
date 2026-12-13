@@ -271,6 +271,7 @@ pub struct Settings {
     pub editor_theme: Option<String>,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
+    pub agent_buffered: bool,
 }
 
 fn container_path(value: Option<std::ffi::OsString>) -> Result<PathBuf> {

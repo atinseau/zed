@@ -1344,9 +1344,6 @@ async fn editor_shortcuts(
             ensure!(!workspace.accepts_editor_commands(window, cx));
             workspace.dismiss(window, cx);
         }
-        workspace.compact_panel = true;
-        ensure!(!workspace.accepts_editor_commands(window, cx));
-        workspace.compact_panel = false;
         window.blur(cx);
         ensure!(!workspace.accepts_editor_commands(window, cx));
         workspace.focus(window, cx);
@@ -1407,16 +1404,28 @@ async fn editor_shortcuts(
                 child.isFirstResponder() && child.respondsToSelector(objc2::sel!(deleteBackward))
             })
             .context("Missing UIKit text responder")?;
-        let remote = Remote::parse("test@example.invalid")?;
-        workspace.present(Form::Trust(remote, "key".into()), window, cx);
-        workspace.focus(window, cx);
+        workspace.toggle(Panel::Files, window, cx);
+        ensure!(workspace.compact_panel && workspace.panel == Panel::Files);
         ensure!(!workspace.accepts_editor_commands(window, cx));
         Ok(responder)
     })??;
     // SAFETY: The first responder above implements UIKeyInput's void deleteBackward.
-    unsafe {
+    let queued_delete = || unsafe {
         let _: () = objc2::msg_send![&*responder, deleteBackward];
-    }
+    };
+    queued_delete();
+    check(cx, "🦀 Nice !\n", true)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(window.focused(cx).is_none());
+        workspace.toggle(Panel::Files, window, cx);
+        ensure!(!workspace.compact_panel && workspace.accepts_editor_commands(window, cx));
+        let remote = Remote::parse("test@example.invalid")?;
+        workspace.present(Form::Trust(remote, "key".into()), window, cx);
+        workspace.focus(window, cx);
+        ensure!(!workspace.accepts_editor_commands(window, cx));
+        Ok(())
+    })??;
+    queued_delete();
     check(cx, "🦀 Nice !\n", true)?;
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
         ensure!(window.focused(cx).is_none());

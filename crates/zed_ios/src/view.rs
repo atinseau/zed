@@ -177,7 +177,7 @@ impl Workspace {
             - window.insets().safe_area.right
             >= px(650.)
     }
-    fn wide_layout(&self, window: &Window) -> bool {
+    pub(super) fn wide_layout(&self, window: &Window) -> bool {
         #[cfg(target_env = "sim")]
         if self.touch_test {
             return false;

@@ -769,6 +769,70 @@ fn test_ios_folded_replacement(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_multi_cursor_composition(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for backspace in [false, true] {
+        let editor = cx.add_window(|window, cx| {
+            let buffer = cx.new(|cx| {
+                let mut buffer = language::Buffer::local("foo foo", cx);
+                buffer.set_group_interval(Duration::ZERO);
+                buffer
+            });
+            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            let mut editor = build_editor(buffer, window, cx);
+            editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+            editor.set_selected_text_range(0..3, window, cx);
+            editor
+                .select_next(&SelectNext::default(), window, cx)
+                .expect("next occurrence");
+            editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            editor
+        });
+        editor
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.text(cx), "ni ni");
+                assert_eq!(
+                    editor
+                        .selected_text_range(false, window, cx)
+                        .expect("caret")
+                        .range,
+                    5..5
+                );
+                assert_eq!(editor.marked_text_range(window, cx), Some(3..5));
+                if backspace {
+                    editor.replace_text_in_range(Some(4..5), "", window, cx);
+                    assert_eq!(editor.text(cx), "n n");
+                    assert_eq!(editor.marked_text_range(window, cx), None);
+                } else {
+                    editor.set_selected_text_range(4..4, window, cx);
+                }
+            })
+            .expect("edit composition");
+        editor
+            .update(cx, |editor, window, cx| {
+                if !backspace {
+                    assert_eq!(editor.marked_text_range(window, cx), Some(3..5));
+                    assert_eq!(
+                        editor.selections.ranges(&editor.display_snapshot(cx)),
+                        vec![
+                            MultiBufferOffset(1)..MultiBufferOffset(1),
+                            MultiBufferOffset(4)..MultiBufferOffset(4),
+                        ]
+                    );
+                    editor.replace_and_mark_text_in_range(None, "你", Some(1..1), window, cx);
+                    assert_eq!(editor.text(cx), "你 你");
+                    assert_eq!(editor.marked_text_range(window, cx), Some(2..3));
+                    editor.unmark_text(window, cx);
+                }
+                editor.undo(&Undo, window, cx);
+                assert_eq!(editor.text(cx), "foo foo");
+            })
+            .expect("update and undo composition");
+    }
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

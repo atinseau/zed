@@ -3080,23 +3080,53 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = self.marked_text_range(window, cx);
         let snapshot = self.buffer.read(cx).read(cx);
         let range = clip_ios_selection(
             &snapshot,
             MultiBufferOffsetUtf16(OffsetUtf16(range.start))
                 ..MultiBufferOffsetUtf16(OffsetUtf16(range.end)),
         );
+        if let Some(primary) = marked.as_ref()
+            && primary.start <= range.start.0.0
+            && range.end.0.0 <= primary.end
+            && let Some(marks) = self.marked_text_ranges(cx)
+            && marks.len() == self.selections.disjoint_anchors().len()
+        {
+            let start = range.start.0.0 - primary.start;
+            let end = range.end.0.0 - primary.start;
+            let selections = self
+                .selections
+                .disjoint_anchors()
+                .iter()
+                .zip(marks)
+                .map(|(selection, mark)| {
+                    let range = clip_ios_selection(
+                        &snapshot,
+                        (mark.start + start).min(mark.end)..(mark.start + end).min(mark.end),
+                    );
+                    Selection {
+                        id: selection.id,
+                        start: range.start,
+                        end: range.end,
+                        reversed: false,
+                        goal: SelectionGoal::None,
+                    }
+                })
+                .collect();
+            drop(snapshot);
+            self.change_selections(SelectionEffects::no_scroll(), window, cx, |collection| {
+                collection.select(selections);
+            });
+            self.remember_ios_composition_selection();
+            return;
+        }
         drop(snapshot);
-        let marked = self.marked_text_range(window, cx);
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([range.clone()]);
+            selections.select_ranges([range]);
         });
-        if let Some(marked) = marked {
-            if marked.start <= range.start.0.0 && range.end.0.0 <= marked.end {
-                self.remember_ios_composition_selection();
-            } else {
-                self.finish_ios_composition(window, cx);
-            }
+        if marked.is_some() {
+            self.finish_ios_composition(window, cx);
         }
     }
 
@@ -3145,10 +3175,21 @@ impl EntityInputHandler for Editor {
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
         let snapshot = self.buffer.read(cx).read(cx);
-        let range = self
-            .text_highlights(HighlightKey::InputComposition, cx)?
-            .1
-            .first()?;
+        let (_, ranges) = self.text_highlights(HighlightKey::InputComposition, cx)?;
+        let range = ranges.first()?;
+        #[cfg(any(target_os = "ios", test))]
+        let range = if self.uses_ios_text_input() && ranges.len() > 1 {
+            // Both the highlights and the selections are in document order.
+            let primary = self.ios_selection(&snapshot);
+            let index = self
+                .selections
+                .disjoint_anchors()
+                .iter()
+                .position(|selection| selection.id == primary.id)?;
+            ranges.get(index)?
+        } else {
+            range
+        };
         Some(range.start.to_offset_utf16(&snapshot).0.0..range.end.to_offset_utf16(&snapshot).0.0)
     }
 

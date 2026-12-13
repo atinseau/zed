@@ -532,11 +532,58 @@ fn resume_find(
     workspace
         .input
         .update(cx, |field, cx| field.set_text("repere", window, cx));
-    workspace.apply(window, cx)?;
+    workspace.refresh_find(window, cx);
+    let editor = &workspace.tabs[original].editor;
+    ensure!(
+        workspace
+            .search
+            .as_ref()
+            .context("missing initial count")?
+            .position()
+            == "1/2"
+    );
+    ensure!(
+        editor
+            .update(cx, |editor, cx| editor
+                .selected_text_range(false, window, cx))
+            .map(|selection| selection.range)
+            == Some(0..6)
+    );
     workspace.input.update(cx, |field, cx| {
         field.set_text("repere deux", window, cx);
         field.set_selected_text_range(7..11, window, cx);
     });
+    workspace.refresh_find(window, cx);
+    ensure!(
+        workspace
+            .search
+            .as_ref()
+            .context("missing suffix count")?
+            .position()
+            == "1/1"
+    );
+    ensure!(workspace.input.focus_handle(cx).is_focused(window));
+    ensure!(
+        workspace
+            .input
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx))
+            .map(|selection| selection.range)
+            == Some(7..11)
+    );
+    let editor = &workspace.tabs[original].editor;
+    ensure!(
+        editor
+            .update(cx, |editor, cx| editor
+                .selected_text_range(false, window, cx))
+            .map(|selection| selection.range)
+            == Some(13..24)
+    );
+    ensure!(
+        editor
+            .read(cx)
+            .text_highlights(editor::HighlightKey::BufferSearchHighlights, cx)
+            .is_some_and(|(style, ranges)| style.underline.is_some() && ranges.len() == 1)
+    );
     workspace.toggle(Panel::Actions, window, cx);
     if Workspace::wide(window) {
         ensure!(matches!(workspace.form, Some(Form::Find)));
@@ -641,7 +688,7 @@ fn navigate_find(
             .as_ref()
             .context("missing count")?
             .position()
-            == "0/2"
+            == "1/2"
     );
     for (direction, position, expected) in [
         (Previous, "2/2", 4..5),

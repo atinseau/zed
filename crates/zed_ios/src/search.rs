@@ -64,10 +64,17 @@ impl Search {
             && self.revision == tab.editor.read(cx).buffer().read(cx).read(cx).edit_count()
     }
 
-    fn show(&mut self, tab: &mut Document, window: &mut Window, cx: &mut App) -> Result<()> {
-        let navigate = !self.pending.is_empty();
+    fn show(
+        &mut self,
+        tab: &mut Document,
+        immediate: Option<Direction>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let navigate = immediate.is_some() || !self.pending.is_empty();
         let mut select = navigate;
-        if self.current.is_none() && (!navigate || self.query == tab.query) {
+        // A queued step starts from the same match that typing alone would select.
+        if self.current.is_none() && (immediate.is_none() || self.query == tab.query) {
             let selection = self.editor.update(cx, |editor, cx| {
                 editor
                     .selections
@@ -76,13 +83,13 @@ impl Search {
             if self.query == tab.query && selection.end.0 - selection.start.0 == self.query.len() {
                 self.current = self.offsets.binary_search(&selection.start.0).ok();
             }
-            if !navigate && self.current.is_none() {
+            if immediate.is_none() && self.current.is_none() {
                 self.current =
                     active_match_index(&self.offsets, self.query.len(), selection.head().0);
                 select = true;
             }
         }
-        for direction in self.pending.drain(..) {
+        for direction in self.pending.drain(..).chain(immediate) {
             self.current = step(self.current, self.offsets.len(), direction);
         }
         let Some(&offset) = self.current.and_then(|index| self.offsets.get(index)) else {
@@ -151,8 +158,7 @@ impl Workspace {
         }
     }
 
-    // Report newly available results. A navigation request must get its first step
-    // before showing them, just like a request queued during background indexing.
+    // Report newly available results so a direct submission can show its first hit.
     fn index_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let query = self.input.read(cx).text(cx);
         if let Some(tab) = self.tabs.get(self.active)
@@ -231,7 +237,7 @@ impl Workspace {
         if let Some(search) = &mut self.search
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
-            match search.show(tab, window, cx) {
+            match search.show(tab, None, window, cx) {
                 Err(error) => self.message(error.to_string(), true, cx),
                 Ok(()) if search.dismiss => self.dismiss(window, cx),
                 Ok(()) => cx.notify(),
@@ -260,9 +266,10 @@ impl Workspace {
             );
             anyhow::bail!("Saisissez le texte à rechercher");
         };
-        search.pending.push(direction);
-        if search.task.is_none() {
-            search.show(tab, window, cx)?;
+        if search.task.is_some() {
+            search.pending.push(direction);
+        } else {
+            search.show(tab, Some(direction), window, cx)?;
         }
         self.notice.clear();
         cx.notify();

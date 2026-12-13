@@ -1032,6 +1032,11 @@ async fn background_find(
 ) -> Result<()> {
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
         workspace.open_document("long.txt".into(), "a b\n".repeat(17_000), window, cx);
+        workspace.tabs[workspace.active]
+            .editor
+            .update(cx, |editor, cx| {
+                editor.set_selected_text_range(14..14, window, cx);
+            });
         workspace.present(Form::Find, window, cx);
         workspace
             .input
@@ -1041,6 +1046,16 @@ async fn background_find(
         workspace
             .input
             .update(cx, |field, cx| field.set_text("b", window, cx));
+        workspace.refresh_find(window, cx);
+        ensure!(
+            workspace
+                .search
+                .as_ref()
+                .context("missing find")?
+                .position()
+                == "…"
+        );
+        workspace.navigate_find(search::Direction::Next, window, cx)?;
         workspace.navigate_find(search::Direction::Previous, window, cx)?;
         workspace.navigate_find(search::Direction::Previous, window, cx)?;
         Ok(())
@@ -1053,7 +1068,7 @@ async fn background_find(
             workspace
                 .search
                 .as_ref()
-                .is_some_and(|search| search.position() == "16999/17000")
+                .is_some_and(|search| search.position() == "3/17000")
         })? {
             break;
         }
@@ -1065,9 +1080,17 @@ async fn background_find(
                 .as_ref()
                 .context("pending find")?
                 .position()
-                == "16999/17000"
+                == "3/17000"
         );
-        ensure!(workspace.tabs[workspace.active].query == "b");
+        let tab = &workspace.tabs[workspace.active];
+        ensure!(tab.query == "b");
+        ensure!(
+            tab.editor
+                .update(cx, |editor, cx| editor
+                    .selected_text_range(false, window, cx))
+                .map(|selection| selection.range)
+                == Some(10..11)
+        );
         ensure!(matches!(workspace.form, Some(Form::Find)));
         workspace.dismiss(window, cx);
         workspace.close(workspace.active, window, cx);

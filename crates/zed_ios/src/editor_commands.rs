@@ -23,7 +23,7 @@ unsafe extern "C" {
     #[cfg(target_env = "sim")]
     fn zed_check_editor_commands(view: &UIView, enabled: bool) -> bool;
     #[cfg(target_env = "sim")]
-    fn zed_editor_responder_ready(view: &UIView) -> bool;
+    fn zed_editor_responder_target(view: &UIView) -> u64;
     #[cfg(target_env = "sim")]
     fn zed_send_editor_command(view: &UIView, command: u8) -> bool;
 }
@@ -83,9 +83,9 @@ impl EditorCommands {
     }
 
     #[cfg(target_env = "sim")]
-    pub(super) fn responder_ready(&self) -> bool {
-        // SAFETY: Only inspect the retained view's children on the main thread.
-        unsafe { zed_editor_responder_ready(&self.0) }
+    pub(super) fn responder_ready(&self, editor_id: gpui::EntityId) -> bool {
+        // SAFETY: Read the responder and its registered editor on the main thread.
+        unsafe { zed_editor_responder_target(&self.0) == editor_id.as_u64() }
     }
 
     /// Dispatch synchronously outside GPUI updates, just like a hardware command.

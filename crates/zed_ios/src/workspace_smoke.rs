@@ -1330,7 +1330,7 @@ async fn editor_shortcuts(
         })?
         .context("Missing UIKit view")?;
     wait_for_storage(view, cx).await?;
-    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+    let editor_id = view.update_in(cx, |workspace, window, cx| -> Result<_> {
         let tab = workspace.tabs.first().context("Missing shortcut fixture")?;
         ensure!(tab.path == "keys.txt" && !tab.dirty);
         let editor = tab.editor.clone();
@@ -1357,11 +1357,11 @@ async fn editor_shortcuts(
             editor.replace_text_in_range(None, " !", window, cx);
         });
         window.request_virtual_keyboard();
-        Ok(())
+        Ok(editor.entity_id())
     })??;
-    // UIKit reconciles first responder eligibility after the editor paints.
+    // The text responder can still route commands to the previous tab until paint.
     for _ in 0..200 {
-        if commands.check_enabled(true).is_ok() && commands.responder_ready() {
+        if commands.check_enabled(true).is_ok() && commands.responder_ready(editor_id) {
             break;
         }
         cx.background_executor()
@@ -1369,14 +1369,15 @@ async fn editor_shortcuts(
             .await;
     }
     commands.check_enabled(true)?;
-    ensure!(commands.responder_ready(), "Missing text responder");
+    ensure!(
+        commands.responder_ready(editor_id),
+        "Missing text responder for {editor_id:?}"
+    );
     let check = |cx: &mut gpui::AsyncWindowContext, expected: &str, dirty: bool| {
         view.read_with(cx, |workspace, cx| -> Result<()> {
             let tab = workspace.tabs.first().context("Lost shortcut fixture")?;
-            ensure!(
-                tab.editor.read(cx).text(cx) == expected,
-                "Expected {expected:?}"
-            );
+            let actual = tab.editor.read(cx).text(cx);
+            ensure!(actual == expected, "Expected {expected:?}, got {actual:?}");
             ensure!(
                 tab.dirty == dirty,
                 "Expected dirty={dirty} for {expected:?}"
@@ -1440,7 +1441,7 @@ async fn editor_shortcuts(
         (Command::Redo, "🦀 Nice !\n", true),
     ] {
         commands.send(command)?;
-        check(cx, expected, dirty)?;
+        check(cx, expected, dirty).with_context(|| format!("After {command:?}"))?;
     }
     commands.send(Command::Save)?;
     wait_for_storage(view, cx).await?;
@@ -1462,12 +1463,18 @@ async fn editor_shortcuts(
     history.redo();
     check(cx, "🦀 Nice !\n", false)?;
     wait_for_history(&responder, true, false, cx).await?;
-    view.update_in(cx, |workspace, window, cx| {
+    let second_id = view.update_in(cx, |workspace, window, cx| -> Result<_> {
         workspace.open_document("history.txt".into(), String::new(), window, cx);
         workspace.edit("x", window, cx);
         window.request_virtual_keyboard();
-    })?;
+        let tab = workspace.tabs.get(1).context("Missing second tab")?;
+        Ok(tab.editor.entity_id())
+    })??;
     // The old manager can still be returned until the next paint.
+    ensure!(
+        !commands.responder_ready(second_id),
+        "Previous history reported ready for the new tab"
+    );
     history.undo();
     view.read_with(cx, |workspace, cx| -> Result<()> {
         let tab = workspace
@@ -1487,6 +1494,7 @@ async fn editor_shortcuts(
     }
     ensure!(!history.canUndo() && !history.canRedo());
     wait_for_history(&responder, true, false, cx).await?;
+    ensure!(commands.responder_ready(second_id));
     let second = responder.undoManager().context("Missing second history")?;
     second.undo();
     wait_for_history(&responder, false, true, cx).await?;

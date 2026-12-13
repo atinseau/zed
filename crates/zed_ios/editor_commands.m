@@ -168,17 +168,19 @@ bool zed_check_editor_commands(UIView *view, bool enabled) {
     return true;
 }
 
-bool zed_editor_responder_ready(UIView *view) {
+uint64_t zed_editor_responder_target(UIView *view) {
     // Exercise target lookup from GPUI's actual text responder, not a direct call
     // to the container, which would also work if it fell out of the chain.
     for (UIView *child in view.subviews) {
-        if (child.isFirstResponder && [child conformsToProtocol:@protocol(UIKeyInput)]) return true;
+        if (child.isFirstResponder && [child conformsToProtocol:@protocol(UIKeyInput)]) {
+            return editorController(view).editorHistory.editorID;
+        }
     }
-    return false;
+    return 0;
 }
 
 bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
-    if (!zed_editor_responder_ready(view) || !zed_check_editor_commands(view, true)) return false;
+    if (!zed_editor_responder_target(view) || !zed_check_editor_commands(view, true)) return false;
 
     SEL action = command == ZedSave ? @selector(zedSave:) :
         (command == ZedUndo ? @selector(zedUndo:) : @selector(zedRedo:));

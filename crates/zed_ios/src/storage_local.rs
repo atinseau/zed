@@ -498,6 +498,134 @@ impl Directory {
         Ok(super::entry_copy::preview(nodes))
     }
 
+    fn trash(&self, request: &super::TrashRequest) -> Result<Reply> {
+        use super::{TrashItem, TrashRequest};
+        use std::os::unix::fs::DirBuilderExt;
+        let (dev, ino) = self.identity()?;
+        let birth = self
+            .0
+            .metadata()?
+            .created()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base = super::data()
+            .join("Trash")
+            .join(format!("{dev}-{ino}-{birth}"));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)?;
+        let vault = Self::open(&base)?;
+        let read = |slot: &Self| -> Result<TrashItem> {
+            let mut data = Vec::new();
+            slot.document(c"record")?
+                .take(16385)
+                .read_to_end(&mut data)?;
+            ensure!(data.len() <= 16384, super::STALE_RENAME);
+            let record: TrashItem = serde_json::from_slice(&data)?;
+            record.validate()?;
+            Ok(record)
+        };
+        let item = match request {
+            TrashRequest::List => {
+                let mut items = Vec::new();
+                for entry in std::fs::read_dir(&base)? {
+                    let key = entry?.file_name().to_string_lossy().to_string();
+                    if Uuid::parse_str(&key).is_err() {
+                        continue;
+                    }
+                    let slot = vault.directory(&key)?;
+                    match slot.open_at(c"item", 0) {
+                        Err(e)
+                            if e.downcast_ref::<io::Error>()
+                                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                        {
+                            continue;
+                        }
+                        opened => {
+                            opened?;
+                        }
+                    }
+                    let record = read(&slot)?;
+                    ensure!(record.id == key, super::STALE_RENAME);
+                    items.push(record);
+                }
+                return Ok(Reply::Trash(items));
+            }
+            TrashRequest::Put(i) | TrashRequest::Restore(i) => i,
+        };
+        let output = if parent(&item.path).is_empty() {
+            Self(self.0.try_clone()?)
+        } else {
+            self.directory(parent(&item.path))?
+        };
+        ensure!(
+            format!("{:?}", output.identity()?) == item.parent,
+            super::STALE_RENAME
+        );
+        let key = CString::new(item.id.as_str())?;
+        let name = CString::new(leaf(&item.path))?;
+        let restore = matches!(request, TrashRequest::Restore(_));
+        if !restore {
+            check(unsafe { mkdirat(vault.0.as_raw_fd(), key.as_ptr(), 0o700) })?;
+        }
+        let slot = vault.directory(&item.id)?;
+        let (source, old, target, new): (&Self, &CStr, &Self, &CStr) = if restore {
+            ensure!(read(&slot)? == *item, super::STALE_RENAME);
+            output.directory(".")?.list()?.require_space()?;
+            (&slot, c"item", &output, &name)
+        } else {
+            let bytes = serde_json::to_vec(item)?;
+            ensure!(bytes.len() <= 16384, "Chemin trop long");
+            let mut record = slot.create(c"record")?;
+            record.write_all(&bytes)?;
+            record.sync_all()?;
+            (&output, &name, &slot, c"item")
+        };
+        super::coordinator::replace(&output.0, &name, || {
+            let file = if item.folder {
+                source.open_at(old, O_DIRECTORY)?
+            } else {
+                source.document(old)?
+            };
+            let m = file.metadata()?;
+            let actual = super::RenameSource {
+                path: item.path.clone(),
+                parent: DocumentParent::Local(output.identity()?),
+                folder: item.folder,
+                version: super::EntryVersion::Local((m.dev(), m.ino()), m.created()?),
+            };
+            ensure!(
+                TrashItem::from_source(&actual)?.entry == item.entry,
+                super::STALE_RENAME
+            );
+            if let Err(e) = check(unsafe {
+                renameatx_np(
+                    source.0.as_raw_fd(),
+                    old.as_ptr(),
+                    target.0.as_raw_fd(),
+                    new.as_ptr(),
+                    4,
+                )
+            }) {
+                ensure!(
+                    e.kind() != io::ErrorKind::AlreadyExists,
+                    "Ce nom existe déjà. Déplacez le fichier homonyme avant de restaurer."
+                );
+                return Err(e.into());
+            }
+            Ok(())
+        })?;
+        if restore {
+            // Only metadata is disposable. Never recursively remove a slot.
+            unsafe {
+                unlinkat(slot.0.as_raw_fd(), c"record".as_ptr(), 0);
+                unlinkat(vault.0.as_raw_fd(), key.as_ptr(), 0x80);
+            }
+        }
+        Ok(Reply::Trash(Vec::new()))
+    }
+
     pub(super) fn perform(
         &self,
         project: &LocalProject,
@@ -512,6 +640,9 @@ impl Directory {
             project.identity.get_or_init(|| identity) == &identity,
             "Le dossier local a changé. Rouvrez explicitement le projet."
         );
+        if let Operation::Trash(request) = operation {
+            return directory.trash(request);
+        }
         if let Operation::Search(plan) = operation {
             return futures::executor::block_on(plan.run(
                 async |path: &str| {
@@ -640,7 +771,7 @@ impl Directory {
                 }
             }
             Operation::ReadTabs { .. } => anyhow::bail!("Reprise SSH sur un projet local"),
-            Operation::Search(_) => anyhow::bail!("Recherche hors projet"),
+            Operation::Trash(_) | Operation::Search(_) => anyhow::bail!("Requête hors projet"),
             Operation::List => Ok(Reply::Entries(
                 directory.directory(leaf(path))?.list()?.finish(),
             )),

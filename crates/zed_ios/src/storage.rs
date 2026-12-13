@@ -646,8 +646,61 @@ impl EntryTarget {
 }
 pub const STALE_RENAME: &str = "L’entrée a changé. Actualisez le dossier puis recommencez.";
 pub const NAME_TAKEN: &str = "Ce nom est déjà utilisé dans le dossier";
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrashItem {
+    pub id: String,
+    pub path: String,
+    pub parent: String,
+    pub entry: String,
+    pub folder: bool,
+    pub timestamp: u64,
+}
+impl TrashItem {
+    pub fn from_source(source: &RenameSource) -> Result<Self> {
+        let (parent, entry) = match (&source.parent, &source.version) {
+            (DocumentParent::Local(id), EntryVersion::Local(identity, created)) => (
+                format!("{id:?}"),
+                format!(
+                    "{identity:?}-{}",
+                    created.duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+                ),
+            ),
+            (
+                DocumentParent::Mac(id),
+                EntryVersion::Sftp {
+                    entry: Some(entry), ..
+                },
+            ) => (id.clone(), entry.clone()),
+            _ => anyhow::bail!("Corbeille indisponible en SFTP simple. Utilisez Ce Mac."),
+        };
+        Ok(Self {
+            id: Uuid::new_v4().to_string(),
+            path: source.path.clone(),
+            parent,
+            entry,
+            folder: source.folder,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64,
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.path.is_empty() && Uuid::parse_str(&self.id)?.to_string() == self.id,
+            STALE_RENAME
+        );
+        validate(&self.path)
+    }
+}
+#[derive(Clone, Serialize)]
+pub enum TrashRequest {
+    List,
+    Put(TrashItem),
+    Restore(TrashItem),
+}
 #[derive(Clone)]
 pub enum Operation {
+    Trash(TrashRequest),
     InspectRename {
         folder: bool,
     },
@@ -680,6 +733,7 @@ pub struct RemoteDocument {
 }
 
 pub enum Reply {
+    Trash(Vec<TrashItem>),
     Inspected(Arc<RenameSource>),
     Transferred {
         preview: Option<String>,
@@ -740,6 +794,19 @@ pub fn perform(
         validate_text(text.as_bytes())?;
     }
     validate(relative_path)?;
+    if let Operation::Trash(request) = operation {
+        if let TrashRequest::Put(item) | TrashRequest::Restore(item) = request {
+            item.validate()?;
+            ensure!(item.path == relative_path, STALE_RENAME);
+        }
+        if let Project::Server(server) = project {
+            ensure!(
+                server.is_paired(),
+                "Corbeille indisponible en SFTP simple. Utilisez Ce Mac."
+            );
+            return paired_request(server, ssh::PairedRequest::Trash(request.clone()));
+        }
+    }
     if let Operation::TransferEntry { source, target } = operation {
         ensure!(source.path == relative_path, STALE_RENAME);
         target.validate(source)?;

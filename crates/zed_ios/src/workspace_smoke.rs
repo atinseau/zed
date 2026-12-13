@@ -8048,7 +8048,8 @@ async fn tree_stage(
     ensure!(recovery::previous()?.is_empty(), "Checkpoint left");
     view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))??;
     move_stage(view, id, local, cx).await?;
-    copy_stage(view, id, local, cx).await
+    copy_stage(view, id, local, cx).await?;
+    trash_stage(view, id, stage, cx).await
 }
 
 thread_local! {
@@ -8427,5 +8428,213 @@ async fn copy_stage(
     cx.background_executor()
         .timer(Duration::from_millis(400))
         .await;
+    Ok(())
+}
+
+thread_local! {
+    static TRASH_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static TRASH_CANCEL: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+}
+pub(super) fn locate_trash(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| {
+        TRASH_CANCEL.set(b.first().map(|p| p.center()));
+        TRASH_POINT.set(b.get(1).map(|p| p.center()));
+    })
+}
+async fn trash_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    stage: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    let select = |w: &mut Workspace,
+                  name: &str,
+                  window: &mut Window,
+                  cx: &mut Context<Workspace>|
+     -> Result<()> {
+        w.panel = Panel::Files;
+        w.sidebar = true;
+        w.compact_panel = true;
+        let i = w
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| format!("Missing {name} {}", w.notice))?;
+        w.select_entry(i, false, window, cx);
+        Ok(())
+    };
+    let prompt = |w: &Workspace, name: &str| -> Result<()> {
+        ensure!(
+            matches!(&w.form,Some(Form::Trash(storage::TrashRequest::Put(i),_)) if i.path==format!("src.v1-other/{name}")),
+            "Trash prompt {name} · {}",
+            w.notice
+        );
+        Ok(())
+    };
+    view.update_in(cx, |w, window, cx| select(w, "src.next copy", window, cx))??;
+    TRASH_POINT.set(None);
+    TRASH_CANCEL.set(None);
+    picker_keystroke(view, "cmd-backspace", cx).await?;
+    wait_for_storage(view, cx).await?;
+    if stage == "tree-sftp" {
+        return view.read_with(cx, |w, _| {
+            ensure!(
+                w.error && w.notice.contains("SFTP simple") && w.form.is_none(),
+                "SFTP {}",
+                w.notice
+            );
+            Ok(())
+        })?;
+    }
+    view.read_with(cx, |w, _| prompt(w, "src.next copy"))??;
+    tap_control(view, &TRASH_CANCEL, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(w.form.is_none(), "Cancel");
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-z", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        prompt(w, "archive/ok.txt")?;
+        w.apply(window, cx)
+    })??;
+    wait_for_storage(view, cx).await?;
+    for action in ["gone", "retry"] {
+        view.read_with(cx, |w, _| -> Result<()> {
+            if action == "gone" {
+                ensure!(!w.error, "Trash {}", w.notice)
+            } else {
+                ensure!(
+                    w.error && w.notice.contains("existe déjà"),
+                    "Expected conflict {}",
+                    w.notice
+                )
+            }
+            Ok(())
+        })??;
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-{action}-{id}.ok")),
+            b"ready",
+        )?;
+        let ready = storage::data().join(format!("qa-tree-{action}-ready-{id}.ok"));
+        for _ in 0..200 {
+            if ready.exists() {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+        ensure!(ready.exists(), "Conflict fixture {action}");
+        picker_keystroke(view, "cmd-shift-z", cx).await?;
+        wait_for_storage(view, cx).await?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.error, "Restore {}", w.notice);
+        select(w, "src.next copy", window, cx)
+    })??;
+    TRASH_POINT.set(None);
+    TRASH_CANCEL.set(None);
+    picker_keystroke(view, "cmd-backspace", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| prompt(w, "src.next copy"))??;
+    if stage == "tree-local" {
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-trash-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1850))
+            .await;
+    }
+    tap_control(view, &TRASH_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            !w.entries.iter().any(|e| e.name == "src.next copy"),
+            "Folder trash · dialog {} · {}",
+            w.form.is_some(),
+            w.notice
+        );
+        w.entry_history = Default::default();
+        w.list_trash(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let Some(Form::TrashList(items)) = &w.form else {
+            anyhow::bail!("Trash list {}", w.notice)
+        };
+        ensure!(items.len() == 1 && items[0].folder, "Expected one folder");
+        w.restore_item(items[0].clone(), None, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    for (name, form) in [("new-folder", Form::Folder), ("[été] test.md", Form::File)] {
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(
+                !w.error && w.entries.iter().any(|e| e.name == "src.next copy"),
+                "Folder restore {}",
+                w.notice
+            );
+            w.present(form, window, cx);
+            w.input.update(cx, |e, cx| e.set_text(name, window, cx));
+            w.apply(window, cx)
+        })??;
+        wait_for_storage(view, cx).await?;
+        if name.ends_with("md") {
+            view.update_in(cx, |w, window, cx| -> Result<()> {
+                ensure!(w.tabs.len() == 6, "New {}", w.notice);
+                w.tabs[w.active].editor.update(cx, |e, cx| {
+                    e.replace_text_in_range(None, "brouillon", window, cx)
+                });
+                select(w, name, window, cx)
+            })??;
+            picker_keystroke(view, "cmd-z", cx).await?;
+            view.update_in(cx, |w, window, cx| -> Result<()> {
+                prompt(w, name)?;
+                ensure!(
+                    w.apply(window, cx).is_err() && !w.busy && w.tabs[w.active].dirty,
+                    "Unprotected draft"
+                );
+                Ok(())
+            })??;
+            picker_keystroke(view, "escape", cx).await?;
+            view.update_in(cx, |w, window, cx| -> Result<()> {
+                ensure!(
+                    w.form.is_none() && w.tabs[w.active].editor.read(cx).text(cx) == "brouillon",
+                    "Draft after cancel"
+                );
+                w.save(window, cx);
+                Ok(())
+            })??;
+            wait_for_storage(view, cx).await?;
+        }
+        view.update_in(cx, |w, window, cx| select(w, name, window, cx))??;
+        picker_keystroke(view, "cmd-z", cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            prompt(w, name)?;
+            w.apply(window, cx)
+        })??;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                !w.error && w.tabs.len() == 5 && !w.entries.iter().any(|e| e.name == name),
+                "Undo {name} {}",
+                w.notice
+            );
+            Ok(())
+        })??;
+        picker_keystroke(view, "cmd-shift-z", cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                !w.error && w.entries.iter().any(|e| e.name == name),
+                "Redo {name} {}",
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
     Ok(())
 }

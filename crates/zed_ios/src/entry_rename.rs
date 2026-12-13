@@ -9,6 +9,7 @@ actions!(
     project_panel,
     [
         Rename,
+        Trash,
         Cut,
         Copy,
         Paste,
@@ -29,6 +30,7 @@ actions!(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intent {
     Rename,
+    Trash,
     Cut,
     Copy,
 }
@@ -38,9 +40,14 @@ pub(super) enum Direction {
     Redo,
 }
 #[derive(Clone)]
-struct Step {
-    source: Arc<RenameSource>,
-    target: EntryTarget,
+pub(super) enum Step {
+    Move {
+        source: Arc<RenameSource>,
+        target: EntryTarget,
+    },
+    Trash(storage::TrashItem),
+    Restore(storage::TrashItem),
+    Unavailable,
 }
 #[derive(Default)]
 pub(super) struct History {
@@ -64,11 +71,12 @@ impl History {
     pub(super) fn refresh_parent(&mut self, update: storage::ParentUpdate) {
         let Some(after) = update.after else { return };
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            if step.source.folder
-                && step.source.path == update.relative
-                && step.source.version == update.before
+            if let Step::Move { source, .. } = step
+                && source.folder
+                && source.path == update.relative
+                && source.version == update.before
             {
-                Arc::make_mut(&mut step.source).version = after.clone();
+                Arc::make_mut(source).version = after.clone();
             }
         }
     }
@@ -84,10 +92,37 @@ impl History {
             Direction::Undo => "Annuler",
             Direction::Redo => "Rétablir",
         };
-        Some(format!(
-            "{verb} · {} → {}",
-            step.source.path, step.target.path
-        ))
+        let title = match step {
+            Step::Move { source, target } => format!("{} → {}", source.path, target.path),
+            Step::Trash(item) => format!("Corbeille · {}", item.path),
+            Step::Restore(item) => format!("Restaurer · {}", item.path),
+            Step::Unavailable => "Corbeille indisponible".to_string(),
+        };
+        Some(format!("{verb} · {title}"))
+    }
+    pub(super) fn remove_receipt(&mut self, id: &str) {
+        self.undo
+            .retain(|step| !matches!(step,Step::Restore(i) if i.id==id));
+    }
+    pub(super) fn created(&mut self, item: Option<storage::TrashItem>) {
+        self.advance(item.map(Step::Trash).unwrap_or(Step::Unavailable), None);
+    }
+    pub(super) fn tracks_creation(&self, path: &str) -> bool {
+        self.undo
+            .iter()
+            .any(|s| matches!(s,Step::Trash(i) if i.path==path))
+    }
+    pub(super) fn saved_entry(&mut self, item: storage::TrashItem) {
+        for step in self.undo.iter_mut().rev() {
+            if let Step::Trash(old) = step
+                && old.path == item.path
+                && old.parent == item.parent
+                && !old.folder
+            {
+                *old = item;
+                break;
+            }
+        }
     }
     // Only advance after the filesystem has accepted the operation.
     fn commit(
@@ -97,7 +132,7 @@ impl History {
         destination: &DocumentParent,
         replay: Option<Direction>,
     ) {
-        let inverse = Step {
+        let inverse = Step::Move {
             source: Arc::new(RenameSource {
                 path: new.to_owned(),
                 parent: destination.clone(),
@@ -112,7 +147,9 @@ impl History {
         };
         if let Some((kind, clip)) = &mut self.clipboard {
             if **clip == *source {
-                *clip = inverse.source.clone();
+                if let Step::Move { source, .. } = &inverse {
+                    *clip = source.clone();
+                }
                 *kind = Intent::Copy;
             } else {
                 Change {
@@ -122,6 +159,9 @@ impl History {
                 .rebase(&mut Arc::make_mut(clip).path);
             }
         }
+        self.advance(inverse, replay);
+    }
+    pub(super) fn advance(&mut self, inverse: Step, replay: Option<Direction>) {
         match replay {
             Some(Direction::Undo) => {
                 self.undo.pop_back();
@@ -144,8 +184,14 @@ pub(super) struct Change<'a> {
     old: &'a str,
     new: &'a str,
 }
-impl Change<'_> {
-    fn under(path: &str, root: &str) -> bool {
+impl<'a> Change<'a> {
+    pub(super) fn removed(path: &'a str) -> Self {
+        Self {
+            old: path,
+            new: path,
+        }
+    }
+    pub(super) fn under(path: &str, root: &str) -> bool {
         path == root || path.strip_prefix(root).is_some_and(|s| s.starts_with('/'))
     }
     pub(super) fn rebase(&self, path: &mut String) -> bool {
@@ -287,7 +333,7 @@ impl Workspace {
             _ => {}
         }
     }
-    fn can_rename_entry(&self) -> Result<()> {
+    pub(super) fn can_rename_entry(&self) -> Result<()> {
         ensure!(
             !self.busy && !self.html_format_pending(),
             "Opération en cours"
@@ -296,7 +342,7 @@ impl Workspace {
             self.tabs
                 .iter()
                 .all(|t| t.thread.pending.is_none() && t.thread.proposal.is_none()),
-            "Terminez la demande ou la revue de l’agent avant le renommage"
+            "Terminez la demande ou la revue de l’agent avant de modifier les fichiers"
         );
         Ok(())
     }
@@ -347,6 +393,17 @@ impl Workspace {
             && tab.parent != source.parent
         {
             return self.message(storage::STALE_RENAME, true, cx);
+        }
+        if intent == Intent::Trash {
+            match storage::TrashItem::from_source(&source) {
+                Ok(item) => self.present(
+                    Form::Trash(storage::TrashRequest::Put(item), None),
+                    window,
+                    cx,
+                ),
+                Err(e) => self.message(e.to_string(), true, cx),
+            }
+            return;
         }
         if intent != Intent::Rename {
             self.entry_history.clipboard = Some((intent, source));
@@ -490,8 +547,29 @@ impl Workspace {
         let Some(project) = self.project.clone() else {
             return;
         };
-        let Some(Step { source, target }) = self.entry_history.next(direction).cloned() else {
-            return;
+        if let Err(e) = self.can_rename_entry() {
+            return self.message(e.to_string(), true, cx);
+        }
+        let (source, target) = match self.entry_history.next(direction).cloned() {
+            None => return,
+            Some(Step::Move { source, target }) => (source, target),
+            Some(Step::Trash(item)) => {
+                return self.present(
+                    Form::Trash(storage::TrashRequest::Put(item), Some(direction)),
+                    window,
+                    cx,
+                );
+            }
+            Some(Step::Restore(item)) => {
+                return self.restore_item(item, Some(direction), window, cx);
+            }
+            Some(Step::Unavailable) => {
+                return self.message(
+                    "Corbeille indisponible. Utilisez un projet local ou Ce Mac.",
+                    true,
+                    cx,
+                );
+            }
         };
         if let Err(e) = self
             .can_rename_entry()
@@ -524,7 +602,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.entry_history.redo.clear();
         self.git_report = None;
         self.git_error.clear();
         self.project_find = Default::default();

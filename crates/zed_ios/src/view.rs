@@ -176,6 +176,7 @@ impl Workspace {
                 Form::Branch => "Nouvelle branche".into(),
                 Form::ThreadFilter(_) => "Chercher dans les conversations".into(),
                 Form::ThreadName(..) => "Renommer la conversation".into(),
+                Form::Trash(..) | Form::TrashList(_) => "Corbeille".into(),
                 Form::ThreadDelete(..) => "Supprimer la conversation ?".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
@@ -913,6 +914,9 @@ impl Workspace {
                     .on_action(cx.listener(|w, _: &entry_rename::Paste, window, cx| {
                         w.paste_entry(true, window, cx)
                     }))
+                    .on_action(cx.listener(|w, _: &entry_rename::Trash, window, cx| {
+                        w.inspect_entry(entry_rename::Intent::Trash, window, cx)
+                    }))
                     .on_action(cx.listener(|w, _: &entry_rename::Undo, window, cx| {
                         w.replay_entry(entry_rename::Direction::Undo, window, cx)
                     }))
@@ -984,6 +988,16 @@ impl Workspace {
                         MUTED,
                         |workspace, window, cx| workspace.present(Form::Folder, window, cx),
                     ));
+                if !matches!(&self.project,Some(Project::Server(r)) if !r.is_paired()) {
+                    header = header.child(button(
+                        cx,
+                        "trash-list",
+                        "trash",
+                        "",
+                        MUTED,
+                        |w, window, cx| w.list_trash(window, cx),
+                    ));
+                }
                 if let Some(source) = self.entry_history.clipboard() {
                     let paste = row()
                         .h(px(44.))
@@ -1202,6 +1216,20 @@ impl Workspace {
                                 ),
                             );
                         }
+                        let trash = row().bg(rgb(TITLE)).px_2().child(
+                            button(
+                                cx,
+                                "tree-trash",
+                                "trash",
+                                "Mettre à la corbeille",
+                                0xffb3ae,
+                                |w, window, cx| {
+                                    w.inspect_entry(entry_rename::Intent::Trash, window, cx)
+                                },
+                            )
+                            .h(px(44.)),
+                        );
+                        line = line.child(trash);
                         line = self.entry_history_controls(line, cx);
                     }
                     list = list.child(line);
@@ -2203,6 +2231,113 @@ impl Workspace {
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
+            Form::Trash(..) | Form::TrashList(_) => {
+                let mut dialog = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .bg(rgb(PANEL))
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(SELECT))
+                    .shadow_lg()
+                    .track_focus(&self.trash_focus);
+                let mut controls = row().flex_wrap().gap_2().child(
+                    button(cx, "cancel-trash", "", "Annuler", TEXT, |w, window, cx| {
+                        w.dismiss(window, cx)
+                    })
+                    .h(px(44.)),
+                );
+                match form {
+                    Form::TrashList(items) => {
+                        let scope = if matches!(self.project, Some(Project::Server(_))) {
+                            "Ce Mac"
+                        } else {
+                            "iPhone"
+                        };
+                        dialog = dialog.child(format!("Corbeille · {scope} · {}", items.len()));
+                        if items.is_empty() {
+                            dialog = dialog.child("Aucun élément pour ce projet.")
+                        }
+                        for (index, item) in items.iter().enumerate() {
+                            let item = item.clone();
+                            let time =
+                                chrono::DateTime::from_timestamp_millis(item.timestamp as i64)
+                                    .map(|t| {
+                                        t.with_timezone(&chrono::Local)
+                                            .format("%d/%m/%Y · %H:%M:%S")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_default();
+                            dialog = dialog.child(
+                                div()
+                                    .id(("restore-trash", index))
+                                    .min_h(px(44.))
+                                    .p_2()
+                                    .bg(rgb(TITLE))
+                                    .text_color(rgb(BLUE))
+                                    .whitespace_normal()
+                                    .child(
+                                        div().text_size(px(12.)).text_color(rgb(MUTED)).child(time),
+                                    )
+                                    .child(format!("Restaurer · {}", item.path))
+                                    .on_click(cx.listener(move |w, _, window, cx| {
+                                        w.restore_item(item.clone(), None, window, cx)
+                                    })),
+                            );
+                        }
+                    }
+                    Form::Trash(storage::TrashRequest::Put(item), _) => {
+                        let kind = if item.folder {
+                            "le dossier"
+                        } else {
+                            "le fichier"
+                        };
+                        dialog = dialog.child(
+                            div()
+                                .whitespace_normal()
+                                .child(format!("Mettre {kind} « {} » à la corbeille ?", item.path)),
+                        );
+                        if let Some(reason) = self.trash_blocker(item, cx) {
+                            dialog = dialog.child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_color(rgb(0xffcc88))
+                                    .child(reason),
+                            );
+                        } else {
+                            let scope = if matches!(self.project, Some(Project::Server(_))) {
+                                "du Mac"
+                            } else {
+                                "de l’iPhone"
+                            };
+                            dialog = dialog.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .whitespace_normal()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("Récupérable dans la corbeille Zed {scope}.")),
+                            );
+                            controls = controls.child(
+                                button(
+                                    cx,
+                                    "confirm-trash",
+                                    "trash",
+                                    "Corbeille",
+                                    0xffb3ae,
+                                    |w, window, cx| w.submit(window, cx),
+                                )
+                                .h(px(44.)),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                #[cfg(target_env = "sim")]
+                let controls = workspace_smoke::locate_trash(controls);
+                return div().child(dialog.child(controls));
+            }
             Form::Close(_, path, _) => {
                 return prompt
                     .rounded_lg()
@@ -2536,11 +2671,15 @@ impl Render for Workspace {
                 .pb(safe.bottom.max(keyboard));
         }
         let wide = self.wide_layout(window);
-        let closing = matches!(self.form, Some(Form::Close(..)));
+        let closing = matches!(
+            self.form,
+            Some(Form::Close(..) | Form::Trash(..) | Form::TrashList(_))
+        );
         let show_panel = if wide {
             self.sidebar
         } else {
-            !closing && (self.compact_panel || self.tabs.is_empty())
+            !matches!(self.form, Some(Form::Close(..)))
+                && (self.compact_panel || self.tabs.is_empty())
         };
         let rail = (safe.left.max(safe.right) >= px(70.)) && height >= px(530.);
         let top_nav = !rail && safe.top >= px(64.) && width >= px(535.);
@@ -3370,6 +3509,13 @@ impl Render for Workspace {
             }))
             .capture_key_down(
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(workspace.form, Some(Form::Trash(..) | Form::TrashList(_))) {
+                        if event.keystroke.key == "escape" {
+                            workspace.dismiss(window, cx)
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.key == "escape"
                         && event.keystroke.modifiers == gpui::Modifiers::default()
                         && workspace.form.is_none()
@@ -3461,6 +3607,10 @@ impl Render for Workspace {
                         .flex_col()
                         .items_center()
                         .justify_end()
+                        .when(
+                            matches!(form, Form::Trash(..) | Form::TrashList(_)),
+                            |overlay| overlay.bg(gpui::rgba(0x00000066)),
+                        )
                         .pb(safe.bottom.max(keyboard) + px(8.))
                         .pl(safe.left)
                         .pr(safe.right)

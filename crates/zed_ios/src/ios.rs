@@ -76,6 +76,8 @@ mod smoke;
 mod snippets;
 #[path = "symbols.rs"]
 mod symbols;
+#[path = "trash.rs"]
+mod trash;
 use semantic::{Method, diagnostics, rename};
 #[path = "view.rs"]
 mod view;
@@ -219,6 +221,8 @@ enum Form {
     Branch,
     ThreadFilter(String),
     ThreadName(String, String),
+    Trash(storage::TrashRequest, Option<entry_rename::Direction>),
+    TrashList(std::sync::Arc<[storage::TrashItem]>),
     ThreadDelete(String, String),
     Prompt(bool),
     Provider,
@@ -386,6 +390,7 @@ struct Workspace {
     tabs: Vec<Document>,
     closed: VecDeque<tab_session::Closed>,
     alternate: Option<gpui::EntityId>,
+    trash_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
     tree_selection: Option<String>,
     tree_menu: bool,
@@ -461,6 +466,7 @@ impl Workspace {
             tabs: vec![],
             closed: VecDeque::new(),
             alternate: None,
+            trash_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
             tree_selection: None,
             tree_menu: false,
@@ -587,7 +593,7 @@ impl Workspace {
             Form::Branch => "Nom de la nouvelle branche",
             Form::ThreadName(..) => "Titre de la conversation",
             Form::ThreadFilter(_) => "Titre, chemin ou contenu",
-            Form::ThreadDelete(..) => "",
+            Form::Trash(..) | Form::TrashList(_) | Form::ThreadDelete(..) => "",
             Form::Prompt(false) => "Question sur le fichier actif",
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
@@ -641,10 +647,18 @@ impl Workspace {
         self.input_events = None;
         if matches!(
             form,
-            Form::Trust(..) | Form::Close(..) | Form::ThreadDelete(..)
+            Form::Trust(..)
+                | Form::Close(..)
+                | Form::Trash(..)
+                | Form::TrashList(_)
+                | Form::ThreadDelete(..)
         ) {
             // UIKit can still deliver edits to the last painted handler until focus changes.
-            window.blur(cx);
+            if matches!(form, Form::Trash(..) | Form::TrashList(_)) {
+                window.focus(&self.trash_focus, cx)
+            } else {
+                window.blur(cx)
+            }
             window.dismiss_virtual_keyboard();
         } else {
             self.input_events = Some(cx.subscribe_in(
@@ -744,7 +758,13 @@ impl Workspace {
         let focus_tree = self.panel == Panel::Files
             && matches!(
                 self.form,
-                Some(Form::RenameEntry(_) | Form::File | Form::Folder)
+                Some(
+                    Form::Trash(..)
+                        | Form::TrashList(_)
+                        | Form::RenameEntry(_)
+                        | Form::File
+                        | Form::Folder
+                )
             )
             && if self.wide_layout(window) {
                 self.sidebar
@@ -768,7 +788,12 @@ impl Workspace {
         }
         if matches!(
             self.form,
-            Some(Form::GitTransfer(SyncMode::Push, ..) | Form::ThreadDelete(..))
+            Some(
+                Form::GitTransfer(SyncMode::Push, ..)
+                    | Form::Trash(..)
+                    | Form::TrashList(_)
+                    | Form::ThreadDelete(..)
+            )
         ) {
             window.dismiss_virtual_keyboard();
             return;
@@ -941,6 +966,10 @@ impl Workspace {
                 self.change_thread(&id, thread_history::Edit::Rename(text), cx)?;
                 self.dismiss(window, cx);
             }
+            Form::Trash(request, direction) => {
+                self.confirm_trash(request, direction, window, cx)?
+            }
+            Form::TrashList(_) => {}
             Form::ThreadDelete(id, _) => {
                 self.change_thread(&id, thread_history::Edit::Remove, cx)?;
                 self.dismiss(window, cx);
@@ -1222,6 +1251,8 @@ impl Workspace {
             cx,
         );
         let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
+        let refresh_identity = matches!(operation, Operation::Save { .. })
+            && self.entry_history.tracks_creation(&path);
         let request = (project.clone(), path.clone(), operation.clone());
         let job = cx.background_spawn(async move {
             let pin = match (&request.0, settings) {
@@ -1232,6 +1263,33 @@ impl Workspace {
             if matches!(response, Ok(Reply::Document(..) | Reply::Created(_))) {
                 prepare_document(&request.1, &request.2);
             }
+            let change = match (&response, &request.2) {
+                (Ok(Reply::Created(_)), op) => {
+                    Some((&request.1, matches!(op, Operation::NewFolder)))
+                }
+                (
+                    Ok(Reply::Transferred { path, .. }),
+                    Operation::TransferEntry { source, target },
+                ) if target.duplicate => Some((path, source.folder)),
+                (Ok(Reply::Saved), _) if refresh_identity => Some((&request.1, false)),
+                _ => None,
+            };
+            let identity = change.and_then(|(path, folder)| {
+                if matches!(&request.0,Project::Server(r) if !r.is_paired()) {
+                    return None;
+                }
+                match storage::perform(
+                    &request.0,
+                    path,
+                    &Operation::InspectRename { folder },
+                    pin.clone(),
+                )
+                .ok()?
+                {
+                    Reply::Inspected(source) => storage::TrashItem::from_source(&source).ok(),
+                    _ => None,
+                }
+            });
             // A rescue copy may exceed the directory limit even with fewer visible rows.
             let listing = if matches!(response, Ok(Reply::Created(_)))
                 && matches!(request.2, Operation::Copy(_))
@@ -1240,10 +1298,10 @@ impl Workspace {
             } else {
                 None
             };
-            (response, listing)
+            (response, listing, identity)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (response, listing) = job.await;
+            let (response, listing, identity) = job.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.notice.clear();
@@ -1251,6 +1309,17 @@ impl Workspace {
                     Ok(Reply::Trust(key)) => {
                         if let Project::Server(remote) = project {
                             this.present(Form::Trust(remote, key), window, cx);
+                        }
+                    }
+                    Ok(Reply::Trash(records)) => {
+                        if let Operation::Trash(request) = operation {
+                            let direction =
+                                if let Some(Completion::ReplayEntry(direction)) = completion {
+                                    Some(direction)
+                                } else {
+                                    None
+                                };
+                            this.trash_reply(request, records, direction, window, cx)
                         }
                     }
                     Ok(Reply::Inspected(source)) => this.rename_prompt(
@@ -1279,6 +1348,7 @@ impl Workspace {
                                 this.entry_history.refresh_parent(update);
                             }
                             if target.duplicate {
+                                this.entry_history.created(identity);
                                 let active = this.panel == Panel::Files && this.form.is_none();
                                 if active
                                     && !this.settings.disable_open_on_paste
@@ -1397,6 +1467,7 @@ impl Workspace {
                         }
                     }
                     Ok(Reply::Created(parent)) => {
+                        this.entry_history.created(identity);
                         let warning = match listing {
                             Some(Ok(entries)) => {
                                 this.entries = entries;
@@ -1418,12 +1489,17 @@ impl Workspace {
                         Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
+                        if let Some(item) = identity {
+                            this.entry_history.saved_entry(item)
+                        }
                         if let Operation::Save { text, .. } = operation
                             && let Some(Completion::Save(saving)) = completion
                         {
                             this.saved(saving, text, window, cx);
                         }
                     }
+                    Err(error) if matches!(project,Project::Server(_)) && matches!(operation,Operation::Trash(storage::TrashRequest::Put(_)|storage::TrashRequest::Restore(_))) =>
+                        this.message(format!("{error:#} · Vérifiez le dossier et la corbeille du Mac avant de réessayer."),true,cx),
                     Err(error) => this.message(format!("{error:#}"), true, cx),
                 }
                 cx.notify();
@@ -2632,6 +2708,7 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("cmd-c", entry_rename::Copy, Some("ProjectPanel")),
                     KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
                     KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),
+                    KeyBinding::new("cmd-backspace", entry_rename::Trash, Some("ProjectPanel")),
                     KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),
                     KeyBinding::new("cmd-shift-z", entry_rename::Redo, Some("ProjectPanel")),
                     KeyBinding::new("f2", entry_rename::Rename, Some("ProjectPanel")),

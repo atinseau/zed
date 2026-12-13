@@ -185,6 +185,7 @@ async fn create(
 }
 
 pub enum PairedRequest {
+    Trash(storage::TrashRequest),
     Git(crate::source_control::Request),
     Navigation(crate::ios::semantic::Request),
 }
@@ -245,6 +246,7 @@ async fn request(
         );
         let channel = ssh.channel_open_session().await?;
         let subsystem = match &service {
+            Some(PairedRequest::Trash(_)) => "zed-trash",
             Some(PairedRequest::Git(_)) => "zed-git",
             Some(PairedRequest::Navigation(_)) => "zed-navigation",
             None => "sftp",
@@ -256,6 +258,7 @@ async fn request(
     .context("Délai SSH dépassé")??;
     let result = if let Some(request) = service {
         let (data, limit, service_name) = match &request {
+            PairedRequest::Trash(q) => (serde_json::to_vec(q)?, 16384, "Corbeille"),
             PairedRequest::Git(q) => (serde_json::to_vec(q)?, 16384, "Git"),
             PairedRequest::Navigation(q) => (serde_json::to_vec(q)?, 4 * 1024 * 1024, "Navigation"),
         };
@@ -275,6 +278,9 @@ async fn request(
             let mut data = vec![0; size];
             stream.read_exact(&mut data).await?;
             let result = match request {
+                PairedRequest::Trash(_) => {
+                    serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Trash)
+                }
                 PairedRequest::Git(_) => {
                     serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Git)
                 }
@@ -1160,6 +1166,7 @@ async fn transfer(
         | Operation::TransferEntry { .. } => {
             bail!("Opération de dossier non valide")
         }
+        Operation::Trash(_) => bail!("Profil Ce Mac requis"),
         Operation::Read | Operation::ReadTabs { .. } => unreachable!("reads handled before writes"),
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let original = if let Operation::Save { base, .. } = operation {

@@ -1,6 +1,6 @@
 import {CompletionItemKind, getLanguageService, ScannerState, TokenType} from 'vscode-html-languageservice'
 import {TextDocument} from 'vscode-languageserver-textdocument'
-import {html as htmlSyntax, parseFragment} from 'parse5'
+import {html as htmlSyntax, Parser, parseFragment} from 'parse5'
 
 const service=getLanguageService()
 const optional=new Set("html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th".split(" "))
@@ -151,6 +151,29 @@ function maskLiteralContent(text, onParseError) {
     return masked ? masked.join("") : text
 }
 
+// Compare tokens before tree construction can merge or discard tags. For
+// example, a slash next to an unquoted value belongs to the value in HTML.
+class FormatParser extends Parser {
+    markup = []
+
+    onStartTag(token) {
+        this.markup.push(token.tagName, token.selfClosing, token.attrs.length)
+        for (const {name, value} of token.attrs) this.markup.push(name, value)
+        super.onStartTag(token)
+    }
+
+    onEndTag(token) {
+        this.markup.push("/" + token.tagName)
+        super.onEndTag(token)
+    }
+}
+
+function markupTokens(text) {
+    const parser = new FormatParser()
+    parser.tokenizer.write(text, true)
+    return parser.markup
+}
+
 function run({op,text,cursor}){
     if (!withinStructureBudget(text)) {
         return {error: op === "format" ? "Document trop complexe à formater" : "Document trop complexe à analyser"}
@@ -165,7 +188,13 @@ function run({op,text,cursor}){
                 tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
                 contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
             }))
-            return fits(formatted, maxBytes) ? {formatted} : {error: "Résultat supérieur à 2 Mio"}
+            if (!fits(formatted, maxBytes)) return {error: "Résultat supérieur à 2 Mio"}
+            const before = markupTokens(text)
+            const after = markupTokens(formatted)
+            if (before.length !== after.length || before.some((value, index) => value !== after[index])) {
+                return {error: "Le formatage modifierait les balises ou leurs attributs. Vérifiez les guillemets."}
+            }
+            return {formatted}
         } catch (error) {
             if (error instanceof RangeError) return {error: error.message}
             throw error

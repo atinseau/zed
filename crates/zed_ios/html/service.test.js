@@ -188,6 +188,24 @@ test("preserve deeply nested embedded CSS without running the CSS formatter", ()
     assert.match(request("format", "<style>a{color:red}</style>").formatted, /color: red/)
 })
 
+test("refuse formatting that turns an unquoted attribute's final slash into a tag delimiter", () => {
+    for (const source of [
+        "<input value=kg/>",
+        "<img src=/photos/>",
+        "<html lang=en/><body></body></html>",
+        "<template><img src=photos//></template>",
+    ]) {
+        const result = request("format", source)
+        assert.equal(result.formatted, undefined, source)
+        assert.match(result.error, /attribut/, source)
+    }
+    for (const source of ['<input value="kg/"/>', "<img src='/photos/'/>", "<img src=/photos/ />"]) {
+        const {formatted} = request("format", source)
+        assert.equal(formatted, source.replace(/ *\/>$/, " />"))
+    }
+    assert.equal(request("format", "<img src=/>").formatted, "<img src= />")
+})
+
 test("format keeps the BOM and significant leading Unicode whitespace", () => {
     for (const [prefix, body] of [
         ["\uFEFF", "<!doctype html><p>café</p>"],

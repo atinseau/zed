@@ -1108,12 +1108,7 @@ async fn editor_shortcuts(
         let tab = workspace.tabs.first().context("Missing shortcut fixture")?;
         ensure!(tab.path == "keys.txt" && !tab.dirty);
         let editor = tab.editor.clone();
-        let remote = Remote::parse("test@example.invalid")?;
-        for form in [
-            Form::Find,
-            Form::Trust(remote, "key".into()),
-            Form::Close(editor.clone(), tab.path.clone()),
-        ] {
+        for form in [Form::Find, Form::Close(editor.clone(), tab.path.clone())] {
             workspace.present(form, window, cx);
             workspace.focus(window, cx);
             ensure!(!workspace.accepts_editor_commands(window, cx));
@@ -1160,6 +1155,45 @@ async fn editor_shortcuts(
         })?
     };
     check(cx, "🦀 Nice !\n", true)?;
+    let responder = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        use objc2::runtime::NSObjectProtocol;
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let handle = HasWindowHandle::window_handle(window)
+            .ok()
+            .context("Missing window handle")?;
+        let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+            anyhow::bail!("Missing UIKit window")
+        };
+        // SAFETY: GPUI lends its UIView on the main thread. Retain the text responder
+        // so we can deliver a queued edit outside the GPUI update, before repaint.
+        let root = unsafe { handle.ui_view.cast::<objc2_ui_kit::UIView>().as_ref() };
+        let responder = root
+            .subviews()
+            .to_vec()
+            .into_iter()
+            .find(|child| {
+                child.isFirstResponder() && child.respondsToSelector(objc2::sel!(deleteBackward))
+            })
+            .context("Missing UIKit text responder")?;
+        let remote = Remote::parse("test@example.invalid")?;
+        workspace.present(Form::Trust(remote, "key".into()), window, cx);
+        workspace.focus(window, cx);
+        ensure!(!workspace.accepts_editor_commands(window, cx));
+        Ok(responder)
+    })??;
+    // SAFETY: The first responder above implements UIKeyInput's void deleteBackward.
+    unsafe {
+        let _: () = objc2::msg_send![&*responder, deleteBackward];
+    }
+    check(cx, "🦀 Nice !\n", true)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(window.focused(cx).is_none());
+        workspace.dismiss(window, cx);
+        ensure!(workspace.accepts_editor_commands(window, cx));
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
     // Send before the next paint to exercise the live guard on stale registration.
     view.update_in(cx, |workspace, _, _| workspace.file_menu_open = true)?;
     commands.send(Command::Undo)?;

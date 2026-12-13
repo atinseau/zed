@@ -330,6 +330,9 @@ impl Workspace {
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
+        if matches!(self.form, Some(Form::Trust(..) | Form::Close(..))) {
+            return;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             window.focus(&tab.editor.focus_handle(cx), cx);
         }
@@ -397,7 +400,11 @@ impl Workspace {
                 })
             };
         self.input_events = None;
-        if !matches!(form, Form::Trust(..) | Form::Close(..)) {
+        if matches!(form, Form::Trust(..) | Form::Close(..)) {
+            // UIKit can still deliver edits to the last painted handler until focus changes.
+            window.blur(cx);
+            window.dismiss_virtual_keyboard();
+        } else {
             self.input_events = Some(cx.subscribe_in(
                 &self.input,
                 window,
@@ -886,8 +893,6 @@ impl Workspace {
             if index != self.active {
                 self.activate(index, window, cx);
             }
-            window.blur(cx);
-            window.dismiss_virtual_keyboard();
             self.present(
                 Form::Close(
                     self.tabs[index].editor.clone(),

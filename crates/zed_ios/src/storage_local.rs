@@ -8,6 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
+        darwin::fs::MetadataExt as _,
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
@@ -51,6 +52,25 @@ unsafe extern "C" {
     fn readdir(stream: *mut c_void) -> *const DirectoryEntry;
     fn closedir(stream: *mut c_void) -> c_int;
     fn __error() -> *mut c_int;
+    fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+    fn acl_free(acl: *mut c_void) -> c_int;
+    fn flistxattr(fd: c_int, names: *mut u8, size: usize, options: c_int) -> isize;
+    fn fgetxattr(
+        fd: c_int,
+        name: *const c_char,
+        value: *mut u8,
+        size: usize,
+        position: u32,
+        options: c_int,
+    ) -> isize;
+    fn fsetxattr(
+        fd: c_int,
+        name: *const c_char,
+        value: *const u8,
+        size: usize,
+        position: u32,
+        options: c_int,
+    ) -> c_int;
 }
 
 pub(super) fn check(status: c_int) -> io::Result<()> {
@@ -68,6 +88,71 @@ pub(super) fn preserve_permissions(file: &File, original: &std::fs::Metadata) ->
         "Propriétaire ou groupe différent. Enregistrez une copie."
     );
     file.set_permissions(original.permissions())?;
+    Ok(())
+}
+
+const METADATA_ERROR: &str = "Métadonnées non conservées. Utilisez Enregistrer sous…";
+
+fn read_metadata(limit: usize, read: impl Fn(*mut u8, usize) -> isize) -> Result<Vec<u8>> {
+    let size = read(std::ptr::null_mut(), 0);
+    ensure!(size >= 0 && size as usize <= limit, METADATA_ERROR);
+    let mut bytes = vec![0; size as usize];
+    ensure!(
+        read(bytes.as_mut_ptr(), bytes.len()) == size,
+        METADATA_ERROR
+    );
+    Ok(bytes)
+}
+
+fn attribute(file: &File, name: &CStr, limit: usize) -> Result<Vec<u8>> {
+    read_metadata(limit, |buffer, size| unsafe {
+        fgetxattr(file.as_raw_fd(), name.as_ptr(), buffer, size, 0, 0)
+    })
+}
+
+fn preserve_attributes(original: &File, stage: &File) -> Result<()> {
+    // An ACL on either descriptor can change effective access after replacement.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    for file in [original, stage] {
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if !acl.is_null() {
+            check(unsafe { acl_free(acl) }).context(METADATA_ERROR)?;
+            anyhow::bail!(METADATA_ERROR);
+        }
+        ensure!(
+            io::Error::last_os_error().kind() == io::ErrorKind::NotFound,
+            METADATA_ERROR
+        );
+    }
+
+    let mut remaining = MAX as usize;
+    let names = read_metadata(remaining, |buffer, size| unsafe {
+        flistxattr(original.as_raw_fd(), buffer, size, 0)
+    })?;
+    for name in names.split_inclusive(|byte| *byte == 0) {
+        let name = CStr::from_bytes_with_nul(name).context(METADATA_ERROR)?;
+        let value = attribute(original, name, remaining)?;
+        remaining -= value.len();
+        // Darwin may assign protected attributes to the new file itself.
+        if attribute(stage, name, value.len()).is_ok_and(|existing| existing == value) {
+            continue;
+        }
+        check(unsafe {
+            fsetxattr(
+                stage.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr(),
+                value.len(),
+                0,
+                0,
+            )
+        })
+        .context(METADATA_ERROR)?;
+        ensure!(
+            attribute(stage, name, value.len())? == value,
+            METADATA_ERROR
+        );
+    }
     Ok(())
 }
 
@@ -216,18 +301,35 @@ impl Directory {
                 let metadata = current.metadata()?;
                 ensure!(metadata.mode() & 0o200 != 0, super::READ_ONLY);
                 let mut bytes = Vec::new();
-                current.take(MAX + 1).read_to_end(&mut bytes)?;
+                (&current).take(MAX + 1).read_to_end(&mut bytes)?;
                 ensure!(
                     bytes == base.as_bytes(),
                     "Conflit de versions. Enregistrez une copie."
                 );
-                preserve_permissions(&file, &metadata)?;
                 ensure!(
-                    self.document(&temporary)?.metadata()?.ino() == file.metadata()?.ino(),
-                    "Copie temporaire modifiée"
+                    metadata.mode() & 0o7000 == 0 && metadata.st_flags() == 0,
+                    METADATA_ERROR
                 );
+                let staged = file.metadata()?;
                 ensure!(
-                    self.document(name)?.metadata()?.ino() == metadata.ino(),
+                    staged.nlink() == 1
+                        && staged.mode() & 0o077 == 0
+                        && staged.uid() == metadata.uid()
+                        && staged.gid() == metadata.gid(),
+                    METADATA_ERROR
+                );
+                preserve_attributes(&current, &file)?;
+                preserve_permissions(&file, &metadata)?;
+                let published = self.document(&temporary)?.metadata()?;
+                ensure!(
+                    published.ino() == staged.ino() && published.mode() == metadata.mode(),
+                    "Copie temporaire modifiée. Utilisez Enregistrer sous…"
+                );
+                let latest = self.document(name)?.metadata()?;
+                ensure!(
+                    latest.ino() == metadata.ino()
+                        && latest.ctime() == metadata.ctime()
+                        && latest.ctime_nsec() == metadata.ctime_nsec(),
                     "Fichier remplacé pendant l’enregistrement"
                 );
                 check(unsafe {
@@ -412,7 +514,23 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     fs::write(&file, "base")?;
     fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640))?;
     let original = file.metadata()?;
-    project.publish(c"document", Some("base"), "edit", || Ok(()))?;
+    let tag = c"org.zed.test.tag";
+    let value = b"tag\0value";
+    check(unsafe {
+        fsetxattr(
+            File::open(&file)?.as_raw_fd(),
+            tag.as_ptr(),
+            value.as_ptr(),
+            value.len(),
+            0,
+            0,
+        )
+    })?;
+    for text in ["base", "edit"] {
+        project.publish(c"document", Some("base"), text, || Ok(()))?;
+        ensure!(fs::read_to_string(&file)? == text);
+        ensure!(attribute(&File::open(&file)?, tag, value.len())? == value);
+    }
     let saved = file.metadata()?;
     ensure!(saved.uid() == original.uid() && saved.gid() == original.gid());
     ensure!(saved.mode() & 0o777 == 0o640);

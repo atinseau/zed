@@ -566,6 +566,7 @@ pub struct Pairing {
     pub pin: String,
     pub expires: u64,
     project_id: String,
+    preserves_metadata: bool,
 }
 fn parse_pairing(bytes: &[u8], now: u64) -> Option<Pairing> {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -573,7 +574,8 @@ fn parse_pairing(bytes: &[u8], now: u64) -> Option<Pairing> {
     let digest = STANDARD_NO_PAD
         .decode(pair.pin.strip_prefix("SHA256:")?)
         .ok()?;
-    if pair.server.host != "127.0.0.1"
+    if !pair.preserves_metadata
+        || pair.server.host != "127.0.0.1"
         || pair.server.user != "duo"
         || pair.server.label != "Ce Mac"
         || pair.server.root != "/"
@@ -694,6 +696,8 @@ fn check_pairing() -> Result<()> {
     let parse = |value: &serde_json::Value, now| parse_pairing(value.to_string().as_bytes(), now);
     ensure!(parse(&profile, 100).is_none());
     profile["project_id"] = "a".repeat(64).into();
+    ensure!(parse(&profile, 100).is_none());
+    profile["preserves_metadata"] = true.into();
     let old = parse(&profile, 100).context("valid pairing")?;
     ensure!(old.server.paired_project.is_some() && parse(&profile, 200).is_none());
     ensure!(current_pairing(&old.server, None, Some(&pin)).is_err());

@@ -215,6 +215,16 @@ impl Vim {
 
     fn search(&mut self, action: &Search, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.pane(window, cx) else {
+            #[cfg(target_os = "ios")]
+            self.ios_search(
+                action.backwards,
+                crate::IosQuery::Prompt {
+                    regex: action.regex && VimSettings::get_global(cx).use_regex_search,
+                    case: EditorSettings::get_global(cx).search.case_sensitive,
+                },
+                window,
+                cx,
+            );
             return;
         };
         let direction = if action.backwards {
@@ -385,6 +395,13 @@ impl Vim {
         cx: &mut Context<Self>,
     ) {
         let Some(pane) = self.pane(window, cx) else {
+            #[cfg(target_os = "ios")]
+            self.ios_search(
+                direction == Direction::Prev,
+                crate::IosQuery::Repeat,
+                window,
+                cx,
+            );
             return;
         };
         let count = Vim::take_count(cx).unwrap_or(1);
@@ -427,6 +444,80 @@ impl Vim {
         );
     }
 
+    fn word_for_search(
+        &mut self,
+        move_cursor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.update_editor(cx, |_, editor, cx| -> Option<String> {
+            let display_snapshot = editor.display_snapshot(cx);
+            let buffer_snapshot = display_snapshot.buffer();
+            let selection = editor
+                .selections
+                .newest::<MultiBufferOffset>(&display_snapshot);
+
+            // A selection, such as a visual one, is used as the query
+            // as is.
+            // Returning `None` leaves that to the search bar's
+            // `query_suggestion` further down.
+            if !selection.is_empty() {
+                return None;
+            }
+
+            // Like vim, search for the first word at or after the cursor
+            // on its line, falling back to the first run of punctuation
+            // when no word follows. The scan only locates the first
+            // character of that run, `surrounding_word` then expands it
+            // in both directions.
+            //
+            // The offsets stored are the ones right after the character
+            // rather than before it because, at a boundary,
+            // `surrounding_word` picks the higher kind of its two
+            // neighbors, so from the start of `(` in `function_call(` it
+            // would return `function_call` instead of `(`.
+            let mut punctuation_offset = None;
+            let mut word_offset = None;
+            let classifier = buffer_snapshot.char_classifier_at(selection.start);
+
+            for (ch, offset) in display_snapshot
+                .buffer_chars_at(selection.start)
+                .take_while(|(ch, _)| *ch != '\n')
+            {
+                match classifier.kind(ch) {
+                    // A word always wins over punctuation, so the scan
+                    // can stop at the first one. Punctuation can't stop
+                    // it, since a word may still follow.
+                    CharKind::Word => {
+                        word_offset = Some(offset + ch.len_utf8());
+                        break;
+                    }
+                    CharKind::Punctuation => {
+                        punctuation_offset.get_or_insert(offset + ch.len_utf8());
+                    }
+                    CharKind::Whitespace => {}
+                }
+            }
+
+            let (range, _) =
+                buffer_snapshot.surrounding_word(word_offset.or(punctuation_offset)?, None);
+
+            // When the run starts to the right of the cursor, vim jumps
+            // past that occurrence instead of to it.
+            // As such, we move the cursor onto it first as that makes the
+            // search treat it as the current match and we avoid scrolling
+            // as the search will deal with that already.
+            if move_cursor && range.start > selection.start {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_ranges([range.start..range.start]);
+                });
+            }
+
+            Some(buffer_snapshot.text_for_range(range).collect())
+        })
+        .flatten()
+    }
+
     pub fn move_to_internal(
         &mut self,
         direction: Direction,
@@ -438,6 +529,32 @@ impl Vim {
         cx: &mut Context<Self>,
     ) {
         let Some(pane) = self.pane(window, cx) else {
+            #[cfg(target_os = "ios")]
+            {
+                let query = self
+                    .word_for_search(move_cursor, window, cx)
+                    .or_else(|| {
+                        self.update_editor(cx, |_, editor, cx| {
+                            let snapshot = editor.buffer().read(cx).read(cx);
+                            let range = editor.selections.newest_anchor().range();
+                            snapshot.text_for_range(range).collect::<String>()
+                        })
+                    })
+                    .unwrap_or_default();
+                let query = if regex { regex::escape(&query) } else { query };
+                self.ios_search(
+                    direction == Direction::Prev,
+                    crate::IosQuery::Word {
+                        query,
+                        case: case_sensitive,
+                        regex,
+                        whole_word,
+                        move_cursor,
+                    },
+                    window,
+                    cx,
+                );
+            }
             return;
         };
         let count = Vim::take_count(cx).unwrap_or(1);
@@ -454,78 +571,7 @@ impl Vim {
         let prior_selections = self.editor_selections(window, cx);
         let vim = cx.entity();
 
-        let query = self
-            .update_editor(cx, |_, editor, cx| -> Option<String> {
-                let display_snapshot = editor.display_snapshot(cx);
-                let buffer_snapshot = display_snapshot.buffer();
-                let selection = editor
-                    .selections
-                    .newest::<MultiBufferOffset>(&display_snapshot);
-
-                // A selection, such as a visual one, is used as the query
-                // as is.
-                // Returning `None` leaves that to the search bar's
-                // `query_suggestion` further down.
-                if !selection.is_empty() {
-                    return None;
-                }
-
-                // Like vim, search for the first word at or after the cursor
-                // on its line, falling back to the first run of punctuation
-                // when no word follows. The scan only locates the first
-                // character of that run, `surrounding_word` then expands it
-                // in both directions.
-                //
-                // The offsets stored are the ones right after the character
-                // rather than before it because, at a boundary,
-                // `surrounding_word` picks the higher kind of its two
-                // neighbors, so from the start of `(` in `function_call(` it
-                // would return `function_call` instead of `(`.
-                let mut punctuation_offset = None;
-                let mut word_offset = None;
-                let classifier = buffer_snapshot.char_classifier_at(selection.start);
-
-                for (ch, offset) in display_snapshot
-                    .buffer_chars_at(selection.start)
-                    .take_while(|(ch, _)| *ch != '\n')
-                {
-                    match classifier.kind(ch) {
-                        // A word always wins over punctuation, so the scan
-                        // can stop at the first one. Punctuation can't stop
-                        // it, since a word may still follow.
-                        CharKind::Word => {
-                            word_offset = Some(offset + ch.len_utf8());
-                            break;
-                        }
-                        CharKind::Punctuation => {
-                            punctuation_offset.get_or_insert(offset + ch.len_utf8());
-                        }
-                        CharKind::Whitespace => {}
-                    }
-                }
-
-                let (range, _) =
-                    buffer_snapshot.surrounding_word(word_offset.or(punctuation_offset)?, None);
-
-                // When the run starts to the right of the cursor, vim jumps
-                // past that occurrence instead of to it.
-                // As such, we move the cursor onto it first as that makes the
-                // search treat it as the current match and we avoid scrolling
-                // as the search will deal with that already.
-                if move_cursor && range.start > selection.start {
-                    editor.change_selections(
-                        SelectionEffects::no_scroll(),
-                        window,
-                        cx,
-                        |selections| {
-                            selections.select_ranges([range.start..range.start]);
-                        },
-                    );
-                }
-
-                Some(buffer_snapshot.text_for_range(range).collect())
-            })
-            .flatten();
+        let query = self.word_for_search(move_cursor, window, cx);
 
         let searched = pane.update(cx, |pane, cx| {
             self.search.direction = direction;
@@ -599,6 +645,13 @@ impl Vim {
 
     fn find_command(&mut self, action: &FindCommand, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.pane(window, cx) else {
+            #[cfg(target_os = "ios")]
+            self.ios_search(
+                action.backwards,
+                crate::IosQuery::Pattern(action.query.clone()),
+                window,
+                cx,
+            );
             return;
         };
         pane.update(cx, |pane, cx| {

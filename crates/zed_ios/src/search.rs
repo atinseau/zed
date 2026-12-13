@@ -25,6 +25,12 @@ pub(super) struct Controls {
 }
 
 impl Controls {
+    pub(super) fn record_modal(&mut self, query: &str, options: &Options) {
+        self.finish(query);
+        self.case = options.case;
+        self.regex = options.regex;
+        self.word = options.word;
+    }
     pub(super) fn begin(&mut self, editor: &Editor, cx: &App) {
         let snapshot = editor.buffer().read(cx).read(cx);
         self.original = editor

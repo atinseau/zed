@@ -276,6 +276,11 @@ impl Workspace {
                     "Dans la sélection".into()
                 }
                 Form::Find => "Chercher".into(),
+                Form::ModalFind => self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| format!("Chercher dans {}", leaf(&t.path)))
+                    .unwrap_or_else(|| "Chercher".into()),
                 Form::Close(..) => self
                     .tabs
                     .get(self.active)
@@ -2728,6 +2733,36 @@ impl Workspace {
             Form::ThreadName(..) => "Renommer",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
+            Form::ModalFind => {
+                let Some(state) = self.modal_find.as_ref() else {
+                    return prompt;
+                };
+                return prompt.py_1().child(
+                    row()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px_1()
+                                .text_color(rgb(BLUE))
+                                .child(if state.action.backwards { "?" } else { "/" }),
+                        )
+                        .child(form_field(cx.theme()).child(self.input.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .max_w(px(76.))
+                                .truncate()
+                                .child(state.position.clone()),
+                        )
+                        .child(
+                            button(cx, "modal-confirm", "check", "", BLUE, |w, window, cx| {
+                                w.submit_return(window, cx)
+                            })
+                            .size(px(44.)),
+                        ),
+                );
+            }
             Form::Find => {
                 use super::search::Command::*;
                 use theme::ActiveTheme;
@@ -3187,7 +3222,7 @@ impl Render for Workspace {
                 .min_w_0()
                 .gap_2()
                 .child(icon(
-                    if matches!(self.form, Some(Form::Find)) {
+                    if matches!(self.form, Some(Form::Find | Form::ModalFind)) {
                         "magnifying_glass"
                     } else if matches!(self.project, Some(Project::Server(_))) {
                         "server"
@@ -3892,12 +3927,20 @@ impl Render for Workspace {
             .when(
                 self.settings.editing_mode != modal::EditingMode::Standard,
                 |root| {
-                    root.on_action(cx.listener(|w, _: &vim::IosGoToTab, window, cx| {
-                        w.modal_tab(true, window, cx)
-                    }))
-                    .on_action(cx.listener(
-                        |w, _: &vim::IosGoToPreviousTab, window, cx| w.modal_tab(false, window, cx),
-                    ))
+                    root.on_action(cx.listener(Workspace::start_modal_find))
+                        .on_action(cx.listener(|w, _: &vim::IosSearchSubmit, window, cx| {
+                            if matches!(w.form, Some(Form::ModalFind)) {
+                                w.submit_return(window, cx);
+                            } else {
+                                cx.propagate();
+                            }
+                        }))
+                        .on_action(cx.listener(|w, _: &vim::IosGoToTab, window, cx| {
+                            w.modal_tab(true, window, cx)
+                        }))
+                        .on_action(cx.listener(|w, _: &vim::IosGoToPreviousTab, window, cx| {
+                            w.modal_tab(false, window, cx)
+                        }))
                 },
             )
             .on_action(cx.listener(|w, _: &vim::ToggleVimMode, window, cx| {

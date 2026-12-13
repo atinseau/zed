@@ -57,6 +57,8 @@ mod html;
 mod html_wasm;
 #[path = "market.rs"]
 mod market;
+#[path = "modal_find.rs"]
+mod modal_find;
 #[path = "navigation.rs"]
 mod navigation;
 #[path = "palette.rs"]
@@ -239,6 +241,7 @@ enum Form {
     Folder,
     Address,
     Find,
+    ModalFind,
     Trust(Remote, String),
     Close(Entity<Editor>, String, tab_session::Batch),
     Copy,
@@ -431,6 +434,7 @@ struct Workspace {
     rename_history: VecDeque<rename::Group>,
     project_find: project_find::State,
     search: Option<search::Search>,
+    modal_find: Option<modal_find::Session>,
 }
 
 impl Workspace {
@@ -508,6 +512,7 @@ impl Workspace {
             rename_history: Default::default(),
             project_find: Default::default(),
             search: None,
+            modal_find: None,
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -631,16 +636,18 @@ impl Workspace {
             Form::ProjectFind(_) => "Rechercher dans le projet",
             Form::ProjectFilter => "*.rs, src/**, !tests/",
             Form::Find => "Rechercher dans le fichier",
+            Form::ModalFind => "Motif de recherche",
             Form::Project => "Nom du projet",
             Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
             Form::Folder => "Nom du dossier",
             Form::Trust(..) | Form::Close(..) => "",
         };
         self.tree_menu = false;
-        if matches!(form, Form::Find | Form::GoToLine) {
+        if matches!(form, Form::Find | Form::ModalFind | Form::GoToLine) {
             self.preview.hide_single();
         }
         self.suspend_find();
+        self.clear_modal_find(window, cx);
         self.clear_find(cx);
         let mut target = self
             .tabs
@@ -708,6 +715,8 @@ impl Workspace {
                                 this.palette.selected = None;
                                 this.action_scroll.scroll_to_item(0);
                                 cx.notify();
+                            } else if matches!(this.form, Some(Form::ModalFind)) {
+                                this.update_modal_find(false, window, cx);
                             } else {
                                 this.refresh_find(window, cx);
                             }
@@ -759,6 +768,7 @@ impl Workspace {
         cx.notify();
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_modal_find(window, cx);
         if matches!(self.form, Some(Form::Find))
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
@@ -1126,6 +1136,7 @@ impl Workspace {
                 self.dismiss(window, cx);
                 self.run_project_find(cx);
             }
+            Form::ModalFind => self.update_modal_find(true, window, cx),
             Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
                 self.settings.require_readable()?;

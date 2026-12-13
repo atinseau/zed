@@ -220,10 +220,53 @@ pub(crate) fn step(current: Option<usize>, count: usize, direction: Direction) -
     })
 }
 
+/// Vim starts strictly beyond the current match, wraps in either direction and
+/// accepts counts that can be much larger than the number of matches.
+pub(crate) fn modal_match_index(
+    hits: &[Range<usize>],
+    cursor: usize,
+    backwards: bool,
+    count: usize,
+) -> Option<usize> {
+    let n = hits.len();
+    if n == 0 {
+        return None;
+    }
+    let stride = count.saturating_sub(1) % n;
+    let index = if backwards {
+        let before = hits.partition_point(|hit| hit.start < cursor);
+        (before + n - 1 - stride) % n
+    } else {
+        let after = hits.partition_point(|hit| hit.start <= cursor);
+        (after + stride) % n
+    };
+    Some(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Direction::{Next, Previous};
+    #[test]
+    fn modal_motion_skips_current_and_wraps_with_counts() {
+        let h = [2..4, 7..10, 14..14];
+        assert_eq!(modal_match_index(&[], 0, false, 1), None);
+        for (cursor, backwards, count, index) in [
+            (0, false, 1, 0),
+            (2, false, 1, 1),
+            (3, true, 1, 0),
+            (7, true, 1, 0),
+            (14, false, 1, 0),
+            (2, true, 1, 2),
+            (7, true, 2, 2),
+            (7, false, 2, 0),
+            (7, true, 3, 1),
+            (7, false, usize::MAX, 1),
+        ] {
+            assert_eq!(modal_match_index(&h, cursor, backwards, count), Some(index));
+        }
+    }
+
     fn offsets(text: &str, query: &str) -> Vec<Range<usize>> {
         text.match_indices(query)
             .map(|(i, _)| i..i + query.len())

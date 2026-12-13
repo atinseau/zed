@@ -119,6 +119,7 @@ pub(super) async fn run(
         other.read_with(cx, |e, cx| vim::ios_mode(e, cx)) == Some("NORMAL"),
         "new tab"
     );
+    modal_search(view, &other, &other_keys, mode, id, cx).await?;
     for key in ["g", "T"] {
         send(&other_keys, key, cx).await?;
     }
@@ -129,8 +130,10 @@ pub(super) async fn run(
     }
     ensure!(active(cx).1 == "autre.txt", "gt {:?}", active(cx));
     wait_responder(&other_keys, other.entity_id(), true, cx).await?;
+    let (long, long_keys) = open(view, "long.txt", place, cx).await?;
+    long_search(view, &long, &long_keys, cx).await?;
     for key in [(index + 1).to_string().as_str(), "g", "t"] {
-        send(&other_keys, key, cx).await?;
+        send(&long_keys, key, cx).await?;
     }
     ensure!(active(cx).1 == "modes.txt", "count gt {:?}", active(cx));
     wait_responder(&commands, editor.entity_id(), true, cx).await?;
@@ -148,6 +151,28 @@ pub(super) async fn run(
         "Helix startup {:?}",
         status(cx)
     );
+    for key in ["/", "al|br|ch"] {
+        send(&commands, key, cx).await?;
+    }
+    view.update_in(cx, |_, window, cx| {
+        window.dispatch_action(Box::new(vim::IosSearchSubmit), cx)
+    })?;
+    pause(cx, 170).await;
+    for (key, at) in [("", 6), ("n", 12), ("N", 6), ("N", 0)] {
+        if !key.is_empty() {
+            send(&commands, key, cx).await?;
+        }
+        view.update_in(cx, |_, window, cx| -> Result<()> {
+            let range = editor
+                .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .map(|s| s.range);
+            ensure!(
+                range == Some(at..at + 2) && vim::ios_mode(editor.read(cx), cx) == Some("NORMAL"),
+                "Helix search {key} {range:?}"
+            );
+            Ok(())
+        })??;
+    }
     send(&commands, "x", cx).await?;
     capture("modal", mode, id, "helix", cx).await?;
     send(&commands, "d", cx).await?;
@@ -204,5 +229,175 @@ pub(super) async fn run(
 async fn send(commands: &EditorCommands, text: &str, cx: &mut AsyncWindowContext) -> Result<()> {
     commands.insert_text(text)?;
     pause(cx, 145).await;
+    Ok(())
+}
+
+async fn modal_search(
+    view: &WeakEntity<Workspace>,
+    editor: &Entity<Editor>,
+    keys: &EditorCommands,
+    mode: &str,
+    id: uuid::Uuid,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let check = |at: usize, stage: &str, cx: &mut AsyncWindowContext| -> Result<()> {
+        view.update_in(cx, |w, window, cx| {
+            let r = editor
+                .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .map(|s| s.range);
+            ensure!(
+                r == Some(at..at) && w.form.is_none() && w.modal_find.is_none(),
+                "{stage}: expected {at}, got {r:?} · {:?} · {:?} · {:?}",
+                w.notice,
+                vim::ios_mode(editor.read(cx), cx),
+                w.modal_find.as_ref().map(|s| &s.position)
+            );
+            Ok(())
+        })?
+    };
+    let original = editor.read_with(cx, |e, cx| e.text(cx));
+    for (key, at) in [("*", 14), ("n", 22), ("N", 14), ("#", 0), ("n", 22)] {
+        send(keys, key, cx).await?;
+        check(at, key, cx)?;
+    }
+    send(keys, "2", cx).await?;
+    send(keys, "n", cx).await?;
+    check(0, "2n", cx)?;
+    send(keys, "/", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| matches!(w.form, Some(Form::ModalFind)))?,
+        "open /"
+    );
+    send(keys, "m.t", cx).await?;
+    let pos = view.read_with(cx, |w, _| w.modal_find.as_ref().map(|s| s.position.clone()))?;
+    ensure!(pos.as_deref() == Some("2/4"), "preview {pos:?}");
+    capture("modal", mode, id, "search", cx).await?;
+    super::semantic_smoke::press(view, 352., 72., cx).await?;
+    check(4, "/m.t", cx)?;
+    send(keys, "?", cx).await?;
+    send(keys, "\n", cx).await?;
+    check(0, "? previous", cx)?;
+    send(keys, "/", cx).await?;
+    send(keys, "été", cx).await?;
+    picker_keystroke(view, "escape", cx).await?;
+    pause(cx, 180).await;
+    check(0, "cancel", cx)?;
+    send(keys, "n", cx).await?;
+    check(22, "retained backwards after cancellation", cx)?;
+    send(keys, "/", cx).await?;
+    send(keys, "[", cx).await?;
+    send(keys, "\n", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .modal_find
+            .as_ref()
+            .is_some_and(|s| s.position == "⚠"))?,
+        "bad regex"
+    );
+    picker_keystroke(view, "escape", cx).await?;
+    pause(cx, 180).await;
+    check(22, "invalid", cx)?;
+    for key in ["d", "/", "été"] {
+        send(keys, key, cx).await?;
+    }
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| place(e, window, cx))
+    })?;
+    send(keys, "\n", cx).await?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == original,
+        "stale operator"
+    );
+    check(0, "stale selection", cx)?;
+    for key in ["g", "g", "0", "d", "/", "été", "\n"] {
+        send(keys, key, cx).await?;
+    }
+    let cut = editor.read_with(cx, |e, cx| e.text(cx));
+    ensure!(cut == "été mot\n", "operator slash {cut:?}");
+    send(keys, "u", cx).await?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == original,
+        "search undo"
+    );
+    for key in ["g", "g", "0", "v", "/", "🍎", "\n"] {
+        send(keys, key, cx).await?;
+    }
+    view.update_in(cx, |_, window, cx| -> Result<()> {
+        let r = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .map(|s| s.range);
+        ensure!(
+            r == Some(0..13) && vim::ios_mode(editor.read(cx), cx) == Some("VISUAL"),
+            "visual slash {r:?}"
+        );
+        Ok(())
+    })??;
+    keys.send(Command::Dismiss)?;
+    pause(cx, 150).await;
+    Ok(())
+}
+
+async fn long_search(
+    view: &WeakEntity<Workspace>,
+    editor: &Entity<Editor>,
+    keys: &EditorCommands,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let scroll = |cx: &mut AsyncWindowContext| {
+        view.update_in(cx, |_, _, cx| {
+            editor.update(cx, |e, cx| e.scroll_position(cx).y)
+        })
+    };
+    let original = editor.read_with(cx, |e, cx| e.text(cx));
+    ensure!(original.len() > 8192, "large fixture");
+    for key in ["/", "fin"] {
+        send(keys, key, cx).await?;
+    }
+    pause(cx, 220).await;
+    ensure!(scroll(cx)? > 2400., "large preview scroll {}", scroll(cx)?);
+    picker_keystroke(view, "escape", cx).await?;
+    pause(cx, 200).await;
+    ensure!(scroll(cx)? < 1., "restore scroll {}", scroll(cx)?);
+    for key in ["d", "/", "fin"] {
+        send(keys, key, cx).await?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.submit_return(window, cx);
+        ensure!(
+            w.modal_find.as_ref().is_some_and(|s| s.position == "…"),
+            "must run async"
+        );
+        editor.update(cx, |e, cx| e.set_text(format!("A{original}"), window, cx));
+        Ok(())
+    })??;
+    pause(cx, 360).await;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == format!("A{original}")
+            && view.read_with(cx, |w, _| w.modal_find.is_none()
+                && w.form.is_none()
+                && w.notice.contains("cible"))?,
+        "stale revision changed the file"
+    );
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| {
+            e.set_text(original.clone(), window, cx);
+            place(e, window, cx);
+        })
+    })?;
+    pause(cx, 180).await;
+    for key in ["/", "fin", "\n"] {
+        send(keys, key, cx).await?;
+    }
+    pause(cx, 200).await;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let r = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .map(|s| s.range);
+        ensure!(
+            r == Some(15006..15006) && w.form.is_none(),
+            "commit long search {r:?}"
+        );
+        Ok(())
+    })??;
     Ok(())
 }

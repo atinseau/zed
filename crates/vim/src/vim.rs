@@ -279,7 +279,9 @@ actions!(
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
-pub use ios::{ios_mode, ios_tab_count};
+pub use ios::{IosQuery, IosSearch, IosSearchMotion, ios_mode, ios_tab_count};
+#[cfg(target_os = "ios")]
+pub use normal::search::SearchSubmit as IosSearchSubmit;
 #[cfg(target_os = "ios")]
 pub use normal::{GoToPreviousTab as IosGoToPreviousTab, GoToTab as IosGoToTab};
 

@@ -1154,6 +1154,13 @@ impl Vim {
         cx: &mut Context<Self>,
     ) {
         let Some(pane) = self.pane(window, cx) else {
+            #[cfg(target_os = "ios")]
+            self.ios_search(
+                direction == Direction::Prev,
+                crate::IosQuery::Repeat,
+                window,
+                cx,
+            );
             return;
         };
         let count = Vim::take_count(cx).unwrap_or(1);

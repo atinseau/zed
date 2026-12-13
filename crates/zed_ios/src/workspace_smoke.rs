@@ -1081,6 +1081,7 @@ pub(super) fn tap_command(row: gpui::Div) -> gpui::Div {
 
 pub(super) fn check_find_bar(bar: gpui::Div) -> gpui::Div {
     bar.on_children_prepainted(|bounds, window, _| {
+        FIND_MENU.set(bounds.get(1).map(|p| p.center()));
         assert!(bounds.len() >= 3);
         assert!(
             bounds
@@ -8062,7 +8063,8 @@ async fn tree_stage(
     copy_stage(view, id, local, cx).await?;
     trash_stage(view, id, stage, cx).await?;
     duplicate_stage(view, id, stage, cx).await?;
-    directory_search_stage(view, id, stage, cx).await
+    directory_search_stage(view, id, stage, cx).await?;
+    buffer_find_stage(view, id, stage, cx).await
 }
 
 thread_local! {
@@ -8976,5 +8978,227 @@ async fn directory_search_stage(
             })??;
         }
     }
+    Ok(())
+}
+
+thread_local! {
+    static FIND_MENU:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static FIND_REPLACE:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn locate_find_options(row: gpui::Div, selected: bool) -> gpui::Div {
+    row.on_children_prepainted(move |bounds, _, _| {
+        FIND_REPLACE.set(bounds.get(if selected { 4 } else { 3 }).map(|p| p.center()));
+    })
+}
+
+async fn buffer_find_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    stage: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    const FILE: &str = "identifiants.txt";
+    const TEXT: &str = "id1 id20 ID3 xid4\nid5 🦀 id1";
+    const QUERY: &str = r"id(\d+)";
+    view.update_in(cx, |w, window, cx| {
+        w.panel = Panel::Files;
+        w.sidebar = false;
+        w.compact_panel = false;
+        w.choose(FILE.into(), false, window, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    let editor = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let tab = &w.tabs[w.active];
+        ensure!(
+            tab.path == FILE && tab.editor.read(cx).text(cx) == TEXT,
+            "Open fixture {}",
+            w.notice
+        );
+        tab.editor
+            .update(cx, |e, cx| e.set_selected_text_range(0..17, window, cx));
+        window.focus(&tab.editor.focus_handle(cx), cx);
+        FIND_MENU.set(None);
+        FIND_REPLACE.set(None);
+        Ok(tab.editor.clone())
+    })??;
+    picker_keystroke(view, "cmd-alt-l", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::Find)) && w.tabs[w.active].find.scoped,
+            "Open in selection {}",
+            w.notice
+        );
+        w.input.update(cx, |e, cx| e.set_text(QUERY, window, cx));
+        Ok(())
+    })??;
+    for (key, n) in [("cmd-alt-x", "4"), ("cmd-alt-w", "3"), ("cmd-alt-c", "2")] {
+        picker_keystroke(view, key, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            let count = w.search.as_ref().context("Search index")?.position();
+            ensure!(
+                count.ends_with(&format!("/{n}")),
+                "{key} found {count} {}",
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
+    for (key, expected) in [("cmd-g", "1/2"), ("cmd-shift-g", "2/2")] {
+        picker_keystroke(view, key, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            let count = w.search.as_ref().context("Navigation")?.position();
+            ensure!(count == expected, "{key} reached {count}");
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |w, window, cx| {
+        w.input.update(cx, |e, cx| e.set_text("(", window, cx))
+    })?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .search
+            .as_ref()
+            .is_some_and(|s| s.position() == "⚠"))?,
+        "Malformed expression"
+    );
+    for (key, expected) in [("up", QUERY), ("down", "("), ("up", QUERY)] {
+        picker_keystroke(view, key, cx).await?;
+        ensure!(
+            view.read_with(cx, |w, cx| w.input.read(cx).text(cx) == expected)?,
+            "History {key}"
+        );
+    }
+    for (key, n) in [("cmd-alt-l", "4"), ("cmd-alt-l", "2")] {
+        picker_keystroke(view, key, cx).await?;
+        let (count, scoped) = view.read_with(cx, |w, _| {
+            (
+                w.search.as_ref().map(|s| s.position()).unwrap_or_default(),
+                w.tabs[w.active].find.scoped,
+            )
+        })?;
+        ensure!(
+            count.ends_with(&format!("/{n}")) && scoped == (n == "2"),
+            "Toggle scope {n} actual {count} scoped={scoped}"
+        );
+    }
+    tap_control(view, &FIND_MENU, cx).await?;
+    tap_control(view, &FIND_REPLACE, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let f = &w.tabs[w.active].find;
+        let field = f.replacement.as_ref().context("Replace menu")?;
+        ensure!(
+            f.replace && field.focus_handle(cx).is_focused(window),
+            "Replacement focus"
+        );
+        field.update(cx, |e, cx| e.set_text("réf-$1", window, cx));
+        Ok(())
+    })??;
+    if stage == "tree-local" {
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-find-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(1700))
+            .await;
+    }
+    picker_keystroke(view, "enter", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "id1 réf-20 ID3 xid4\nid5 🦀 id1" || text == "réf-1 id20 ID3 xid4\nid5 🦀 id1",
+            "Replace next {text:?} {}",
+            w.notice
+        );
+        ensure!(
+            w.search.as_ref().is_some_and(|s| s.position() == "1/1"),
+            "Advance after replacement"
+        );
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-enter", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "réf-1 réf-20 ID3 xid4\nid5 🦀 id1",
+            "Replace all {text:?} {}",
+            w.notice
+        );
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        ensure!(editor.read(cx).text(cx) == TEXT, "Undo all");
+        Ok(())
+    })??;
+    picker_keystroke(view, "alt-enter", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.form.is_none() && editor.read(cx).selections.count() == 2 && !w.tabs[w.active].dirty,
+            "Select all {}",
+            w.notice
+        );
+        editor.update(cx, |e, cx| e.set_selected_text_range(1..1, window, cx));
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-alt-l", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.form.is_none()
+            && w.notice.contains("Sélectionnez"))?,
+        "Empty selection"
+    );
+    picker_keystroke(view, "cmd-e", cx).await?;
+    for (key, expected) in [("cmd-g", 25..28), ("cmd-shift-g", 0..3)] {
+        picker_keystroke(view, key, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            let selected = editor
+                .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .map(|s| s.range);
+            ensure!(
+                w.form.is_none() && selected == Some(expected),
+                "Word {key} {selected:?} {}",
+                w.tabs[w.active].query
+            );
+            Ok(())
+        })??;
+    }
+    for expected in [true, false, true] {
+        picker_keystroke(view, "cmd-alt-f", cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| w.tabs[w.active].find.replace == expected)?,
+            "Toggle replace {expected}"
+        );
+    }
+    picker_keystroke(view, "cmd-alt-w", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let f = &w.tabs[w.active].find;
+        ensure!(
+            f.replace && !f.scoped && !f.word && f.regex,
+            "Deploy replace"
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text(r"(?<=id)(\d+)", window, cx));
+        f.replacement
+            .as_ref()
+            .unwrap()
+            .update(cx, |e, cx| e.set_text("$1ème", window, cx));
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-enter", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "id1ème id20ème ID3 xid4ème\nid5ème 🦀 id1ème",
+            "Lookbehind {text:?} {}",
+            w.notice
+        );
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        w.dismiss(window, cx);
+        Ok(())
+    })??;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.close(w.active, window, cx);
+        ensure!(w.form.is_none() && w.tabs.len() == 5, "Close sample");
+        Ok(())
+    })??;
     Ok(())
 }

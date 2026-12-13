@@ -218,6 +218,14 @@ impl Workspace {
                 }
                 Form::ProjectFind(_) => "Recherche globale".into(),
                 Form::ProjectFilter => "Inclure ou exclure des chemins".into(),
+                Form::Find
+                    if self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.find.scoped) =>
+                {
+                    "Dans la sélection".into()
+                }
                 Form::Find => "Chercher".into(),
                 Form::Close(..) => self
                     .tabs
@@ -2545,16 +2553,37 @@ impl Workspace {
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
             Form::Find => {
+                use search::Command::*;
                 use theme::ActiveTheme;
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return prompt;
+                };
+                let f = &tab.find;
+                let active = f.case || f.word || f.regex || f.scoped || f.replace;
                 let mut bar = row()
+                    .key_context("BufferSearchBar")
                     .gap_1()
-                    .child(form_field(cx.theme()).child(self.input.clone()));
+                    .child(form_field(cx.theme()).child(self.input.clone()))
+                    .child(
+                        button(
+                            cx,
+                            "find-options",
+                            if f.menu { "chevron_up" } else { "ellipsis" },
+                            "",
+                            if active || f.menu { BLUE } else { TEXT },
+                            |w, window, cx| w.find_command(Menu, window, cx),
+                        )
+                        .size(px(44.))
+                        .when(active, |b| b.bg(rgb(SELECT))),
+                    );
                 if let Some(search) = &self.search {
                     bar = bar.child(
                         div()
                             .flex_none()
                             .px_1()
                             .text_size(px(12.))
+                            .max_w(px(84.))
+                            .truncate()
                             .child(search.position()),
                     );
                 }
@@ -2572,10 +2601,142 @@ impl Workspace {
                     );
                 }
                 #[cfg(target_env = "sim")]
-                if self.touch_test {
+                if self.touch_test || std::env::var_os("ZED_IOS_RECOVERY_STAGE").is_some() {
                     bar = workspace_smoke::check_find_bar(bar);
                 }
-                return prompt.py_1().child(bar);
+                prompt = prompt.py_1().flex().flex_col().child(bar);
+                if f.menu {
+                    let mut options = row().flex_wrap().text_size(px(13.));
+                    for (id, label, on, action) in [
+                        ("find-case", "Casse", f.case, Case),
+                        ("find-word", "Mot entier", f.word, Word),
+                        ("find-regex", ".*", f.regex, Regex),
+                        ("find-scope", "Sélection", f.scoped, Scope),
+                        ("find-replace", "Remplacer", f.replace, Replace),
+                        ("find-select", "Tout sélectionner", false, SelectAll),
+                    ] {
+                        if id == "find-scope" && !f.has_selection() {
+                            continue;
+                        }
+                        options = options.child(
+                            button(
+                                cx,
+                                id,
+                                "",
+                                label,
+                                if on { BLUE } else { TEXT },
+                                move |w, window, cx| w.find_command(action, window, cx),
+                            )
+                            .h(px(44.))
+                            .when(on, |b| b.bg(rgb(SELECT))),
+                        );
+                    }
+                    for (id, glyph, action) in [
+                        ("find-older", "chevron_up", Older),
+                        ("find-newer", "chevron_down", Newer),
+                    ] {
+                        options = options.child(
+                            button(cx, id, glyph, "", MUTED, move |w, window, cx| {
+                                w.find_command(action, window, cx)
+                            })
+                            .size(px(44.)),
+                        );
+                    }
+                    #[cfg(target_env = "sim")]
+                    {
+                        options = workspace_smoke::locate_find_options(options, f.has_selection());
+                    }
+                    prompt = prompt.child(options);
+                }
+                if f.replace
+                    && let Some(field) = &f.replacement
+                {
+                    prompt = prompt.child(
+                        row()
+                            .key_context("BufferSearchBar in_replace")
+                            .gap_1()
+                            .text_size(px(13.))
+                            .child(form_field(cx.theme()).child(field.clone()))
+                            .child(
+                                button(
+                                    cx,
+                                    "replace-next",
+                                    "",
+                                    "Remplacer",
+                                    BLUE,
+                                    |w, window, cx| w.find_command(Next, window, cx),
+                                )
+                                .h(px(44.)),
+                            )
+                            .child(
+                                button(
+                                    cx,
+                                    "replace-all",
+                                    "",
+                                    "Tout remplacer",
+                                    BLUE,
+                                    |w, window, cx| w.find_command(All, window, cx),
+                                )
+                                .h(px(44.)),
+                            ),
+                    );
+                }
+                return prompt
+                    .on_action(
+                        cx.listener(|w, _: &search::ToggleCaseSensitive, window, cx| {
+                            w.find_command(Case, window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|w, _: &search::ToggleRegex, window, cx| {
+                        w.find_command(Regex, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::ToggleWholeWord, window, cx| {
+                        w.find_command(Word, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::ToggleSelection, window, cx| {
+                        w.find_command(Scope, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::ToggleReplace, window, cx| {
+                        w.find_command(Replace, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::ReplaceNext, window, cx| {
+                        w.find_command(Next, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::ReplaceAll, window, cx| {
+                        w.find_command(All, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::SelectAllMatches, window, cx| {
+                        w.find_command(SelectAll, window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|w, _: &search::PreviousHistoryQuery, window, cx| {
+                            w.find_command(Older, window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|w, _: &search::NextHistoryQuery, window, cx| {
+                        w.find_command(Newer, window, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &search::FocusSearch, window, cx| {
+                        window.focus(&w.input.focus_handle(cx), cx)
+                    }))
+                    .on_action(cx.listener(
+                        |w, _: &zed_actions::buffer_search::Dismiss, window, cx| {
+                            w.dismiss(window, cx)
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|w, _: &search::SelectPreviousMatch, window, cx| {
+                            if let Err(e) = w.navigate_find(search::Direction::Previous, window, cx)
+                            {
+                                w.message(e.to_string(), true, cx);
+                            }
+                        }),
+                    )
+                    .on_action(cx.listener(|w, _: &search::SelectNextMatch, window, cx| {
+                        if let Err(e) = w.navigate_find(search::Direction::Next, window, cx) {
+                            w.message(e.to_string(), true, cx);
+                        }
+                    }));
             }
             Form::ProjectReplace => {
                 if self.project_find.query.regex {
@@ -3565,6 +3726,33 @@ impl Render for Workspace {
                     workspace.navigate_history(false, window, cx)
                 }),
             )
+            .on_action(cx.listener(
+                |w, _: &zed_actions::buffer_search::UseSelectionForFind, window, cx| {
+                    w.use_selection_for_find(window, cx)
+                },
+            ))
+            .on_action(cx.listener(|w, _: &search::SelectNextMatch, window, cx| {
+                w.repeat_find(search::Direction::Next, window, cx)
+            }))
+            .on_action(
+                cx.listener(|w, _: &search::SelectPreviousMatch, window, cx| {
+                    w.repeat_find(search::Direction::Previous, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|w, a: &zed_actions::buffer_search::Deploy, window, cx| {
+                    w.deploy_buffer_search(a, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |w, _: &zed_actions::buffer_search::DeployReplace, window, cx| {
+                    w.deploy_buffer_search(
+                        &zed_actions::buffer_search::Deploy::replace(),
+                        window,
+                        cx,
+                    )
+                },
+            ))
             .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
                 workspace.present(Form::Find, window, cx)
             }))

@@ -149,6 +149,7 @@ struct Document {
     dirty: bool,
     query: String,
     find_draft: Option<Entity<Editor>>,
+    find: search::Controls,
     _subscription: gpui::Subscription,
     _completion_observer: gpui::Subscription,
 }
@@ -625,6 +626,11 @@ impl Workspace {
             .tabs
             .get_mut(self.active)
             .filter(|_| matches!(form, Form::Find));
+        if let Some(tab) = target.as_deref_mut()
+            && tab.find_draft.is_none()
+        {
+            tab.find.begin(tab.editor.read(cx), cx);
+        }
         self.input =
             if let Some(field) = target.as_deref_mut().and_then(|tab| tab.find_draft.take()) {
                 field
@@ -733,6 +739,11 @@ impl Workspace {
         cx.notify();
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.form, Some(Form::Find))
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            tab.find.finish(&self.input.read(cx).text(cx));
+        }
         self.clear_find(cx);
         if matches!(self.form, Some(Form::QuickOpen))
             && let Some((sidebar, compact)) = self.finder.close()
@@ -1860,6 +1871,7 @@ impl Workspace {
             dirty: false,
             query: String::new(),
             find_draft: None,
+            find: Default::default(),
             _subscription: subscription,
             _completion_observer: completion_observer,
         }
@@ -2466,7 +2478,97 @@ pub fn run() -> Result<()> {
             }
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
-                    KeyBinding::new("cmd-f", FindText, None),
+                    KeyBinding::new("cmd-f", zed_actions::buffer_search::Deploy::find(), None),
+                    KeyBinding::new(
+                        "cmd-e",
+                        zed_actions::buffer_search::UseSelectionForFind,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("cmd-g", search::SelectNextMatch, Some("Editor")),
+                    KeyBinding::new("cmd-shift-g", search::SelectPreviousMatch, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-alt-f",
+                        zed_actions::buffer_search::DeployReplace,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-l",
+                        zed_actions::buffer_search::Deploy {
+                            selection_search_enabled: true,
+                            ..zed_actions::buffer_search::Deploy::find()
+                        },
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-g",
+                        search::SelectNextMatch,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-shift-g",
+                        search::SelectPreviousMatch,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-c",
+                        search::ToggleCaseSensitive,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-x",
+                        search::ToggleRegex,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-w",
+                        search::ToggleWholeWord,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-l",
+                        search::ToggleSelection,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-f",
+                        search::ToggleReplace,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "alt-enter",
+                        search::SelectAllMatches,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "shift-enter",
+                        search::SelectPreviousMatch,
+                        Some("BufferSearchBar > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "enter",
+                        search::SelectNextMatch,
+                        Some("BufferSearchBar && !in_replace > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "up",
+                        search::PreviousHistoryQuery,
+                        Some("BufferSearchBar && !in_replace > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "down",
+                        search::NextHistoryQuery,
+                        Some("BufferSearchBar && !in_replace > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "enter",
+                        search::ReplaceNext,
+                        Some("BufferSearchBar && in_replace > Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-enter",
+                        search::ReplaceAll,
+                        Some("BufferSearchBar && in_replace > Editor"),
+                    ),
                     KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
                     KeyBinding::new(
                         "cmd-alt-z",

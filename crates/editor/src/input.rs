@@ -2029,26 +2029,9 @@ impl Editor {
                 LinkedEdits::new()
             };
 
-            let selection_anchors = this.buffer.update(cx, |buffer, cx| {
-                let anchors = {
-                    let snapshot = buffer.read(cx);
-                    old_selections
-                        .iter()
-                        .map(|s| {
-                            let anchor = snapshot.anchor_after(s.head());
-                            s.map(|_| anchor)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                buffer.edit(
-                    old_selections
-                        .iter()
-                        .map(|s| (s.start..s.end, text.clone())),
-                    autoindent_mode,
-                    cx,
-                );
-                anchors
-            });
+            let edits = old_selections.iter().map(|s| (s.range(), text.clone()));
+            let selection_anchors =
+                this.edit_with_carets(&old_selections, edits, autoindent_mode, cx);
 
             linked_edits.apply(cx);
 
@@ -2062,6 +2045,52 @@ impl Editor {
 
             cx.notify();
         });
+    }
+
+    pub(super) fn edit_with_carets<S, T>(
+        &self,
+        selections: &[Selection<S>],
+        edits: impl IntoIterator<Item = (Range<S>, T)>,
+        autoindent_mode: Option<AutoindentMode>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Selection<Anchor>>
+    where
+        S: ToOffset + std::marker::Copy + PartialEq,
+        T: Into<Arc<str>>,
+    {
+        #[cfg(any(target_os = "ios", test))]
+        let preserve_adjacent = self.uses_ios_text_input();
+        #[cfg(not(any(target_os = "ios", test)))]
+        let preserve_adjacent = false;
+
+        self.buffer.update(cx, |buffer, cx| {
+            let snapshot = buffer.read(cx);
+            let mut has_adjacent_edits = false;
+            let mut anchors = Vec::with_capacity(selections.len());
+            for (index, selection) in selections.iter().enumerate() {
+                let anchor = if preserve_adjacent
+                    && selections
+                        .get(index + 1)
+                        .is_some_and(|next| selection.end == next.start)
+                {
+                    // Keep the boundary between replacements. A right-biased
+                    // anchor would follow the next insertion as well.
+                    has_adjacent_edits = true;
+                    snapshot.anchor_before(selection.end)
+                } else {
+                    snapshot.anchor_after(selection.head())
+                };
+                anchors.push(selection.map(|_| anchor));
+            }
+            drop(snapshot);
+
+            if has_adjacent_edits {
+                buffer.edit_non_coalesce(edits, autoindent_mode, cx);
+            } else {
+                buffer.edit(edits, autoindent_mode, cx);
+            }
+            anchors
+        })
     }
 
     /// If any empty selections is touching the start of its innermost containing autoclose

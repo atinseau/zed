@@ -183,58 +183,40 @@ impl Editor {
                     None
                 };
 
-                let selection_anchors = this.buffer.update(cx, |buffer, cx| {
-                    let snapshot = buffer.snapshot(cx);
+                let snapshot = display_map.buffer_snapshot();
+                let mut edits = Vec::new();
 
-                    let anchors = old_selections
-                        .iter()
-                        .map(|s| {
-                            let anchor = snapshot.anchor_after(s.head());
-                            s.map(|_| anchor)
-                        })
-                        .collect::<Vec<_>>();
+                // When pasting text without metadata (e.g. copied from an
+                // external editor using multiple cursors) and the number of
+                // lines matches the number of selections, distribute one
+                // line per cursor instead of pasting the whole text at each.
+                let lines: Vec<&str> = clipboard_text.split('\n').collect();
+                let distribute_lines =
+                    old_selections.len() > 1 && lines.len() == old_selections.len();
 
-                    let mut edits = Vec::new();
+                for (ix, selection) in old_selections.iter().enumerate() {
+                    let language = snapshot.language_at(selection.head());
+                    let range = selection.range();
 
-                    // When pasting text without metadata (e.g. copied from an
-                    // external editor using multiple cursors) and the number of
-                    // lines matches the number of selections, distribute one
-                    // line per cursor instead of pasting the whole text at each.
-                    let lines: Vec<&str> = clipboard_text.split('\n').collect();
-                    let distribute_lines =
-                        old_selections.len() > 1 && lines.len() == old_selections.len();
+                    let text_for_cursor: &str = if distribute_lines {
+                        lines[ix]
+                    } else {
+                        &clipboard_text
+                    };
 
-                    for (ix, selection) in old_selections.iter().enumerate() {
-                        let language = snapshot.language_at(selection.head());
-                        let range = selection.range();
+                    let (edit_range, edit_text) = if let Some(language) = language
+                        && language.name() == "Markdown"
+                    {
+                        edit_for_markdown_paste(snapshot, range, text_for_cursor, clipboard_is_url)
+                    } else {
+                        (range, Cow::Borrowed(text_for_cursor))
+                    };
 
-                        let text_for_cursor: &str = if distribute_lines {
-                            lines[ix]
-                        } else {
-                            &clipboard_text
-                        };
+                    edits.push((edit_range, edit_text));
+                }
 
-                        let (edit_range, edit_text) = if let Some(language) = language
-                            && language.name() == "Markdown"
-                        {
-                            edit_for_markdown_paste(
-                                &snapshot,
-                                range,
-                                text_for_cursor,
-                                clipboard_is_url,
-                            )
-                        } else {
-                            (range, Cow::Borrowed(text_for_cursor))
-                        };
-
-                        edits.push((edit_range, edit_text));
-                    }
-
-                    drop(snapshot);
-                    buffer.edit(edits, auto_indent_mode, cx);
-
-                    anchors
-                });
+                let selection_anchors =
+                    this.edit_with_carets(&old_selections, edits, auto_indent_mode, cx);
 
                 this.change_selections(Default::default(), window, cx, |s| {
                     s.select_anchors(selection_anchors);

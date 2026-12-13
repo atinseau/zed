@@ -950,6 +950,74 @@ fn test_ios_composition_over_adjacent_matches(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_ios_paste_over_adjacent_matches(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("«aˇ»a");
+    cx.update_editor(|editor, window, cx| {
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+        editor
+            .select_next(&SelectNext::default(), window, cx)
+            .expect("next occurrence");
+    });
+
+    cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+    cx.dispatch_action(Paste);
+    cx.dispatch_action(Paste);
+    cx.assert_editor_state("xxˇxxˇ");
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("xˇxˇ");
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("«aˇ»«aˇ»");
+    cx.dispatch_action(Redo);
+    cx.assert_editor_state("xˇxˇ");
+
+    cx.set_state("«ˇa»«aˇ»«aˇ» bˇ");
+    cx.write_to_clipboard(ClipboardItem::new_string("é\n😀\nabc\n!".into()));
+    cx.dispatch_action(Paste);
+    cx.assert_editor_state("éˇ😀ˇabcˇ b!ˇ");
+    cx.update_editor(|editor, window, cx| editor.replace_text_in_range(None, ".", window, cx));
+    cx.assert_editor_state("é.ˇ😀.ˇabc.ˇ b!.ˇ");
+}
+
+#[gpui::test]
+async fn test_ios_explicit_replacement_over_adjacent_matches(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|editor, window, cx| {
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+        editor.buffer().update(cx, |buffer, cx| {
+            buffer.set_group_interval(Duration::ZERO, cx)
+        });
+    });
+
+    for (before, range, caret) in [("«aˇ»a", 1..2, 4), ("a«aˇ»", 0..1, 2)] {
+        cx.set_state(before);
+        cx.update_editor(|editor, window, cx| {
+            editor
+                .select_next(&SelectNext::default(), window, cx)
+                .expect("next occurrence");
+            editor.replace_text_in_range(Some(range), "😀", window, cx);
+            assert_eq!(
+                editor
+                    .selected_text_range(false, window, cx)
+                    .expect("caret")
+                    .range,
+                caret..caret
+            );
+        });
+        cx.update_editor(|editor, window, cx| editor.replace_text_in_range(None, "!", window, cx));
+        cx.assert_editor_state("😀!ˇ😀!ˇ");
+        cx.dispatch_action(Undo);
+        cx.assert_editor_state("😀ˇ😀ˇ");
+        cx.dispatch_action(Undo);
+        cx.assert_editor_state("«aˇ»«aˇ»");
+        cx.dispatch_action(Redo);
+        cx.assert_editor_state("😀ˇ😀ˇ");
+    }
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

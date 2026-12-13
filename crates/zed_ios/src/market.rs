@@ -1062,6 +1062,7 @@ impl Workspace {
         for language in self.syntax_languages() {
             language.set_theme(theme.syntax());
         }
+        self.preview.set_theme(theme.clone());
         GlobalTheme::update_theme(cx, theme);
         cx.refresh_windows();
         cx.notify();

@@ -1,6 +1,8 @@
 use super::*;
 #[path = "panes.rs"]
 pub(super) mod panes;
+#[path = "preview.rs"]
+pub(super) mod preview;
 #[path = "snippets_view.rs"]
 mod snippets_view;
 #[path = "tools_view.rs"]
@@ -367,6 +369,7 @@ impl Workspace {
             }
             for (name, _, caption) in self.file_commands(false, false, cx) {
                 if !read_only
+                    || name.starts_with("md-")
                     || name.contains("::")
                     || name == "axis"
                     || Method::from_command(name).is_some()
@@ -1653,7 +1656,7 @@ impl Workspace {
         };
         content
             .child(
-                self.pane_field(
+                self.markdown_field(
                     field
                         .flex()
                         .min_w_0()
@@ -1662,6 +1665,7 @@ impl Workspace {
                         .overflow_hidden()
                         .capture_any_mouse_down(request_keyboard)
                         .child(active.editor.clone()),
+                    window,
                     cx,
                 ),
             )
@@ -1693,6 +1697,13 @@ impl Workspace {
         cx: &App,
     ) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut commands = Vec::new();
+        if self.markdown_active() {
+            commands.extend([
+                ("md-view", "eye", "Aperçu Markdown"),
+                ("md-side", "split", "Aperçu à côté"),
+                ("md-follow", "file_markdown", "Suivre les Markdown"),
+            ]);
+        }
         if grouped {
             commands.push(("panes-menu", "split", "Volets…"));
             commands.push(("tabs-menu", "file_multiple", "Onglets…"));
@@ -1892,6 +1903,9 @@ impl Workspace {
             return;
         }
         match command {
+            "md-view" => self.open_markdown(preview::Mode::Single, "", window, cx),
+            "md-side" => self.open_markdown(preview::Mode::Side, "", window, cx),
+            "md-follow" => self.open_markdown(preview::Mode::Follow, "", window, cx),
             "save" | "save-plain" => self.save(window, cx),
             "blame" => self.blame_action(blame::Action::Gutter, window, cx),
             "inline-blame" => self.blame_action(blame::Action::Inline, window, cx),
@@ -2031,7 +2045,11 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let hidden = !self.wide_layout(window) && self.compact_panel;
+        let mut hidden = !self.wide_layout(window) && self.compact_panel;
+        if matches!(action, PanelAction::Editor(_)) && self.preview.single_focus(tab).is_some() {
+            self.preview.hide_single();
+            hidden = true;
+        }
         self.compact_panel = false;
         self.focus(window, cx);
         let name = match action {
@@ -2889,6 +2907,7 @@ impl Render for Workspace {
                 .pr(safe.right)
                 .pb(safe.bottom.max(keyboard_area(window)));
         }
+        self.reconcile_markdown(window, cx);
         self.prepare_palette(window, cx);
         let safe = window.insets().safe_area;
         let keyboard = keyboard_area(window);
@@ -3753,6 +3772,21 @@ impl Render for Workspace {
                     )
                 },
             ))
+            .on_action(
+                cx.listener(|w, _: &markdown_preview::OpenPreview, window, cx| {
+                    w.open_markdown(preview::Mode::Single, "", window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |w, _: &markdown_preview::OpenPreviewToTheSide, window, cx| {
+                    w.open_markdown(preview::Mode::Side, "", window, cx)
+                },
+            ))
+            .on_action(cx.listener(
+                |w, _: &markdown_preview::OpenFollowingPreview, window, cx| {
+                    w.open_markdown(preview::Mode::Follow, "", window, cx)
+                },
+            ))
             .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
                 workspace.present(Form::Find, window, cx)
             }))
@@ -3995,6 +4029,9 @@ impl PanelAction {
             Self::File("file-diff") => "git::OpenFileDiff".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
+            Self::File("md-view") => "markdown::OpenPreview".into(),
+            Self::File("md-side") => "markdown::OpenPreviewToTheSide".into(),
+            Self::File("md-follow") => "markdown::OpenFollowingPreview".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),
             Self::File("word-completion") => "editor::ShowWordCompletions".into(),
             Self::File("go-line") => "go_to_line::Toggle".into(),

@@ -91,6 +91,7 @@ actions!(
 );
 
 enum Completion {
+    Markdown(view::preview::Mode, String),
     PrepareEntry(entry_rename::Intent),
     BrowseTree(Option<String>),
     ReplayEntry(entry_rename::Direction),
@@ -251,9 +252,13 @@ fn prepare_document(path: &str, operation: &Operation) {
     if matches!(
         operation,
         Operation::Read | Operation::NewFile | Operation::Copy(_)
-    ) && let Err(error) = languages::prepare(path)
-    {
-        eprintln!("Grammar: {error:#}");
+    ) {
+        if let Err(error) = languages::prepare(path) {
+            eprintln!("Grammar: {error:#}");
+        }
+        if languages::markdown(path) {
+            languages::markdown_languages();
+        }
     }
 }
 
@@ -371,6 +376,7 @@ struct Workspace {
     file_menu_open: bool,
     submenu: view::panes::Menu,
     split: Option<view::panes::Split>,
+    preview: view::preview::State,
     market: market::Market,
     history_queue: thread_history::Queue,
     position_task: Option<gpui::Task<()>>,
@@ -453,6 +459,7 @@ impl Workspace {
             file_menu_open: false,
             submenu: Default::default(),
             split: None,
+            preview: Default::default(),
             project: None,
             locals: Vec::new(),
             project_refresh: None,
@@ -504,7 +511,11 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active)
             && (self.wide_layout(window) || !self.compact_panel)
         {
-            window.focus(&tab.editor.focus_handle(cx), cx);
+            if let Some(focus) = self.preview.single_focus(tab) {
+                window.focus(focus, cx);
+            } else {
+                window.focus(&tab.editor.focus_handle(cx), cx);
+            }
         } else {
             // Keyboard dismissal is deferred. Invalidate the last painted UIKit handler now.
             window.blur(cx);
@@ -620,6 +631,9 @@ impl Workspace {
             Form::Trust(..) | Form::Close(..) => "",
         };
         self.tree_menu = false;
+        if matches!(form, Form::Find | Form::GoToLine) {
+            self.preview.hide_single();
+        }
         self.suspend_find();
         self.clear_find(cx);
         let mut target = self
@@ -1475,6 +1489,8 @@ impl Workspace {
                             this.jump(position, window, cx);
                         } else if let Some(Completion::Reveal(hit)) = completion {
                             this.reveal_hit(&hit, window, cx);
+                        } else if let Some(Completion::Markdown(mode,heading))=completion {
+                            this.open_markdown(mode, &heading, window,cx);
                         }
                     }
                     Ok(Reply::Created(parent)) => {
@@ -1779,6 +1795,9 @@ impl Workspace {
             if text.read_only {
                 buffer.set_capability(language::Capability::Read, cx);
             }
+            if languages::markdown(&path) {
+                buffer.set_language_registry(self.preview.registry(cx));
+            }
             if let Some(language) = language.clone() {
                 buffer.set_language_async(Some(language), cx);
             }
@@ -1823,6 +1842,17 @@ impl Workspace {
                     .is_some_and(|t| t.editor == *editor)
                 {
                     this.queue_positions(cx);
+                }
+                if matches!(
+                    event,
+                    EditorEvent::BufferEdited | EditorEvent::SelectionsChanged { local: true }
+                ) {
+                    this.sync_markdown(
+                        editor,
+                        matches!(event, EditorEvent::BufferEdited),
+                        window,
+                        cx,
+                    );
                 }
                 if !matches!(event, EditorEvent::BufferEdited) {
                     return;
@@ -2289,6 +2319,7 @@ impl Workspace {
         // Theme and HTML restoration can finish while these tabs are still private.
         self.split = None;
         self.closed.clear();
+        self.preview.view = None;
         self.alternate = None;
         self.tabs = tabs;
         self.sync_html(cx);
@@ -2478,6 +2509,58 @@ pub fn run() -> Result<()> {
             }
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
+                    KeyBinding::new("cmd-shift-v", markdown_preview::OpenPreview, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k v",
+                        markdown_preview::OpenPreviewToTheSide,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-shift-v",
+                        markdown_preview::CloseAndReturnToEditor,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "escape",
+                        markdown_preview::CloseAndReturnToEditor,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new("up", markdown_preview::ScrollUp, Some("MarkdownPreview")),
+                    KeyBinding::new(
+                        "down",
+                        markdown_preview::ScrollDown,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "pageup",
+                        markdown_preview::ScrollPageUp,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "pagedown",
+                        markdown_preview::ScrollPageDown,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-up",
+                        markdown_preview::ScrollToTop,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-down",
+                        markdown_preview::ScrollToBottom,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "alt-up",
+                        markdown_preview::ScrollUpByItem,
+                        Some("MarkdownPreview"),
+                    ),
+                    KeyBinding::new(
+                        "alt-down",
+                        markdown_preview::ScrollDownByItem,
+                        Some("MarkdownPreview"),
+                    ),
                     KeyBinding::new("cmd-f", zed_actions::buffer_search::Deploy::find(), None),
                     KeyBinding::new(
                         "cmd-e",

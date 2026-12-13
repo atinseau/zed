@@ -7319,6 +7319,9 @@ async fn run_resume_stage(
 ) -> Result<()> {
     use std::time::Duration;
     wait_for_storage(view, cx).await?;
+    if let Some(mode) = stage.strip_prefix("tree-md-") {
+        return markdown_stage(view, mode, id, cx).await;
+    }
     if stage.starts_with("tree-") {
         return tree_stage(view, stage, id, cx).await;
     }
@@ -9198,6 +9201,334 @@ async fn buffer_find_stage(
     view.update_in(cx, |w, window, cx| -> Result<()> {
         w.close(w.active, window, cx);
         ensure!(w.form.is_none() && w.tabs.len() == 5, "Close sample");
+        Ok(())
+    })??;
+    Ok(())
+}
+
+async fn markdown_ready(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..300 {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(16))
+            .await;
+        if view.read_with(cx, |w, cx| {
+            let Some(v) = &w.preview.view else {
+                return false;
+            };
+            let m = v.markdown.read(cx);
+            let e = &w.tabs[w.active].editor;
+            v.id == e.entity_id()
+                && !m.is_parsing()
+                && m.parsed_markdown_snapshot().source.as_ref() == e.read(cx).text(cx)
+                && v.scroll.bounds().size.height > px(0.)
+        })? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "Preview timeout {:?}",
+        view.read_with(cx, |w, cx| w.preview.view.as_ref().map(|v| (
+            v.mode,
+            v.scroll.bounds(),
+            v.markdown.read(cx).is_parsing(),
+            w.notice.clone()
+        )))?
+    )
+}
+
+// Points in the fixed portrait QA fixture, relative to the preview's content viewport.
+async fn tap_markdown(
+    view: &gpui::WeakEntity<Workspace>,
+    x: f32,
+    y: f32,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |w, window, cx| {
+        let bounds = w.preview.view.as_ref().unwrap().scroll.bounds();
+        let scale = bounds.size.width / 470.;
+        let target = bounds.origin + gpui::point(scale * x, scale * y);
+        window.on_next_frame(move |window, cx| {
+            tap(target, window, cx);
+            let _ = tx.send(());
+        });
+        cx.notify();
+    })?;
+    rx.await?;
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(180))
+        .await;
+    Ok(())
+}
+
+async fn markdown_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    mode: &str,
+    id: uuid::Uuid,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    use view::preview::Mode;
+    for (width, height, expected) in [
+        (340., 510., Some(false)),
+        (660., 212., Some(true)),
+        (570., 767., Some(false)),
+        (855., 490., Some(true)),
+        (340., 230., None),
+        (680., 140., None),
+    ] {
+        ensure!(
+            view::preview::split_axis(gpui::size(px(width), px(height))) == expected,
+            "Layout {width} {height}"
+        );
+    }
+    let delay =
+        |cx: &gpui::AsyncWindowContext| cx.background_executor().timer(Duration::from_millis(100));
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 1 && w.tabs[0].path == "duo.txt",
+            "Initial {}",
+            w.notice
+        );
+        if mode != "local" {
+            let remote = if mode == "mac" {
+                storage::paired().context("Pair")?.server
+            } else {
+                w.settings.servers.first().cloned().context("Manual")?
+            };
+            w.open_project(Project::Server(remote), window, cx);
+        }
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        w.sidebar = false;
+        w.compact_panel = false;
+        w.choose("docs/guide.md".into(), false, window, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    let editor = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let tab = w.tabs.get(w.active).context("Guide")?;
+        ensure!(
+            tab.path == "docs/guide.md" && tab.language_name().as_ref() == "Markdown",
+            "Source {} {}",
+            tab.path,
+            w.notice
+        );
+        window.focus(&tab.editor.focus_handle(cx), cx);
+        Ok(tab.editor.clone())
+    })??;
+    picker_keystroke(view, "cmd-shift-v", cx).await?;
+    markdown_ready(view, cx).await?;
+    let (token, source) = view.read_with(cx, |w, cx| -> Result<_> {
+        let v = w.preview.view.as_ref().context("Missing")?;
+        let parsed = v.markdown.read(cx).parsed_markdown_snapshot();
+        ensure!(
+            v.mode == Mode::Single
+                && parsed.heading_slugs.contains_key("fin")
+                && parsed.root_block_starts.len() > 24,
+            "Parse {} {:?}",
+            parsed.root_block_starts.len(),
+            parsed.heading_slugs
+        );
+        ensure!(
+            parsed.languages_by_name.iter().next().is_some(),
+            "Syntax highlighting"
+        );
+        Ok((v.markdown.entity_id(), parsed.source.clone()))
+    })??;
+    if mode == "local" {
+        storage::atomic(
+            &storage::data().join(format!("qa-md-single-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1450))
+            .await;
+    }
+    for (key, down) in [
+        ("down", true),
+        ("up", false),
+        ("pagedown", true),
+        ("pageup", false),
+        ("alt-down", true),
+        ("alt-up", false),
+        ("cmd-down", true),
+        ("cmd-up", false),
+    ] {
+        let before = view.read_with(cx, |w, _| {
+            w.preview.view.as_ref().unwrap().scroll.offset().y
+        })?;
+        picker_keystroke(view, key, cx).await?;
+        delay(cx).await;
+        let (after, max) = view.read_with(cx, |w, _| {
+            let v = w.preview.view.as_ref().unwrap();
+            (v.scroll.offset().y, v.scroll.max_offset().y)
+        })?;
+        ensure!(
+            if down { after < before } else { after > before },
+            "Scroll {key} {before:?} -> {after:?}, max={max:?}"
+        );
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        for href in [
+            "https://example.invalid",
+            "../../private",
+            "file:///tmp/x",
+            "%2e%2e/%2e%2e/out",
+            ".git/config",
+            "#unknown",
+        ] {
+            ensure!(
+                w.markdown_link(token, &source, href, window, cx).is_err(),
+                "Should reject {href}"
+            );
+        }
+        Ok(())
+    })??;
+    tap_markdown(view, 125., 38., cx).await?;
+    ensure!(
+        view.update_in(cx, |_, window, cx| editor.update(cx, |e, cx| e
+            .selected_text_range(false, window, cx)
+            .is_some_and(|s| (2..16).contains(&s.range.start))))?,
+        "Touch to source"
+    );
+    tap_markdown(view, 129., 585., cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .preview
+            .view
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset()
+            .y
+            < px(-100.))?,
+        "Heading"
+    );
+    picker_keystroke(view, "cmd-up", cx).await?;
+    delay(cx).await;
+    let first = source.find("[ ]").context("Marker")?;
+    tap_markdown(view, 59., 98., cx).await?;
+    markdown_ready(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            editor.read(cx).text(cx).contains("[x] Relire") && w.tabs[w.active].dirty,
+            "Task edit"
+        );
+        ensure!(
+            w.toggle_markdown_task(token, &source, first..first + 3, true, window, cx)
+                .is_err(),
+            "Stale task"
+        );
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        Ok(())
+    })??;
+    markdown_ready(view, cx).await?;
+    picker_keystroke(view, "cmd-shift-v", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.preview.view.is_none()
+                && editor.focus_handle(cx).is_focused(window)
+                && editor.read(cx).text(cx) == source.as_ref(),
+            "Back to editor"
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-k", cx).await?;
+    picker_keystroke(view, "v", cx).await?;
+    markdown_ready(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let v = w.preview.view.as_ref().context("Side")?;
+        ensure!(
+            v.mode == Mode::Side && view::preview::split_axis(v.viewport).is_some(),
+            "Split {:?}",
+            v.viewport
+        );
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.update(cx, |e, cx| {
+            e.set_selected_text_range(2..16, window, cx);
+            e.replace_text_in_range(None, "Journal de bord", window, cx);
+        });
+        Ok(())
+    })??;
+    markdown_ready(view, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, cx| w
+            .preview
+            .view
+            .as_ref()
+            .unwrap()
+            .markdown
+            .read(cx)
+            .parsed_markdown_snapshot()
+            .source
+            .starts_with("# Journal de bord"))?,
+        "Live"
+    );
+    if mode == "local" {
+        storage::atomic(
+            &storage::data().join(format!("qa-md-side-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1450))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| {
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        window.dispatch_action(Box::new(markdown_preview::OpenFollowingPreview), cx);
+        w.focus(window, cx);
+    })?;
+    markdown_ready(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let v = w.preview.view.as_ref().context("Follow")?;
+        ensure!(
+            v.mode == Mode::Follow && editor.read(cx).text(cx) == source.as_ref(),
+            "Restored"
+        );
+        w.markdown_link(
+            v.markdown.entity_id(),
+            &source,
+            "notes%20duo.md#annexe",
+            window,
+            cx,
+        )
+    })??;
+    wait_for_storage(view, cx).await?;
+    markdown_ready(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs[w.active].path == "docs/notes duo.md"
+                && w.preview
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.mode == Mode::Follow
+                        && v.markdown.read(cx).source().contains("Été 🦀")),
+            "Linked document {}",
+            w.notice
+        );
+        let index = w
+            .tabs
+            .iter()
+            .position(|t| t.editor == editor)
+            .context("Original tab")?;
+        w.activate(index, window, cx);
+        Ok(())
+    })??;
+    markdown_ready(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        let v = w.preview.view.as_ref().context("Following")?;
+        ensure!(
+            v.mode == Mode::Follow
+                && v.id == editor.entity_id()
+                && v.markdown.read(cx).source() == &source
+                && !w.tabs[w.active].dirty,
+            "Follow update"
+        );
         Ok(())
     })??;
     Ok(())

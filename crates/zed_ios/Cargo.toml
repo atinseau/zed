@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 anyhow.workspace = true
 reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots","blocking"]}
 url.workspace = true
+urlencoding.workspace = true
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
 sha2.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -44,6 +45,9 @@ gpui_platform.workspace = true
 gpui_platform_ios = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 language.workspace = true
 lsp.workspace = true
+markdown.workspace = true
+markdown_preview.workspace = true
+tree-sitter-md.workspace = true
 project.workspace = true
 serde_json_lenient.workspace = true
 release_channel.workspace = true

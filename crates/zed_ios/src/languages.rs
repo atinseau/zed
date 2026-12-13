@@ -29,7 +29,17 @@ pub fn is_html(path: &str) -> bool {
     })
 }
 
+pub fn markdown(file: &str) -> bool {
+    matches!(
+        suffix(file).to_ascii_lowercase().as_str(),
+        "md" | "mdx" | "mdwn" | "mdc" | "markdown"
+    )
+}
+
 pub fn name(file: &str) -> &'static str {
+    if markdown(file) {
+        return "Markdown";
+    }
     match suffix(file) {
         "rs" => "Rust",
         "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
@@ -72,7 +82,16 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
         ($directory:literal, $grammar:expr) => {
             grammar!($directory, $grammar, query!($directory, "indents"))
         };
-        ($directory:literal, $grammar:expr, $indents:expr) => {{
+        ($directory:literal, $grammar:expr, $indents:expr) => {
+            grammar!(
+                $directory,
+                $grammar,
+                $indents,
+                query!($directory, "overrides"),
+                None
+            )
+        };
+        ($directory:literal, $grammar:expr, $indents:expr,$overrides:expr,$injections:expr) => {{
             static LANGUAGE: std::sync::LazyLock<Result<Arc<Language>>> =
                 std::sync::LazyLock::new(|| {
                     let config = toml::from_str(include_str!(concat!(
@@ -85,7 +104,8 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
                             outline: query!($directory, "outline"),
                             highlights: query!($directory, "highlights"),
                             brackets: query!($directory, "brackets"),
-                            overrides: query!($directory, "overrides"),
+                            overrides: $overrides,
+                            injections: $injections,
                             text_objects: query!($directory, "textobjects"),
                             indents: $indents,
                             ..Default::default()
@@ -99,6 +119,13 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
         }};
     }
     let language = match name(file) {
+        "Markdown" => grammar!(
+            "markdown",
+            tree_sitter_md::LANGUAGE,
+            query!("markdown", "indents"),
+            None,
+            query!("markdown", "injections")
+        ),
         "Rust" => grammar!("rust", tree_sitter_rust::LANGUAGE),
         "JavaScript" => grammar!("javascript", tree_sitter_typescript::LANGUAGE_TSX),
         "TypeScript" => grammar!("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -112,4 +139,60 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
         _ => return Ok(None),
     };
     Ok(Some(language))
+}
+
+pub fn markdown_registry(cx: &gpui::App) -> Arc<language::LanguageRegistry> {
+    let registry = Arc::new(language::LanguageRegistry::new(
+        cx.background_executor().clone(),
+    ));
+    for lang in markdown_languages() {
+        registry.add(lang.clone());
+    }
+    registry.set_theme(cx.theme().clone());
+    registry
+}
+
+// Prime the grammar queries on the storage worker before the editor asks for the registry.
+pub fn markdown_languages() -> &'static [Arc<Language>] {
+    static LANGUAGES: std::sync::LazyLock<Vec<Arc<Language>>> = std::sync::LazyLock::new(|| {
+        let mut result = Vec::new();
+        let inline = || -> Result<_> {
+            let config = toml::from_str(include_str!(
+                "../../grammars/src/markdown-inline/config.toml"
+            ))?;
+            let lang = Language::new(config, Some(tree_sitter_md::INLINE_LANGUAGE.into()))
+                .with_queries(LanguageQueries {
+                    highlights: Some(
+                        include_str!("../../grammars/src/markdown-inline/highlights.scm").into(),
+                    ),
+                    injections: Some(
+                        include_str!("../../grammars/src/markdown-inline/injections.scm").into(),
+                    ),
+                    ..Default::default()
+                })?;
+            Ok(Arc::new(lang))
+        };
+        match inline() {
+            Ok(lang) => result.push(lang),
+            Err(e) => eprintln!("Markdown inline: {e:#}"),
+        }
+        for file in [
+            "code.rs",
+            "code.js",
+            "code.ts",
+            "code.tsx",
+            "code.py",
+            "code.go",
+            "code.c",
+            "code.json",
+            "code.css",
+            "code.yaml",
+        ] {
+            if let Ok(Some(lang)) = prepare(file) {
+                result.push(lang);
+            }
+        }
+        result
+    });
+    &LANGUAGES
 }

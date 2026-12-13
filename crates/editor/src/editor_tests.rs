@@ -772,30 +772,44 @@ fn test_ios_folded_replacement(cx: &mut TestAppContext) {
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
-    cx.add_window(|window, cx| {
-        let buffer = MultiBuffer::build_simple("foo abc foo xyz", cx);
-        let mut editor = build_editor(buffer, window, cx);
-        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([
-                MultiBufferOffset(0)..MultiBufferOffset(3),
-                MultiBufferOffset(8)..MultiBufferOffset(11),
-            ]);
+    for (first, next) in [(0..3, 8..11), (8..11, 0..3)] {
+        cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("foo abc foo xyz", cx);
+            let mut editor = build_editor(buffer, window, cx);
+            editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+            editor.set_selected_text_range(first, window, cx);
+            editor
+                .select_next(&SelectNext::default(), window, cx)
+                .expect("next occurrence");
+            editor.replace_ios_text_in_range(8..usize::MAX, "", window, cx);
+            assert_eq!(editor.text(cx), "foo abc foo xyz");
+            let selected = editor
+                .selected_text_range(false, window, cx)
+                .expect("selection");
+            assert_eq!(selected.range, next);
+            editor.replace_text_in_range(Some(selected.range), "", window, cx);
+            assert_eq!(editor.text(cx), " abc  xyz");
+            let caret = editor
+                .selected_text_range(false, window, cx)
+                .expect("caret")
+                .range;
+            assert_eq!(caret, 5..5);
+            let editable = editor
+                .text_input_editable_range(window, cx)
+                .expect("editable range");
+            assert!(editable.start < caret.start);
+            editor.replace_text_in_range(Some(caret.start - 1..caret.start), "", window, cx);
+            assert_eq!(editor.text(cx), " abc xyz");
+            assert_eq!(
+                editor.selections.ranges(&editor.display_snapshot(cx)),
+                vec![
+                    MultiBufferOffset(0)..MultiBufferOffset(0),
+                    MultiBufferOffset(4)..MultiBufferOffset(4)
+                ]
+            );
+            editor
         });
-        editor.replace_ios_text_in_range(8..usize::MAX, "", window, cx);
-        assert_eq!(editor.text(cx), "foo abc foo xyz");
-        editor.replace_ios_text_in_range(8..11, "", window, cx);
-        assert_eq!(editor.text(cx), " abc  xyz");
-        editor.replace_ios_text_in_range(4..5, "", window, cx);
-        assert_eq!(editor.text(cx), " abc xyz");
-        assert_eq!(
-            editor.selections.ranges(&editor.display_snapshot(cx)),
-            vec![
-                MultiBufferOffset(0)..MultiBufferOffset(0),
-                MultiBufferOffset(4)..MultiBufferOffset(4)
-            ]
-        );
-        editor
-    });
+    }
 
     let long_cluster = format!("a{}", "\u{301}".repeat(32));
     for (first, second) in [

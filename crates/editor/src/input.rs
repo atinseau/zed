@@ -2878,9 +2878,19 @@ impl Editor {
     }
 
     fn ios_selection(&self, buffer: &MultiBufferSnapshot) -> Selection<MultiBufferOffsetUtf16> {
-        self.selections
+        let newest = self
+            .selections
             .newest_anchor()
-            .map(|anchor| anchor.to_offset_utf16(buffer))
+            .map(|anchor| anchor.to_offset_utf16(buffer));
+        // After Select Next wraps, the newest caret can be at the start of the
+        // document. UIKit won't send deleteBackward there, even for other carets.
+        if newest.end.0.0 == 0
+            && self.selections.count() > 1
+            && let Some(last) = self.selections.disjoint_anchors().last()
+        {
+            return last.map(|anchor| anchor.to_offset_utf16(buffer));
+        }
+        newest
     }
 
     fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
@@ -2901,8 +2911,8 @@ impl Editor {
     ) {
         let snapshot = self.display_snapshot(cx);
         let buffer = snapshot.buffer_snapshot();
-        let newest = self.ios_selection(buffer);
-        let head = newest.head().0.0 as isize;
+        let primary = self.ios_selection(buffer);
+        let head = primary.head().0.0 as isize;
         let start = MultiBufferOffsetUtf16(OffsetUtf16(range.start));
         let end = MultiBufferOffsetUtf16(OffsetUtf16(range.end));
         if self.read_only(cx)
@@ -2921,19 +2931,19 @@ impl Editor {
             self.finish_ios_composition(window, cx);
         }
 
-        // UIKit reports only the newest selection or its preceding composed character.
+        // UIKit reports only the primary selection or its preceding composed character.
         // Its UTF-16 length need not match the character at any other caret.
         let backspace = self.selections.count() > 1
             && text.is_empty()
-            && newest.is_empty()
-            && end == newest.end
+            && primary.is_empty()
+            && end == primary.end
             && start == previous_grapheme_start(buffer, end);
         let mut selections = self
             .selections
             .all_unexpanded::<MultiBufferOffsetUtf16>(&snapshot);
-        if backspace || (start != end && (start..end) == newest.range()) {
+        if backspace || (start != end && (start..end) == primary.range()) {
             for selection in &mut selections {
-                if selection.id == newest.id {
+                if selection.id == primary.id {
                     selection.start = start;
                 } else if text.is_empty() && selection.is_empty() {
                     selection.start = previous_grapheme_start(buffer, selection.end);
@@ -2944,7 +2954,7 @@ impl Editor {
             selections = vec![Selection {
                 start,
                 end,
-                ..newest
+                ..primary
             }];
         }
 
@@ -3059,12 +3069,8 @@ impl EntityInputHandler for Editor {
     ) -> Option<Range<usize>> {
         let marked = self.marked_text_range(window, cx);
         let snapshot = self.buffer.read(cx).read(cx);
-        let selection = self
-            .selections
-            .newest_anchor()
-            .start
-            .to_offset_utf16(&snapshot);
-        Some(ios_editable_range(&snapshot, selection.0.0, marked))
+        let selection = self.ios_selection(&snapshot);
+        Some(ios_editable_range(&snapshot, selection.start.0.0, marked))
     }
 
     #[cfg(any(target_os = "ios", test))]

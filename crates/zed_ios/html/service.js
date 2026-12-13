@@ -20,6 +20,24 @@ function afterWhitespace(text, offset) {
     return text.slice(offset).match(/[^\t\n\f\r ]/)?.[0] ?? ""
 }
 
+function attributeName(name) {
+    return name.replace(/[A-Z]/g, letter => letter.toLowerCase())
+}
+
+// The service keeps attribute spelling and collapses exact duplicates. Scan
+// the tag once so only the token being replaced is exempt from the check.
+function otherAttributes(text, tagStart, start, end) {
+    const names = new Set()
+    const scanner = service.createScanner(text, tagStart, undefined, true)
+    for (let token = scanner.scan(); token !== TokenType.EOS; token = scanner.scan()) {
+        if (token === TokenType.StartTagClose || token === TokenType.StartTagSelfClose) break
+        if (token !== TokenType.AttributeName) continue
+        if (scanner.getTokenOffset() === start && scanner.getTokenEnd() === end) continue
+        names.add(attributeName(scanner.getTokenText()))
+    }
+    return names
+}
+
 // Before a value the service can return an empty edit anywhere in the
 // whitespace after '='. Scan once for the full token, including its quotes.
 function attributeValue(text, start) {
@@ -280,7 +298,7 @@ function run({op,text,cursor}){
     // Rejected candidates don't count toward the result limit. Thousands of
     // data attributes can share one long replacement prefix.
     const prefixes = new Map()
-    let afterName, value, entitySuffix
+    let existingAttributes, afterName, value, entitySuffix
     let remaining = maxBytes
     for(const entry of service.doComplete(markup,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
@@ -308,6 +326,8 @@ function run({op,text,cursor}){
         let snippet = edit.newText
         const attribute = entry.kind === CompletionItemKind.Value || entry.kind === CompletionItemKind.Function
         if (attribute) {
+            existingAttributes ??= otherAttributes(masked, html.findNodeBefore(cursor).start, start, end)
+            if (existingAttributes.has(attributeName(entry.label))) continue
             // Learned data attributes always include a value placeholder.
             afterName ??= afterWhitespace(text, end)
             if (afterName === '"' || afterName === "'") continue

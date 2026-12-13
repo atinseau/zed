@@ -70,6 +70,9 @@ for (const [source, label, expected] of [
     ['🦀<img |src="photo">', "alt", '🦀<img alt="|" src="photo">'],
     ['<input | name="email">', "disabled", '<input disabled| name="email">'],
     ['<img a|lt="photo">', "alt", '<img alt|="photo">'],
+    ['<img S|RC="photo.jpg">', "src", '<img src|="photo.jpg">'],
+    ['<img SRC="a"><img sr|>', "src", '<img SRC="a"><img src="|">'],
+    ['<div data-k></div><div data-K data-|>', "data-k", '<div data-k></div><div data-K data-k="|">'],
     ["<img |/>", "alt", '<img alt="|"/>'],
     ["<input |", "disabled", "<input disabled|"],
     ['<div data-user></div><div data-u|="42"></div>', "data-user", '<div data-user></div><div data-user|="42"></div>'],
@@ -95,6 +98,22 @@ for (const [source, label, expected] of [
         assert.equal(item.start + item.caret, expected.indexOf("|"))
     })
 }
+
+test("skip other attributes on the same tag regardless of ASCII case", () => {
+    for (const [source, label] of [
+        ['<img |SRC="photo.jpg">', "src"],
+        ['<img sr| sRc="photo.jpg">', "src"],
+        ['<img SrC="photo.jpg" sr|>', "src"],
+        ['<img s|rc="a" SRC="b">', "src"],
+        ['<img s|rc="a" src="b">', "src"],
+        ['<input dis| DISABLED>', "disabled"],
+        ['<div data-user></div><div data-u| DATA-User="42">', "data-user"],
+        ['<button oncli| ONCLICK="click()">', "onclick"],
+    ]) {
+        const {items} = request("complete", source.replace("|", ""), source.indexOf("|"))
+        assert.ok(!items.some(item => item.label === label), source)
+    }
+})
 
 test("skip completions with ambiguous suffixes", () => {
     for (const [source, label] of [

@@ -194,6 +194,7 @@ struct Session {
     project: Project,
     directory: String,
     entries: Vec<Entry>,
+    listing_error: Option<String>,
     documents: VecDeque<(String, PreparedText)>,
     skipped: Vec<String>,
     active: String,
@@ -204,13 +205,13 @@ impl Session {
         let project = Project::local(name);
         let mut directory = parent(&active).to_owned();
         let list = |path: &str| list_directory(&project, path, None);
-        let entries = list(&directory).or_else(|error| {
+        let listing = list(&directory).or_else(|error| {
             if directory.is_empty() {
                 return Err(error);
             }
             directory.clear();
             list(&directory)
-        })?;
+        });
         if !active.is_empty()
             && !paths
                 .iter()
@@ -235,10 +236,18 @@ impl Session {
                 _ => skipped.push(path),
             }
         }
+        // A rescue copy can take the root over the listing limit. Direct reads
+        // still validate each saved path and pin its parent independently.
+        let (entries, listing_error) = match listing {
+            Ok(entries) => (entries, None),
+            Err(error) if documents.is_empty() => return Err(error),
+            Err(error) => (Vec::new(), Some(format!("Fichiers · {error:#}"))),
+        };
         Ok(Self {
             project,
             directory,
             entries,
+            listing_error,
             documents,
             skipped,
             active,
@@ -1263,16 +1272,16 @@ impl Workspace {
             .unwrap_or_default();
         self.tab_scroll.scroll_to_item(self.active);
         self.focus(window, cx);
+        let mut warnings = Vec::from_iter(session.listing_error);
         if !self.skipped.is_empty() {
-            self.message(
-                format!(
-                    "{} fichier(s) inaccessible(s) · {}",
-                    self.skipped.len(),
-                    self.skipped.join(", ")
-                ),
-                true,
-                cx,
-            );
+            warnings.push(format!(
+                "{} fichier(s) inaccessible(s) · {}",
+                self.skipped.len(),
+                self.skipped.join(", ")
+            ));
+        }
+        if !warnings.is_empty() {
+            self.message(warnings.join(" · "), true, cx);
         }
         cx.notify();
     }

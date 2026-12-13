@@ -1568,6 +1568,8 @@ async fn save_and_close_on_disk(
             ("rescue.rs", Operation::Copy("fn rescue() {}".into())),
         ] {
             if path == "rescue.rs" {
+                std::fs::create_dir(directory.join("nested"))?;
+                std::fs::write(directory.join("nested/note.txt"), "retained")?;
                 std::fs::File::create_new(directory.join(".DS_Store"))?;
                 for index in std::fs::read_dir(&directory)?.count()..storage::MAX_ENTRIES {
                     std::fs::File::create_new(directory.join(index.to_string()))?;
@@ -1597,6 +1599,32 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        view.update_in(cx, |workspace, window, cx| {
+            workspace.settings.recent = Some((project.name().to_owned(), "rescue.rs".into()));
+            workspace.settings.open_tabs = vec![
+                "nested/note.txt".into(),
+                "missing.txt".into(),
+                "rescue.rs".into(),
+            ];
+            workspace.restore(window, cx);
+        })?;
+        wait_for_storage(&view, cx).await?;
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            ensure!(workspace.error && workspace.entries.is_empty());
+            ensure!(workspace.notice.contains(&storage::MAX_ENTRIES.to_string()));
+            ensure!(
+                workspace.notice.contains("missing.txt") && workspace.skipped == ["missing.txt"]
+            );
+            ensure!(workspace.tabs.len() == 2 && workspace.active == 1);
+            ensure!(workspace.tabs[0].editor.read(cx).text(cx) == "retained");
+            let active = &workspace.tabs[workspace.active];
+            ensure!(
+                active.path == "rescue.rs" && active.editor.read(cx).text(cx) == "fn rescue() {}"
+            );
+            workspace.close(1, window, cx);
+            workspace.close(0, window, cx);
+            Ok(())
+        })??;
         let paths: Vec<_> = (0..MAX_RESTORED_TABS)
             .map(|index| {
                 let extension = if index == 0 { "rs" } else { "go" };
@@ -1607,6 +1635,7 @@ async fn save_and_close_on_disk(
             project,
             directory: String::new(),
             entries: Vec::new(),
+            listing_error: None,
             documents: paths
                 .iter()
                 .map(|path| {

@@ -13,6 +13,7 @@ use theme::{ActiveTheme, GlobalTheme, ThemeRegistry};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const EXPANDED: u64 = 12 * 1024 * 1024;
+const MANIFEST_LIMIT: usize = 64 * 1024;
 const MAX_PACKAGES: usize = 32;
 const MAX_INSTALLED_VARIANTS: usize = 512;
 const API: &str = "https://api.zed.dev/extensions";
@@ -422,7 +423,16 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
                 "Contenu non pris en charge"
             );
             let mut data = Vec::new();
-            entry.read_to_end(&mut data).await?;
+            if path == "extension.toml" {
+                // TOML allocates tokens and events even for fields we don't use.
+                entry
+                    .take(MANIFEST_LIMIT as u64 + 1)
+                    .read_to_end(&mut data)
+                    .await?;
+                ensure!(data.len() <= MANIFEST_LIMIT, "Manifeste supérieur à 64 Kio");
+            } else {
+                entry.read_to_end(&mut data).await?;
+            }
             ensure!(files.insert(path, data).is_none(), "Fichier en double");
         }
         Ok::<_, anyhow::Error>(files)
@@ -1055,14 +1065,21 @@ fn check_capacity() -> Result<()> {
 }
 
 #[cfg(target_env = "sim")]
-fn theme_archive(name: &str, extra: Option<&str>) -> Result<Vec<u8>> {
-    use std::io::Write;
-    let manifest = r#"id = "test"
+const TEST_MANIFEST: &str = r#"id = "test"
 name = "Test"
 version = "1.0.0"
 schema_version = 1
 themes = ["themes/test.json"]
 "#;
+
+#[cfg(target_env = "sim")]
+fn theme_archive(name: &str, extra: Option<&str>) -> Result<Vec<u8>> {
+    theme_archive_with_manifest(name, extra, TEST_MANIFEST)
+}
+
+#[cfg(target_env = "sim")]
+fn theme_archive_with_manifest(name: &str, extra: Option<&str>, manifest: &str) -> Result<Vec<u8>> {
+    use std::io::Write;
     let family = serde_json::json!({
         "name":"Test","author":"Test",
         "themes":[{"name":name,"appearance":"dark","style":{}}]
@@ -1150,6 +1167,20 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
         .err()
         .context("expanded archive accepted")?;
     ensure!(oversized.to_string().contains("trop volumineuse"));
+    let mut manifest = TEST_MANIFEST.to_owned();
+    manifest.push_str(&" ".repeat(MANIFEST_LIMIT - manifest.len()));
+    unpack(
+        "test",
+        theme_archive_with_manifest("Test", None, &manifest)?,
+    )?;
+    manifest.push(' ');
+    let oversized = unpack(
+        "test",
+        theme_archive_with_manifest("Test", None, &manifest)?,
+    )
+    .err()
+    .context("oversized manifest accepted")?;
+    ensure!(oversized.to_string().contains("Manifeste supérieur"));
     ensure!(unpack("test", theme_archive("Test", Some("unexpected.js"))?).is_err());
     ensure!(unpack("test", theme_archive("Test", Some("themes/test.json"))?).is_err());
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

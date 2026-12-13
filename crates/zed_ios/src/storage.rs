@@ -130,12 +130,14 @@ impl Remote {
             uri.path() == path && !path.contains("//") && !path.contains('\\'),
             "Chemin SSH non valide. Utilisez un chemin absolu sans . ni .."
         );
+        let port = uri.port().unwrap_or(22);
+        ensure!(port != 0, "Le port SSH doit être compris entre 1 et 65535");
         let root = if path.is_empty() { "." } else { path };
         Ok(Self {
             label: host.clone(),
             user: uri.username().to_owned(),
             host,
-            port: uri.port().unwrap_or(22),
+            port,
             root: root.to_owned(),
             paired_project: None,
             canonical_root: Default::default(),
@@ -502,6 +504,8 @@ pub(crate) fn check_regressions() -> Result<()> {
         "bob@mac/work\n",
         "bob:@mac/work",
         "bob@mac:/work",
+        "bob@mac:0/work",
+        "ssh://bob@mac:000",
         "ssh://ssh://bob@mac/work",
     ] {
         ensure!(
@@ -511,6 +515,8 @@ pub(crate) fn check_regressions() -> Result<()> {
     }
     ensure!(Remote::parse("ssh://bob@mac/projects/shared")?.root == "/projects/shared");
     ensure!(Remote::parse("bob@mac")?.root == ".");
+    ensure!(Remote::parse("bob@mac")?.port == 22);
+    ensure!(Remote::parse("bob@mac:65535")?.port == 65535);
     ensure!(Remote::parse("bob@mac/")?.root == "/");
     let simple = Remote::parse("ssh://bob@[::1]:2222/work/.config/v1.2/")?;
     ensure!(simple.host == "::1" && simple.port == 2222 && simple.root == "/work/.config/v1.2/");

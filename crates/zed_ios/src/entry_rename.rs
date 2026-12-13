@@ -813,6 +813,18 @@ impl Workspace {
             if !change.rebase(&mut t.path) {
                 continue;
             }
+            // A move may enter an excluded directory. Consent is local to
+            // this path, including when a parent is renamed.
+            if t.predictions.take().is_some() {
+                t.editor.update(cx, |e, cx| {
+                    e.set_edit_prediction_provider::<predictions::Provider>(
+                        None,
+                        editor::EditPredictionRequestTrigger::ProviderChanged,
+                        window,
+                        cx,
+                    )
+                });
+            }
             // Descendant directories retain their identity. A directly moved
             // file must use its new parent for the next coordinated save.
             if !source.folder {

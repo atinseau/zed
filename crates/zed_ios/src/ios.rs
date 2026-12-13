@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "predictions.rs"]
+mod predictions;
 #[path = "recents.rs"]
 pub(crate) mod recents;
 #[path = "remote_session.rs"]
@@ -141,6 +143,7 @@ impl LineEndings {
 }
 
 struct Document {
+    predictions: Option<predictions::Handle>,
     format_on_save: bool,
     pinned: bool,
     blame: blame::State,
@@ -1863,7 +1866,7 @@ impl Workspace {
             }
             editor
         });
-        let mut menu_visible = (false, false, 0, false, false, None);
+        let mut menu_visible = (false, false, 0, false, false, None, false);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
                 editor.read(cx).context_menu_visible(),
@@ -1875,6 +1878,7 @@ impl Workspace {
                 editor.read(cx).inlay_hints_enabled(),
                 editor.read(cx).has_editable_paired_hint(),
                 vim::ios_mode(editor.read(cx), cx),
+                editor.read(cx).has_active_edit_prediction(),
             );
             if visible != menu_visible {
                 menu_visible = visible;
@@ -1885,6 +1889,26 @@ impl Workspace {
             &editor,
             window,
             |this, editor, event: &EditorEvent, window, cx| {
+                if let Some(tab) = this
+                    .tabs
+                    .get(this.active)
+                    .filter(|tab| tab.editor == *editor)
+                    && let Some(handle) = &tab.predictions
+                {
+                    if editor.read(cx).selections.disjoint_anchors().len() != 1 {
+                        handle.provider.update(cx, predictions::Provider::reset);
+                    }
+                }
+                if matches!(event, EditorEvent::Blurred) {
+                    if let Some(p) = this
+                        .tabs
+                        .iter()
+                        .find(|t| t.editor == *editor)
+                        .and_then(|t| t.predictions.as_ref())
+                    {
+                        p.provider.update(cx, predictions::Provider::reset);
+                    }
+                }
                 if matches!(
                     event,
                     EditorEvent::SelectionsChanged { local: true }
@@ -1954,6 +1978,7 @@ impl Workspace {
         );
         Document {
             pinned: false,
+            predictions: None,
             format_on_save: false,
             blame: Default::default(),
             journal: Default::default(),
@@ -2590,6 +2615,18 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         Err(error) => eprintln!("Keymap failed: {error:#}"),
     }
     cx.bind_keys([
+        KeyBinding::new(
+            "ctrl-cmd-e",
+            editor::actions::ToggleEditPrediction,
+            Some("Editor"),
+        ),
+        KeyBinding::new("alt-tab",editor::actions::ShowEditPrediction,Some("Editor && !edit_prediction")),
+        KeyBinding::new("alt-tab",editor::actions::NextEditPrediction,Some("Editor && edit_prediction")),
+        KeyBinding::new("alt-shift-tab",editor::actions::PreviousEditPrediction,Some("Editor && edit_prediction")),
+        KeyBinding::new("ctrl-cmd-right",editor::actions::AcceptNextWordEditPrediction,Some("Editor && edit_prediction")),
+        KeyBinding::new("ctrl-cmd-down",editor::actions::AcceptNextLineEditPrediction,Some("Editor && edit_prediction")),
+        KeyBinding::new("tab",editor::actions::AcceptEditPrediction,Some("Editor && edit_prediction && edit_prediction_mode == eager && !showing_completions")),
+        KeyBinding::new("escape",editor::actions::Cancel,Some("Editor && edit_prediction && !showing_completions")),
         KeyBinding::new("cmd-=", image_viewer::ZoomIn, Some("ImageViewer")),
         KeyBinding::new("cmd-+", image_viewer::ZoomIn, Some("ImageViewer")),
         KeyBinding::new("cmd--", image_viewer::ZoomOut, Some("ImageViewer")),

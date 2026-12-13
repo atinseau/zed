@@ -9,6 +9,7 @@ pub(crate) enum Menu {
     Git,
     Panes,
     Tabs,
+    Predictions,
     Keys,
 }
 

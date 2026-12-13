@@ -1708,6 +1708,13 @@ impl Workspace {
                     )),
             );
         }
+        let provider = active.predictions.as_ref().map(|p| p.provider.read(cx));
+        let predicted = self.form.is_none()
+            && active.editor.read(cx).has_active_edit_prediction()
+            && provider.is_some_and(|p| p.count() > 0);
+        let status = provider
+            .and_then(|p| p.status)
+            .filter(|_| self.form.is_none());
         let field = div();
         #[cfg(target_env = "sim")]
         let field = if self.touch_test {
@@ -1741,7 +1748,52 @@ impl Workspace {
                 ),
             )
             .children(self.blame_footer(cx))
-            .when(show_keys, |element| {
+            .when(predicted || status.is_some(), |element| {
+                let mut strip = row()
+                    .h(px(43.))
+                    .flex_none()
+                    .bg(rgb(TITLE))
+                    .justify_between()
+                    .px_1();
+                if let Some(msg) = status {
+                    strip = strip.child(div().px_2().text_color(rgb(MUTED)).child(msg));
+                } else {
+                    if provider.is_some_and(|p| p.count() > 1) && available >= px(282.) {
+                        for (id, glyph) in [
+                            ("editor::PreviousEditPrediction", "chevron_left"),
+                            ("editor::NextEditPrediction", "chevron_right"),
+                        ] {
+                            strip = strip.child(button(
+                                cx,
+                                id,
+                                glyph,
+                                "",
+                                TEXT,
+                                move |w, window, cx| w.predict(id, window, cx),
+                            ));
+                        }
+                    }
+                    for (id, title) in [
+                        ("editor::AcceptNextWordEditPrediction", "Mot"),
+                        ("editor::AcceptNextLineEditPrediction", "Ligne"),
+                        ("editor::AcceptEditPrediction", "Tout"),
+                    ] {
+                        strip =
+                            strip.child(button(cx, id, "", title, BLUE, move |w, window, cx| {
+                                w.predict(id, window, cx)
+                            }));
+                    }
+                }
+                element.child(strip.child(button(
+                    cx,
+                    "predict-close",
+                    "close",
+                    "",
+                    TEXT,
+                    |w, window, cx| w.predict("predict-close", window, cx),
+                )))
+            })
+            .when(show_keys && !predicted && status.is_none(), |element| {
                 element.child(tools.child(button(
                     cx,
                     "keyboard",
@@ -1787,11 +1839,16 @@ impl Workspace {
                 ("md-follow", "file_markdown", "Suivre les Markdown"),
             ]);
         }
+        let predictions = self.prediction_options(cx);
         if grouped {
+            if !predictions.is_empty() {
+                commands.push(("prediction-menu", "code", "Prédictions…"));
+            }
             commands.push(("keys-menu", "code", "Modes Vim et Helix…"));
             commands.push(("panes-menu", "split", "Volets…"));
             commands.push(("tabs-menu", "file_multiple", "Onglets…"));
         } else {
+            commands.extend(predictions);
             commands.extend(self.modal_options());
             commands.extend(self.pane_options());
             commands.extend(self.tab_options());
@@ -2000,12 +2057,18 @@ impl Workspace {
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
         if matches!(
             command,
-            "git-menu" | "git-return" | "panes-menu" | "tabs-menu" | "keys-menu"
+            "git-menu"
+                | "git-return"
+                | "panes-menu"
+                | "tabs-menu"
+                | "keys-menu"
+                | "prediction-menu"
         ) {
             self.submenu = match command {
                 "git-menu" => Menu::Git,
                 "panes-menu" => Menu::Panes,
                 "tabs-menu" => Menu::Tabs,
+                "prediction-menu" => Menu::Predictions,
                 "keys-menu" => Menu::Keys,
                 _ => Menu::File,
             };
@@ -2034,6 +2097,10 @@ impl Workspace {
             return;
         }
         match command {
+            "editor::ToggleEditPrediction"
+            | "editor::ShowEditPrediction"
+            | "predict-model"
+            | "prediction-off" => self.predict(command, window, cx),
             "editor::AcceptInlayHint" => self.accept_hint(window, cx),
             "editor::ToggleAutoSignatureHelp" => self.toggle_signatures(window, cx),
             "svg-view" => self.open_embedded(true, preview::Mode::Single, window, cx),
@@ -2154,8 +2221,12 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        let options = if self.submenu == Menu::Keys {
-            let mut list = self.modal_options();
+        let options = if matches!(self.submenu, Menu::Keys | Menu::Predictions) {
+            let mut list = if self.submenu == Menu::Keys {
+                self.modal_options()
+            } else {
+                self.prediction_options(cx)
+            };
             list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
             list
         } else if matches!(self.submenu, Menu::Panes | Menu::Tabs) {
@@ -3497,7 +3568,7 @@ impl Render for Workspace {
                 },
             ))
             .when(self.tabs.get(self.active).is_some(), |d| {
-                panes::actions(d, cx)
+                predictions::actions(panes::actions(d, cx), cx)
                     .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
                         if w.form.is_none() {
                             cx.stop_propagation();
@@ -4339,7 +4410,7 @@ impl Render for Workspace {
 
 // On a Duo fold UIKit can report a keyboard notification for the outgoing
 // display. The input guide belongs to our actual view, in its own coordinates.
-fn keyboard_area(window: &Window) -> gpui::Pixels {
+pub(super) fn keyboard_area(window: &Window) -> gpui::Pixels {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return window.insets().ime.bottom;

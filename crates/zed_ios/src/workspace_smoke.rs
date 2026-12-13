@@ -2100,6 +2100,20 @@ thread_local! {
 thread_local! {
     static BLAME_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
 }
+thread_local! {
+    static BRANCH_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_branch(d: gpui::Div, name: &str) -> gpui::Div {
+    if name == "main" && std::env::var_os("ZED_IOS_SMOKE").is_some() {
+        d.on_children_prepainted(|bounds, _, _| {
+            if let Some(b) = bounds.first() {
+                BRANCH_POINT.set(Some(b.center()));
+            }
+        })
+    } else {
+        d
+    }
+}
 pub(super) fn locate_blame(d: gpui::Div, row: u32) -> gpui::Div {
     if row == 0 && std::env::var_os("ZED_IOS_SMOKE").is_some() {
         d.on_children_prepainted(|bounds, _, _| {
@@ -2288,6 +2302,19 @@ async fn git_block_buttons(
         })??;
         blame_buttons(view,&path,cx).await?;
         ensure!(std::fs::read_to_string(&file)?==work && std::fs::read(directory.join(".git/index"))?==index);
+        let status=run(GitCommand::Status,String::new())?;
+        run(GitCommand::Branch("duo/theme".into()),status.revision)?;
+        std::fs::write(&file,base)?;
+        let status=run(GitCommand::Status,String::new())?;
+        let staged=run(GitCommand::Stage(path.clone()),status.revision)?;
+        run(GitCommand::Commit("Revenir au thème clair".into()),staged.revision)?;
+        {
+            let repo=git2::Repository::open(&directory)?;
+            repo.remote("origin","/nonexistent/duo-remote")?;
+            repo.reference("refs/remotes/origin/feature",repo.head()?.target().context("missing head")?,false,"test")?;
+        }
+        branch_buttons(view,&path,&work,cx).await?;
+        ensure!(std::fs::read_to_string(&file)?==work);
         eprintln!("ZED_IOS_GIT_LOG_TOUCH_OK FileHistory · commit · diff · back · graph · search · index unchanged");
         Ok::<(),anyhow::Error>(())
     }.await;
@@ -5021,6 +5048,169 @@ async fn blame_buttons(
     })??;
     eprintln!(
         "ZED_IOS_BLAME_TOUCH_OK GPUI · gutter · inline · draft · shift · undo · commit · dismiss"
+    );
+    Ok(())
+}
+
+async fn branch_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    path: &str,
+    work: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update(cx, |w, cx| {
+        w.panel = Panel::Files;
+        w.compact_panel = false;
+        w.sidebar = false;
+        w.git_report = None;
+        cx.notify();
+    })?;
+    let (editor, _) = open_completion_file(view, path, cx).await?;
+    BRANCH_POINT.set(None);
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| e.set_selected_text_range(3..5, window, cx));
+        window.dispatch_action(Box::new(zed_actions::git::Switch), cx);
+    })?;
+    for _ in 0..600 {
+        if BRANCH_POINT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let r = w
+            .git_report
+            .as_ref()
+            .with_context(|| format!("Branch picker missing {}", w.git_error))?;
+        ensure!(r.branch == "duo/theme" && r.picker.as_ref().is_some_and(|p| p.entries.len() == 3));
+        ensure!(editor.read(cx).text(cx).contains("20;"));
+        w.present(Form::BranchFilter, window, cx);
+        w.input.update(cx, |e, cx| e.set_text("MAI", window, cx));
+        w.submit(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        let page = w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.picker.as_ref())
+            .context("Branch filter")?;
+        ensure!(page.entries.len() == 1 && page.entries[0].name == "main");
+        BRANCH_POINT.set(None);
+        w.run_git(GitCommand::Branches(Default::default()), cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    for _ in 0..300 {
+        if BRANCH_POINT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    if std::env::var_os("ZED_IOS_BRANCH_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_BRANCH_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let point = BRANCH_POINT.get().context("No main branch target")?;
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(point, window, cx);
+            let _ = sent.send(());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.git_report.as_ref().is_some_and(|r| r.branch == "main"),
+            "Switch failed {} {}",
+            w.notice,
+            w.git_error
+        );
+        ensure!(
+            w.tabs.len() == 1
+                && w.tabs[0].path == path
+                && w.tabs[0].editor.read(cx).text(cx) == work
+                && !w.tabs[0].dirty,
+            "Stale tab"
+        );
+        ensure!(
+            w.tabs[0].editor.update(cx, |e, cx| e
+                .selected_text_range(false, window, cx)
+                .map(|s| s.range))
+                == Some(3..5),
+            "Lost selection"
+        );
+        w.run_git(
+            GitCommand::Branches(source_control::branches::Query {
+                scope: source_control::branches::Scope::Remote,
+                ..Default::default()
+            }),
+            cx,
+        );
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let item = w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.picker.as_ref())
+            .and_then(|p| p.entries.first())
+            .context("remote")?;
+        ensure!(item.remote && item.name == "origin/feature");
+        w.present(
+            Form::TrackBranch(item.name.clone(), item.tip.clone()),
+            window,
+            cx,
+        );
+        ensure!(w.input.read(cx).text(cx) == "feature");
+        w.submit(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let report = w
+            .git_report
+            .as_ref()
+            .with_context(|| format!("track: {}", w.git_error))?;
+        let item = report
+            .picker
+            .as_ref()
+            .and_then(|p| p.entries.first())
+            .context("upstream")?;
+        ensure!(
+            report.branch == "main"
+                && !item.remote
+                && item.name == "feature"
+                && item.upstream.as_deref() == Some("origin/feature")
+        );
+        w.present(
+            Form::RenameBranch(item.name.clone(), item.tip.clone()),
+            window,
+            cx,
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text("duo review", window, cx));
+        w.submit(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx,|w,window,cx|->Result<()>{
+        ensure!(w.git_report.as_ref().is_some_and(|r|r.branch=="main" && r.branches.iter().any(|b|b=="duo-review")),"rename: {}",w.git_error);
+        close_completion_file(w, window, cx)
+    })??;
+    eprintln!(
+        "ZED_IOS_BRANCH_TOUCH_OK Switch · filter · main · reload · selection · upstream · rename"
     );
     Ok(())
 }

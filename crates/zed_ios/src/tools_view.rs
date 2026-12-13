@@ -1,4 +1,6 @@
 use super::*;
+#[path = "branch_view.rs"]
+pub(super) mod branch_view;
 #[path = "git_log_view.rs"]
 pub(super) mod git_log_view;
 
@@ -38,6 +40,11 @@ fn changes(diff: &str) -> gpui::Div {
 
 impl Workspace {
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if let Some(report) = &self.git_report
+            && let Some(page) = &report.picker
+        {
+            return self.branch_panel(panel, header, page, &report.branch, cx);
+        }
         if let Some(page) = self
             .git_report
             .as_ref()
@@ -194,10 +201,12 @@ impl Workspace {
                     r.child(button(
                         cx,
                         "git-branch",
-                        "git_branch_plus",
-                        "Branche",
+                        "arrow_right_left",
+                        "Branches",
                         BLUE,
-                        |this, window, cx| this.present(Form::Branch, window, cx),
+                        |this, window, cx| {
+                            this.branch_action(branch_switch::Intent::Open, window, cx)
+                        },
                     ))
                 }),
         );
@@ -328,11 +337,6 @@ impl Workspace {
                         |this, window, cx| this.present(Form::Commit, window, cx),
                     )),
             );
-        }
-        if !report.branches.is_empty() {
-            list = list
-                .child(note("Branches locales", BLUE))
-                .child(note(report.branches.join(" · "), TEXT));
         }
 
         panel.child(list)

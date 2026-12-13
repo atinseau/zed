@@ -205,10 +205,64 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
     )?;
     ensure!(!undone.files.iter().any(|file| file.staged));
     ensure!(
-        matches!(perform(project,&path,&Operation::Read,pin)?,Reply::Document(work,..) if work == text)
+        matches!(perform(project,&path,&Operation::Read,pin.clone())?,Reply::Document(work,..) if work == text)
     );
     eprintln!(
         "ZED_IOS_GIT_BLOCKS_OK {}",
+        if matches!(project, Project::Server(_)) {
+            "SSH"
+        } else {
+            "local"
+        }
+    );
+    let staged = run(Stage(path.clone()), &undone.revision)?;
+    let saved = run(Commit("Version Duo".into()), &staged.revision)?;
+    let refs = run(Branches(Default::default()), "")?
+        .picker
+        .context("Branch list")?
+        .entries;
+    let tip = |name: &str| {
+        refs.iter()
+            .find(|r| r.name == name && !r.remote)
+            .unwrap()
+            .tip
+            .clone()
+    };
+    let target = tip("duo/test");
+    let renamed = run(
+        RenameBranch {
+            name: "duo/test".into(),
+            new_name: "duo/review".into(),
+            tip: target.clone(),
+        },
+        &saved.revision,
+    )?;
+    ensure!(renamed.branch == "duo/review");
+    let switch = |dirty| Switch {
+        name: "main".into(),
+        tip: tip("main"),
+        dirty,
+    };
+    ensure!(run(switch(vec![path.clone()]), &renamed.revision).is_err());
+    let main = run(switch(vec![]), &renamed.revision)?;
+    ensure!(main.branch == "main" && main.switched_paths.contains(&path));
+    ensure!(
+        matches!(perform(project,&path,&Operation::Read,pin.clone())?,Reply::Document(work,..) if work.contains("édition depuis iOS") && !work.contains("premier bloc"))
+    );
+    let new = run(
+        Switch {
+            name: "duo/review".into(),
+            tip: target,
+            dirty: vec![],
+        },
+        &main.revision,
+    )?;
+    ensure!(
+        new.branch == "duo/review"
+            && matches!(perform(project,&path,&Operation::Read,pin)?,Reply::Document(work,..) if work==text)
+    );
+    eprintln!(
+        "ZED_IOS_BRANCH_OK {} · list · rename · draft · switch · UTF-8 · return",
         if matches!(project, Project::Server(_)) {
             "SSH"
         } else {

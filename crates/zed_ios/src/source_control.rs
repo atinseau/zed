@@ -6,6 +6,8 @@ use std::{fs, path::Path};
 
 #[path = "git_blame.rs"]
 pub mod blame;
+#[path = "git_branches.rs"]
+pub mod branches;
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_hunks.rs"]
@@ -31,6 +33,22 @@ pub enum Command {
     Unstage(String),
     Commit(String),
     Branch(String),
+    Branches(branches::Query),
+    Switch {
+        name: String,
+        tip: String,
+        dirty: Vec<String>,
+    },
+    TrackBranch {
+        name: String,
+        remote: String,
+        tip: String,
+    },
+    RenameBranch {
+        name: String,
+        tip: String,
+        new_name: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +74,10 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<hunks::Review>,
     pub branches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picker: Option<branches::Page>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched_paths: Vec<String>,
     pub author: String,
 }
 
@@ -368,6 +390,10 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     if matches!(request.command, Status | Init) {
         return Ok(current);
     }
+    if let Branches(query) = request.command {
+        current.picker = Some(branches::browse(&repo, &current.branch, query)?);
+        return Ok(current);
+    }
     if let Blame(path) = request.command {
         let head = current.head.context("Aucun commit dans ce dépôt")?;
         current.attribution = Some(blame::read(&repo, head, &path)?);
@@ -494,13 +520,34 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
                 &parent.iter().collect::<Vec<_>>(),
             )?;
         }
+        Switch { name, tip, dirty } => {
+            let paths = branches::switch(&repo, &current, &name, &tip, &dirty)?;
+            let mut fresh = snapshot(&repo)?;
+            fresh.switched_paths = paths;
+            return Ok(fresh);
+        }
+        TrackBranch { name, remote, tip } => {
+            branches::track(&repo, &name, &remote, &tip)?;
+            let mut fresh = snapshot(&repo)?;
+            fresh.picker = Some(branches::browse(
+                &repo,
+                &fresh.branch,
+                branches::Query {
+                    filter: name,
+                    scope: branches::Scope::Local,
+                    page: 0,
+                },
+            )?);
+            return Ok(fresh);
+        }
+        RenameBranch {
+            name,
+            tip,
+            new_name,
+        } => branches::rename(&repo, &name, &tip, &new_name)?,
         Branch(name) => {
-            ensure!(
-                name.len() <= 128
-                    && !name.starts_with('-')
-                    && git2::Reference::is_valid_name(&format!("refs/heads/{name}")),
-                "Nom de branche invalide"
-            );
+            branches::validate(&name)?;
+            ensure!(name.len() <= 128, "Nom de branche invalide");
             let target = repo
                 .head()
                 .and_then(|head| head.peel_to_commit())
@@ -550,6 +597,80 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn switch_preserves_other_staged_work_and_rejects_stale_tip() -> Result<()> {
+        let p = Project::new()?;
+        let initial = p.run(Init, &Report::default())?;
+        fs::write(p.0.join("a"), "A")?;
+        fs::write(p.0.join("b"), "B")?;
+        let status = p.run(Status, &initial)?;
+        let staged = p.run(Stage("a".into()), &status)?;
+        let staged = p.run(Stage("b".into()), &staged)?;
+        let base = p.run(Commit("base".into()), &staged)?;
+        let tip = base.head.unwrap().to_string();
+        p.run(Branch("second".into()), &base)?;
+        fs::write(p.0.join("a"), "changed")?;
+        let staged = p.run(Stage("a".into()), &p.run(Status, &base)?)?;
+        let second = p.run(Commit("other".into()), &staged)?;
+        fs::write(p.0.join("b"), "staged")?;
+        p.run(Stage("b".into()), &p.run(Status, &second)?)?;
+        fs::write(p.0.join("b"), "unstaged")?;
+        let status = p.run(Status, &second)?;
+        let change = |tip| Switch {
+            name: "main".into(),
+            tip,
+            dirty: vec!["b".into()],
+        };
+        assert!(
+            p.run(change(second.head.unwrap().to_string()), &status)
+                .is_err()
+        );
+        let main = p.run(change(tip), &status)?;
+        assert_eq!(main.switched_paths, ["a"]);
+        assert_eq!(fs::read_to_string(p.0.join("a"))?, "A");
+        assert_eq!(fs::read_to_string(p.0.join("b"))?, "unstaged");
+        let repo = Repository::open(&p.0)?;
+        let id = repo.index()?.get_path(Path::new("b"), 0).unwrap().id;
+        assert_eq!(repo.find_blob(id)?.content(), b"staged");
+        assert_eq!(main.files.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_names_do_not_escape_or_alias_head() -> Result<()> {
+        let p = Project::new()?;
+        let root = p.run(Init, &Report::default())?;
+        fs::write(p.0.join("a"), "test")?;
+        let staged = p.run(Stage("a".into()), &p.run(Status, &root)?)?;
+        let saved = p.run(Commit("initial".into()), &staged)?;
+        for name in [
+            "HEAD",
+            "-b",
+            "../x",
+            "refs/..",
+            "bad\0name",
+            "duo.lock",
+            "foo:bar",
+            "test@{1}",
+            "a/b/",
+        ] {
+            assert!(p.run(Branch(name.into()), &saved).is_err(), "{name:?}");
+            assert!(
+                p.run(
+                    Switch {
+                        name: name.into(),
+                        tip: saved.head.unwrap().to_string(),
+                        dirty: vec![]
+                    },
+                    &saved
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(p.run(Status, &saved)?.branch, "main");
+        Ok(())
+    }
+
     #[test]
     fn blame_maps_committed_rows_over_drafts() -> Result<()> {
         let p = Project::new()?;

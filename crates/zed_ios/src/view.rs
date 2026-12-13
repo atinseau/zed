@@ -156,6 +156,9 @@ impl Workspace {
             return match form {
                 Form::Commit => "Commit Git".into(),
                 Form::GitFilter => "Chercher un commit".into(),
+                Form::TrackBranch(remote, _) => format!("Suivre {remote}"),
+                Form::RenameBranch(..) => "Renommer la branche".into(),
+                Form::BranchFilter => "Filtrer les branches".into(),
                 Form::Branch => "Nouvelle branche".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
@@ -376,6 +379,12 @@ impl Workspace {
                 );
                 push("Git", PanelAction::Navigate(Panel::Git));
                 if self.git_supported() {
+                    push("Changer de branche", PanelAction::File("branches"));
+                    push("Renommer la branche", PanelAction::File("rename-branch"));
+                    push(
+                        "Copier le nom de la branche",
+                        PanelAction::File("copy-branch"),
+                    );
                     push("Historique du dépôt", PanelAction::File("git-log"));
                 }
             }
@@ -1273,6 +1282,9 @@ impl Workspace {
             "blame-commit" => self.blame_action(blame::Action::Commit, window, cx),
             "blame-refresh" => self.blame_action(blame::Action::Refresh, window, cx),
             "git-history" => self.open_git_history(true, window, cx),
+            "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
+            "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
+            "copy-branch" => self.branch_action(branch_switch::Intent::Copy, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
@@ -1600,7 +1612,9 @@ impl Workspace {
                 "Envoyer"
             }
             Form::GoToLine => "Aller",
-            Form::GitFilter => "Chercher",
+            Form::GitFilter | Form::BranchFilter => "Chercher",
+            Form::TrackBranch(..) => "Créer",
+            Form::RenameBranch(..) => "Renommer",
             Form::Commit => "Commit",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
@@ -2043,7 +2057,53 @@ impl Render for Workspace {
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git::Blame, window, cx| {
+                d.capture_action(cx.listener(|w, _: &zed_actions::git::Branch, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.branch_action(branch_switch::Intent::Open, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &zed_actions::git::Switch, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.branch_action(branch_switch::Intent::Open, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(
+                    |w, _: &zed_actions::git::CheckoutBranch, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.branch_action(branch_switch::Intent::Open, window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(|w, _: &git::CopyBranchName, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.branch_action(branch_switch::Intent::Copy, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, action: &git::RenameBranch, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.branch_action(
+                            branch_switch::Intent::Rename(action.branch.clone()),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::Blame, window, cx| {
                     if w.accepts_editor_commands(window, cx) {
                         cx.stop_propagation();
                         w.blame_action(blame::Action::Gutter, window, cx)
@@ -2100,6 +2160,42 @@ impl Render for Workspace {
                     },
                 ))
             })
+            .when(
+                self.panel == Panel::Git
+                    && self.form.is_none()
+                    && (if wide {
+                        self.sidebar
+                    } else {
+                        self.compact_panel
+                    })
+                    && self.git_report.as_ref().is_some_and(|r| r.picker.is_some()),
+                |d| {
+                    d.capture_action(cx.listener(
+                        |w, _: &tools_view::branch_view::ShowAllBranches, _, cx| {
+                            cx.stop_propagation();
+                            w.branch_scope(Some(source_control::branches::Scope::All), cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &tools_view::branch_view::ShowLocalBranches, _, cx| {
+                            cx.stop_propagation();
+                            w.branch_scope(Some(source_control::branches::Scope::Local), cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &tools_view::branch_view::ShowRemoteBranches, _, cx| {
+                            cx.stop_propagation();
+                            w.branch_scope(Some(source_control::branches::Scope::Remote), cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &tools_view::branch_view::CycleBranchFilter, _, cx| {
+                            cx.stop_propagation();
+                            w.branch_scope(None, cx);
+                        },
+                    ))
+                },
+            )
             .when(
                 self.panel == Panel::Git
                     && self.form.is_none()
@@ -2453,6 +2549,9 @@ impl PanelAction {
             Self::File("inline-blame") => "editor::ToggleGitBlameInline".into(),
             Self::File("blame-info") => "editor::BlameHover".into(),
             Self::File("blame-commit") => "editor::OpenGitBlameCommit".into(),
+            Self::File("branches") => "git::Switch".into(),
+            Self::File("rename-branch") => "git::RenameBranch".into(),
+            Self::File("copy-branch") => "git::CopyBranchName".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),

@@ -25,6 +25,8 @@ use theme::ActiveTheme;
 
 #[path = "blame.rs"]
 mod blame;
+#[path = "branch_switch.rs"]
+mod branch_switch;
 #[path = "editor_commands.rs"]
 mod editor_commands;
 use editor_commands::{Command, EditorCommands};
@@ -179,6 +181,9 @@ enum Form {
     ProjectReplace,
     ProjectFilter,
     GitFilter,
+    BranchFilter,
+    RenameBranch(String, String),
+    TrackBranch(String, String),
     Commit,
     Branch,
     Prompt(bool),
@@ -483,6 +488,13 @@ impl Workspace {
                     .unwrap_or(&self.project_find.query.text),
             ),
             Form::ProjectFilter => Some(self.project_find.query.filters.as_str()),
+            Form::BranchFilter => self
+                .git_report
+                .as_ref()
+                .and_then(|r| r.picker.as_ref())
+                .map(|p| p.query.filter.as_str()),
+            Form::TrackBranch(remote, _) => remote.split_once('/').map(|(_, name)| name),
+            Form::RenameBranch(name, _) => Some(name.as_str()),
             Form::GitFilter => self
                 .git_report
                 .as_ref()
@@ -496,6 +508,9 @@ impl Workspace {
         let hint = match &form {
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
+            Form::TrackBranch(..) => "Nom de la branche locale",
+            Form::RenameBranch(..) => "Nouveau nom",
+            Form::BranchFilter => "Nom de branche ou distant",
             Form::Branch => "Nom de la nouvelle branche",
             Form::Prompt(false) => "Question sur le fichier actif",
             Form::Prompt(true) => "Modification souhaitée",
@@ -704,12 +719,48 @@ impl Workspace {
                     cx,
                 );
             }
+            Form::BranchFilter => {
+                let mut query = self
+                    .git_report
+                    .as_ref()
+                    .and_then(|r| r.picker.as_ref())
+                    .context("Sélecteur fermé")?
+                    .query
+                    .clone();
+                ensure!(text.len() <= 256, "Filtre trop long");
+                query.filter = text;
+                query.page = 0;
+                self.dismiss(window, cx);
+                self.run_git(GitCommand::Branches(query), cx);
+            }
+            Form::TrackBranch(remote, tip) => {
+                let name = git::normalize_branch_name(&text);
+                ensure!(!name.is_empty(), "Nom local requis");
+                self.dismiss(window, cx);
+                self.run_git(GitCommand::TrackBranch { name, remote, tip }, cx);
+            }
+            Form::RenameBranch(name, tip) => {
+                let new_name = git::normalize_branch_name(&text);
+                ensure!(
+                    new_name != name && !new_name.is_empty(),
+                    "Choisissez un autre nom"
+                );
+                self.dismiss(window, cx);
+                self.run_git(
+                    GitCommand::RenameBranch {
+                        name,
+                        tip,
+                        new_name,
+                    },
+                    cx,
+                );
+            }
             Form::Branch | Form::Commit => {
                 ensure!(!text.is_empty(), "Saisissez un texte");
                 let action = if matches!(form, Form::Commit) {
                     GitCommand::Commit(text)
                 } else {
-                    GitCommand::Branch(text)
+                    GitCommand::Branch(git::normalize_branch_name(&text))
                 };
                 self.dismiss(window, cx);
                 self.run_git(action, cx);
@@ -1537,6 +1588,10 @@ impl Workspace {
             GitCommand::Hunk { staged: true, .. } => Some("Bloc retiré de l’index"),
             GitCommand::Hunk { staged: false, .. } => Some("Bloc indexé"),
             GitCommand::Commit(_) => Some("Commit créé"),
+            GitCommand::TrackBranch { .. } => {
+                Some("Suivi configuré · touchez la branche pour l’activer")
+            }
+            GitCommand::RenameBranch { .. } => Some("Branche renommée"),
             GitCommand::Branch(_) => Some("Branche créée et activée"),
             _ => None,
         };

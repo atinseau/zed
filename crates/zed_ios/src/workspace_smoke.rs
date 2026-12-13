@@ -1356,6 +1356,9 @@ async fn editor_shortcuts(
             ensure!(!workspace.accepts_editor_commands(window, cx));
             workspace.dismiss(window, cx);
         }
+        ensure!(workspace.compact_panel && window.focused(cx).is_none());
+        workspace.toggle(Panel::Actions, window, cx);
+        ensure!(workspace.accepts_editor_commands(window, cx));
         window.blur(cx);
         ensure!(!workspace.accepts_editor_commands(window, cx));
         workspace.focus(window, cx);

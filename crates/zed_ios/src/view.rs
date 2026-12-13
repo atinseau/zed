@@ -1232,10 +1232,10 @@ impl Workspace {
                         "Fichiers",
                         BLUE,
                         |workspace, window, cx| {
-                            workspace.dismiss(window, cx);
                             workspace.panel = Panel::Files;
                             workspace.sidebar = true;
                             workspace.compact_panel = true;
+                            workspace.dismiss(window, cx);
                         },
                     )),
             );

@@ -89,7 +89,7 @@ fn check_documents(
     }
     let mut relative = Remote::parse("user@example.invalid")?;
     relative.root = "work".into();
-    ensure!(view::remote_detail(&relative).ends_with("22\\nwork"));
+    ensure!(view::remote_detail(&relative).ends_with("22\nwork"));
     workspace.project = None;
     let missing = (0..12)
         .map(|index| format!("{} {index}.txt", "long ".repeat(36)))

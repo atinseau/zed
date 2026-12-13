@@ -2939,6 +2939,28 @@ impl Editor {
 }
 
 #[cfg(any(target_os = "ios", test))]
+pub(super) fn ios_editable_range(
+    buffer: &MultiBufferSnapshot,
+    selection_start: usize,
+    marked: Option<Range<usize>>,
+) -> Range<usize> {
+    // GPUI copies everything from the editable start to the caret into an
+    // NSString for deleteBackward. Keep a sliding prefix for the tokenizer,
+    // extending it to a grapheme boundary and including the entire mark.
+    const CONTEXT_UTF16: usize = 1024;
+    let start = marked.map_or(selection_start, |range| selection_start.min(range.start));
+    let start = if start > CONTEXT_UTF16 {
+        let offset = MultiBufferOffsetUtf16(OffsetUtf16(start - CONTEXT_UTF16 + 1));
+        let boundary =
+            previous_grapheme_start(buffer, buffer.clip_offset_utf16(offset, Bias::Right));
+        boundary.0.0
+    } else {
+        0
+    };
+    start..buffer.offset_to_offset_utf16(buffer.len()).0.0
+}
+
+#[cfg(any(target_os = "ios", test))]
 fn previous_grapheme_start(
     buffer: &MultiBufferSnapshot,
     caret: MultiBufferOffsetUtf16,
@@ -2997,6 +3019,22 @@ impl EntityInputHandler for Editor {
     fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         let snapshot = self.buffer.read(cx).read(cx);
         Some(snapshot.offset_to_offset_utf16(snapshot.len()).0.0)
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn text_input_editable_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let marked = self.marked_text_range(window, cx);
+        let snapshot = self.buffer.read(cx).read(cx);
+        let selection = self
+            .selections
+            .newest_anchor()
+            .start
+            .to_offset_utf16(&snapshot);
+        Some(ios_editable_range(&snapshot, selection.0.0, marked))
     }
 
     #[cfg(any(target_os = "ios", test))]

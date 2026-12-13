@@ -549,6 +549,60 @@ fn test_ios_caret_inside_surrogate_pair(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_backspace_context(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.update(|cx| {
+        let content = format!("{}\n", "a".repeat(127)).repeat(16 * 1024);
+        let buffer = MultiBuffer::build_simple(&content, cx);
+        let snapshot = buffer.read(cx).read(cx);
+        let mut requested = 0;
+        for caret in (content.len() - 99..=content.len()).rev() {
+            let editable = crate::input::ios_editable_range(&snapshot, caret, None);
+            assert_eq!(editable.end, content.len());
+            // Mirror the range GPUI passes to read_text for deleteBackward.
+            let range = editable.start..caret;
+            assert_eq!(range.len(), 1024);
+            requested += range.len();
+        }
+        assert_eq!(requested, 100 * 1024);
+    });
+
+    cx.add_window(|window, cx| {
+        let cluster = format!("e{}", "\u{301}".repeat(1200));
+        let content = format!("{}{cluster}", "x".repeat(2048));
+        let buffer = MultiBuffer::build_simple(&content, cx);
+        let mut editor = build_editor(buffer, window, cx);
+        let caret = content.encode_utf16().count();
+        editor.set_selected_text_range(0..0, window, cx);
+        assert_eq!(editor.text_input_editable_range(window, cx), Some(0..caret));
+        editor.set_selected_text_range(16..caret, window, cx);
+        assert_eq!(editor.text_input_editable_range(window, cx), Some(0..caret));
+        editor.set_selected_text_range(caret..caret, window, cx);
+        assert_eq!(
+            editor.text_input_editable_range(window, cx),
+            Some(2048..caret)
+        );
+        editor.replace_ios_text_in_range(2048..caret, "", window, cx);
+        assert_eq!(editor.text(cx), "x".repeat(2048));
+
+        editor.replace_and_mark_text_in_range(
+            None,
+            &"a".repeat(1500),
+            Some(1500..1500),
+            window,
+            cx,
+        );
+        let editable = editor
+            .text_input_editable_range(window, cx)
+            .expect("editable range");
+        let marked = editor.marked_text_range(window, cx).expect("composition");
+        assert!(editable.start <= marked.start && marked.end <= editable.end);
+        editor
+    });
+}
+
+#[gpui::test]
 fn test_ios_composition_ends_on_blur_or_find(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

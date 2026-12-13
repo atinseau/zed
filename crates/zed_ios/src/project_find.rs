@@ -260,7 +260,7 @@ impl Workspace {
     }
 }
 
-struct Target {
+pub(super) struct Target {
     path: String,
     original: Option<gpui::EntityId>,
     edits: Vec<Hit>,
@@ -274,8 +274,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let project = self.project.clone().context("Projet fermé")?;
-        let state = &mut self.project_find;
+        let state = &self.project_find;
         ensure!(
             !self.busy && state.pending.is_none() && generation == state.generation,
             "Recherche en cours ou périmée"
@@ -287,66 +286,12 @@ impl Workspace {
                 files.entry(hit.path.clone()).or_default().push(hit.clone());
             }
         }
-        ensure!(!files.is_empty(), "Sélectionnez une occurrence");
-        ensure!(
-            files.len() <= MAX_RESTORED_TABS,
-            "Sélectionnez au plus {MAX_RESTORED_TABS} fichiers par opération"
-        );
-        let mut targets = Vec::new();
-        for (path, edits) in files {
-            let original = self
-                .tabs
-                .iter()
-                .find(|t| t.path == path)
-                .map(|t| t.editor.entity_id());
-            ensure!(
-                state
-                    .sources
-                    .get(&path)
-                    .is_none_or(|id| Some(*id) == original),
-                "{path} a été fermé. Relancez la recherche."
-            );
-            targets.push(Target {
-                path,
-                edits,
-                original,
-                prepared: None,
-            });
-        }
-        let settings = if matches!(project, Project::Server(_)) {
-            self.settings.require_readable()?;
-            self.profiles.require_key_ready()?;
-            Some(self.settings.snapshot())
-        } else {
-            None
-        };
         let cancelled = Arc::new(AtomicBool::new(false));
+        let job = self.stage_edits(files, &self.project_find.sources, cancelled.clone(), cx)?;
+        let state = &mut self.project_find;
         state.pending = Some(cancelled.clone());
         state.preparing = true;
         state.error.clear();
-        let token = cancelled.clone();
-        let job = cx.background_spawn(async move {
-            let pin = match (&project, settings) {
-                (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
-                _ => None,
-            };
-            for target in &mut targets {
-                ensure!(!token.load(Ordering::Relaxed), "Annulé");
-                if target.original.is_some() {
-                    continue;
-                }
-                let Reply::Document(text, parent, read_only) =
-                    storage::perform(&project, &target.path, &Operation::Read, pin.clone())
-                        .with_context(|| format!("Lecture impossible · {}", target.path))?
-                else {
-                    anyhow::bail!("Connexion non vérifiée");
-                };
-                ensure!(!read_only, "{} en lecture seule", target.path);
-                prepare_document(&target.path, &Operation::Read);
-                target.prepared = Some(PreparedText::from_file(text, parent, read_only));
-            }
-            anyhow::Ok(targets)
-        });
         cx.spawn_in(window, async move |view, cx| {
             let targets = job.await;
             if let Err(error) = view.update_in(cx, |workspace, window, cx| {
@@ -375,6 +320,68 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn stage_edits(
+        &self,
+        files: BTreeMap<String, Vec<Hit>>,
+        sources: &BTreeMap<String, gpui::EntityId>,
+        token: Arc<AtomicBool>,
+        cx: &Context<Self>,
+    ) -> Result<gpui::Task<Result<Vec<Target>>>> {
+        let project = self.project.clone().context("Projet fermé")?;
+        ensure!(!files.is_empty(), "Sélectionnez une occurrence");
+        ensure!(
+            files.len() <= MAX_RESTORED_TABS,
+            "Sélectionnez au plus {MAX_RESTORED_TABS} fichiers par opération"
+        );
+        let mut targets = Vec::new();
+        for (path, edits) in files {
+            let original = self
+                .tabs
+                .iter()
+                .find(|t| t.path == path)
+                .map(|t| t.editor.entity_id());
+            ensure!(
+                sources.get(&path).is_none_or(|id| Some(*id) == original),
+                "{path} a été fermé. Relancez la recherche."
+            );
+            targets.push(Target {
+                path,
+                edits,
+                original,
+                prepared: None,
+            });
+        }
+        let settings = if matches!(project, Project::Server(_)) {
+            self.settings.require_readable()?;
+            self.profiles.require_key_ready()?;
+            Some(self.settings.snapshot())
+        } else {
+            None
+        };
+        Ok(cx.background_spawn(async move {
+            let pin = match (&project, settings) {
+                (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
+                _ => None,
+            };
+            for target in &mut targets {
+                ensure!(!token.load(Ordering::Relaxed), "Annulé");
+                if target.original.is_some() {
+                    continue;
+                }
+                let Reply::Document(text, parent, read_only) =
+                    storage::perform(&project, &target.path, &Operation::Read, pin.clone())
+                        .with_context(|| format!("Lecture impossible · {}", target.path))?
+                else {
+                    anyhow::bail!("Connexion non vérifiée");
+                };
+                ensure!(!read_only, "{} en lecture seule", target.path);
+                prepare_document(&target.path, &Operation::Read);
+                target.prepared = Some(PreparedText::from_file(text, parent, read_only));
+            }
+            anyhow::Ok(targets)
+        }))
+    }
+
     fn apply_replacements(
         &mut self,
         targets: Vec<Target>,
@@ -382,7 +389,29 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
-            !self.busy && self.form.is_none() && !self.html_format_pending(),
+            self.form.is_none(),
+            "Fermez le panneau pour appliquer les changements"
+        );
+        let count = self.apply_staged_edits(targets, window, cx)?.len();
+        self.project_find.result = None;
+        self.project_find.query.replacement = None;
+        self.run_project_find(cx);
+        self.message(
+            format!("Brouillons modifiés · {count} · Annuler par fichier"),
+            false,
+            cx,
+        );
+        Ok(())
+    }
+
+    pub(super) fn apply_staged_edits(
+        &mut self,
+        targets: Vec<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<(gpui::EntityId, language::TransactionId)>> {
+        ensure!(
+            !self.busy && !self.html_format_pending(),
             "Opération en cours · Réessayez"
         );
         let mut fresh = Vec::new();
@@ -409,7 +438,13 @@ impl Workspace {
                 let text = editor.text(cx);
                 let digest = hash(&text);
                 let mut len = text.len();
+                let mut end = 0;
                 for hit in &target.edits {
+                    ensure!(
+                        hit.range.start >= end,
+                        "Modifications incompatibles dans {path}"
+                    );
+                    end = hit.range.end;
                     let edit = hit.edit.as_ref().context("Aperçu absent")?;
                     ensure!(
                         digest == hit.hash
@@ -427,7 +462,7 @@ impl Workspace {
             self.active = 0;
         }
         self.tabs.extend(fresh);
-        let count = plan.len();
+        let mut transactions = Vec::new();
         for (buffer, hits) in plan {
             let edits = hits.into_iter().filter_map(|hit| {
                 Some((
@@ -437,19 +472,15 @@ impl Workspace {
             });
             buffer.update(cx, |editor, cx| {
                 editor.finalize_last_transaction(cx);
-                editor.transact(window, cx, |editor, _, cx| editor.edit(edits, cx));
+                if let Some(id) =
+                    editor.transact(window, cx, |editor, _, cx| editor.edit(edits, cx))
+                {
+                    transactions.push((buffer.entity_id(), id));
+                }
                 editor.finalize_last_transaction(cx);
             });
         }
-        self.project_find.result = None;
-        self.project_find.query.replacement = None;
         self.remember(cx);
-        self.run_project_find(cx);
-        self.message(
-            format!("Brouillons modifiés · {count} · Annuler par fichier"),
-            false,
-            cx,
-        );
-        Ok(())
+        Ok(transactions)
     }
 }

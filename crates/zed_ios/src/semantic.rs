@@ -1,4 +1,6 @@
 use super::*;
+#[path = "rename.rs"]
+pub(super) mod rename;
 use editor::ToOffset;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,15 +13,17 @@ pub(super) enum Method {
     TypeDefinition,
     Implementation,
     Hover,
+    Rename,
 }
 
 impl Method {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Definition,
         Self::References,
         Self::TypeDefinition,
         Self::Implementation,
         Self::Hover,
+        Self::Rename,
     ];
     pub fn command(self) -> &'static str {
         match self {
@@ -28,6 +32,7 @@ impl Method {
             Self::TypeDefinition => "editor::GoToTypeDefinition",
             Self::Implementation => "editor::GoToImplementation",
             Self::Hover => "editor::Hover",
+            Self::Rename => "editor::Rename",
         }
     }
     pub fn caption(self) -> &'static str {
@@ -37,6 +42,7 @@ impl Method {
             Self::TypeDefinition => "Définition du type",
             Self::Implementation => "Implémentations",
             Self::Hover => "Documentation",
+            Self::Rename => "Renommer le symbole…",
         }
     }
     pub fn shortcut(self) -> &'static str {
@@ -46,6 +52,7 @@ impl Method {
             Self::TypeDefinition => "⌘F12",
             Self::Implementation => "⇧F12",
             Self::Hover => "⌘K ⌘I",
+            Self::Rename => "F2",
         }
     }
     pub fn from_command(command: &str) -> Option<Self> {
@@ -59,6 +66,8 @@ pub(crate) struct Request {
     method: Method,
     offset: usize,
     buffers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<rename::Change>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +78,7 @@ struct Hit {
     hash: [u8; 32],
     line: u32,
     preview: String,
+    edit: Option<crate::project_search::Edit>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +203,7 @@ impl Workspace {
         let editor_id = tab.editor.entity_id();
         let offset = cursor(tab, cx);
         let request = Request {
+            change: None,
             path: tab.path.clone(),
             method,
             offset,
@@ -204,6 +215,14 @@ impl Workspace {
                 .collect(),
         };
         let digest = crate::project_search::hash(&tab.editor.read(cx).text(cx));
+        if method == Method::Rename {
+            if tab.editor.read(cx).read_only(cx) {
+                self.message(storage::READ_ONLY, true, cx);
+                return;
+            }
+            self.open_rename(remote, request, editor_id, digest, window, cx);
+            return;
+        }
         self.symbols = Some(symbols::Picker::lookup(
             (self.sidebar, self.compact_panel),
             method,

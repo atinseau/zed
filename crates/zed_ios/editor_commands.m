@@ -23,6 +23,9 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedReferences = 18,
     ZedTypeDefinition = 19,
     ZedImplementation = 20,
+    ZedRename = 21,
+    ZedSaveAll = 22,
+    ZedSaveAs = 23,
 };
 
 @class ZedEditorController;
@@ -94,6 +97,8 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
     if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:) ||
         action == @selector(zedPalette:) || action == @selector(zedFindProject:) ||
         action == @selector(zedQuickOpen:) || action == @selector(zedGoToLine:) || action == @selector(zedReplaceProject:) ||
+        action == @selector(zedSaveAll:) || action == @selector(zedSaveAs:) ||
+        action == @selector(zedRename:) ||
         action == @selector(zedDefinition:) ||
         action == @selector(zedReferences:) ||
         action == @selector(zedTypeDefinition:) ||
@@ -116,6 +121,18 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedRedo:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
+}
+
+- (void)zedSaveAll:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedSaveAll, self.editorHistory.editorID);
+}
+
+- (void)zedSaveAs:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedSaveAs, self.editorHistory.editorID);
+}
+
+- (void)zedRename:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedRename, self.editorHistory.editorID);
 }
 
 - (void)zedDefinition:(id)sender {
@@ -225,6 +242,9 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Remplacer dans le projet", @selector(zedReplaceProject:), @"h", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Position précédente", @selector(zedBack:), @"-", UIKeyModifierControl),
         editorCommand(@"Position suivante", @selector(zedForward:), @"-", UIKeyModifierControl | UIKeyModifierShift),
+        editorCommand(@"Tout enregistrer", @selector(zedSaveAll:), @"s", UIKeyModifierCommand | UIKeyModifierAlternate),
+        editorCommand(@"Enregistrer sous…", @selector(zedSaveAs:), @"s", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Renommer le symbole", @selector(zedRename:), UIKeyInputF2, 0),
         editorCommand(@"Aller à la définition", @selector(zedDefinition:), UIKeyInputF12, 0),
         editorCommand(@"Trouver les références", @selector(zedReferences:), UIKeyInputF12, UIKeyModifierAlternate | UIKeyModifierShift),
         editorCommand(@"Définition du type", @selector(zedTypeDefinition:), UIKeyInputF12, UIKeyModifierCommand),
@@ -287,7 +307,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 16) return false;
+    if (controller.editorCommands.count != 19) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -321,6 +341,9 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     NSString *input;
     UIKeyModifierFlags flags = UIKeyModifierCommand;
     switch (command) {
+        case ZedSaveAll: action = @selector(zedSaveAll:); input = @"s"; flags |= UIKeyModifierAlternate; break;
+        case ZedSaveAs: action = @selector(zedSaveAs:); input = @"s"; flags |= UIKeyModifierShift; break;
+        case ZedRename: action = @selector(zedRename:); input = UIKeyInputF2; flags = 0; break;
         case ZedDefinition: action = @selector(zedDefinition:); input = UIKeyInputF12; flags = 0; break;
         case ZedReferences: action = @selector(zedReferences:); input = UIKeyInputF12; flags = UIKeyModifierAlternate | UIKeyModifierShift; break;
         case ZedTypeDefinition: action = @selector(zedTypeDefinition:); input = UIKeyInputF12; flags = UIKeyModifierCommand; break;

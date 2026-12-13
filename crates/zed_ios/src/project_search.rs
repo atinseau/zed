@@ -41,12 +41,13 @@ pub struct Plan {
     pub cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
 pub struct Edit {
     pub prefix: String,
     pub suffix: String,
     pub before: String,
     pub after: String,
+    #[serde(default)]
     pub selected: bool,
 }
 

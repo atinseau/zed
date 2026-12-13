@@ -384,7 +384,7 @@ pub fn new_project(name: &str) -> Result<()> {
     );
     local::Directory::open(&projects())?.create_folder(name)
 }
-fn validate_text(bytes: &[u8]) -> Result<()> {
+pub(super) fn validate_text(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() as u64 <= MAX, "Limite de 2 Mio");
     ensure!(!bytes.contains(&0), "Fichier binaire");
     Ok(())

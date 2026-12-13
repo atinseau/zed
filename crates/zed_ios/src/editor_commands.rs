@@ -28,6 +28,9 @@ pub(super) enum Command {
     References = 18,
     TypeDefinition = 19,
     Implementation = 20,
+    Rename = 21,
+    SaveAll = 22,
+    SaveAs = 23,
 }
 
 unsafe extern "C" {
@@ -145,6 +148,9 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         18 => perform(Command::References, editor_id),
         19 => perform(Command::TypeDefinition, editor_id),
         20 => perform(Command::Implementation, editor_id),
+        21 => perform(Command::Rename, editor_id),
+        22 => perform(Command::SaveAll, editor_id),
+        23 => perform(Command::SaveAs, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -161,7 +167,7 @@ fn copied_block_dispatches_each_editor_command_once() {
         original.copy()
     };
     for value in [
-        1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 255,
+        1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -188,6 +194,9 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::References, u64::MAX - 18),
             (Command::TypeDefinition, u64::MAX - 19),
             (Command::Implementation, u64::MAX - 20),
+            (Command::Rename, u64::MAX - 21),
+            (Command::SaveAll, u64::MAX - 22),
+            (Command::SaveAs, u64::MAX - 23),
         ]
     );
 }

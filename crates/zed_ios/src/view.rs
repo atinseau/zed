@@ -158,6 +158,7 @@ impl Workspace {
                 Form::Model => "Modèle".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
+                Form::Rename => "Renommer le symbole".into(),
                 Form::Symbols => {
                     if let Some(lookup) = self.symbols.as_ref().and_then(|s| s.lookup.as_ref()) {
                         lookup.method.caption().into()
@@ -256,8 +257,10 @@ impl Workspace {
     }
     fn panel_width(&self) -> gpui::Pixels {
         px(
-            if matches!(self.form, Some(Form::QuickOpen | Form::Symbols))
-                || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
+            if matches!(
+                self.form,
+                Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+            ) || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
             {
                 300.
             } else if self.panel == Panel::Extensions {
@@ -316,13 +319,15 @@ impl Workspace {
             push("Fichier", PanelAction::Heading);
             if !read_only {
                 push("Enregistrer", PanelAction::File("save"));
+                push("Enregistrer sans formater", PanelAction::File("save-plain"));
             }
-            for (name, _, caption) in self.file_commands(false) {
+            for (name, _, caption) in self.file_commands(false, cx) {
                 if !read_only
                     || Method::from_command(name).is_some()
                     || matches!(
                         name,
                         "copy-as"
+                            | "save-all"
                             | "check"
                             | "go-line"
                             | "outline"
@@ -435,6 +440,9 @@ impl Workspace {
             .border_color(rgb(LINE))
             .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
+        if let Some(state) = &self.rename {
+            return self.rename_panel(panel, header, state, cx);
+        }
         if let Some(state) = &self.symbols {
             return self.symbols_panel(panel, header, state, cx);
         }
@@ -1108,7 +1116,11 @@ impl Workspace {
                 .is_some_and(|tab| html::matches(&tab.path))
     }
 
-    fn file_commands(&self, show_keys: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    fn file_commands(
+        &self,
+        show_keys: bool,
+        cx: &App,
+    ) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut commands = Vec::new();
         if self.html_active() {
             commands.push(("complete", "code", "Compléter"));
@@ -1124,6 +1136,14 @@ impl Workspace {
         }
         if let Some(server) = self.navigation_server() {
             for method in Method::ALL {
+                if method == Method::Rename
+                    && self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.editor.read(cx).read_only(cx))
+                {
+                    continue;
+                }
                 if method == Method::Implementation && server == "basedpyright" {
                     continue;
                 }
@@ -1155,6 +1175,7 @@ impl Workspace {
             commands.push(("project-symbols", "code", "Symboles du projet…"));
         }
         commands.push(("go-line", "arrow_right", "Aller à la ligne…"));
+        commands.push(("save-all", "check", "Tout enregistrer"));
         commands.push(("copy-as", "copy", "Enregistrer sous…"));
         if !show_keys {
             commands.push(("undo", "undo", "Annuler"));
@@ -1170,7 +1191,8 @@ impl Workspace {
             return;
         }
         match command {
-            "save" => self.save(window, cx),
+            "save" | "save-plain" => self.save(window, cx),
+            "save-all" => self.save_all(window, cx),
             "replace-project" => self.deploy_search(
                 workspace::DeploySearch {
                     replace_enabled: true,
@@ -1235,7 +1257,7 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        for (command, glyph, caption) in self.file_commands(show_keys) {
+        for (command, glyph, caption) in self.file_commands(show_keys, cx) {
             menu = menu.child(
                 row()
                     .id(command)
@@ -1334,6 +1356,9 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn edit(&mut self, action: &str, window: &mut Window, cx: &mut Cx) {
+        if matches!(action, "undo" | "redo") && self.replay_rename(action == "redo", window, cx) {
+            return;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             self.focus(window, cx);
             tab.editor.update(cx, |editor, cx| match action {
@@ -1854,7 +1879,7 @@ impl Render for Workspace {
         }
         let filtering = matches!(
             self.form,
-            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols | Form::Rename)
         );
         if !closing
             && !filtering
@@ -1870,9 +1895,11 @@ impl Render for Workspace {
             // a background tap to change the destination of an open form.
             let browsing_actions = wide
                 && show_panel
-                && (matches!(self.form, Some(Form::QuickOpen | Form::Symbols))
-                    || self.panel == Panel::Actions
-                        && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
+                && (matches!(
+                    self.form,
+                    Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+                ) || self.panel == Panel::Actions
+                    && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
             center = center.relative().child(
                 div()
                     .absolute()
@@ -1906,6 +1933,33 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .capture_action(cx.listener(|w, _: &editor::actions::Rename, window, cx| {
+                w.capture_navigation(Method::Rename, window, cx)
+            }))
+            .capture_action(
+                cx.listener(|w, _: &editor::actions::ConfirmRename, window, cx| {
+                    if matches!(w.form, Some(Form::Rename)) {
+                        cx.stop_propagation();
+                        w.submit(window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }),
+            )
+            .capture_action(cx.listener(|w, _: &Undo, window, cx| {
+                if w.accepts_editor_commands(window, cx) && w.replay_rename(false, window, cx) {
+                    cx.stop_propagation()
+                } else {
+                    cx.propagate()
+                }
+            }))
+            .capture_action(cx.listener(|w, _: &Redo, window, cx| {
+                if w.accepts_editor_commands(window, cx) && w.replay_rename(true, window, cx) {
+                    cx.stop_propagation()
+                } else {
+                    cx.propagate()
+                }
+            }))
             .capture_action(
                 cx.listener(|w, _: &editor::actions::GoToDefinition, window, cx| {
                     w.capture_navigation(Method::Definition, window, cx)
@@ -1929,6 +1983,43 @@ impl Render for Workspace {
             .capture_action(cx.listener(|w, _: &editor::actions::Hover, window, cx| {
                 w.capture_navigation(Method::Hover, window, cx)
             }))
+            .on_action(cx.listener(|w, action: &workspace::SaveAll, window, cx| {
+                if w.form.is_some() {
+                    return;
+                }
+                match action.save_intent {
+                    None | Some(workspace::SaveIntent::SaveAll) => w.save_all(window, cx),
+                    Some(workspace::SaveIntent::Skip) => {}
+                    _ => w.message("Mode d’enregistrement groupé non pris en charge", true, cx),
+                }
+            }))
+            .on_action(cx.listener(|w, action: &workspace::Save, window, cx| {
+                if w.form.is_some() || w.tabs.is_empty() {
+                    return;
+                }
+                match action.save_intent {
+                    None
+                    | Some(
+                        workspace::SaveIntent::Save | workspace::SaveIntent::SaveWithoutFormat,
+                    ) => w.save(window, cx),
+                    Some(workspace::SaveIntent::SaveAs) => w.present(Form::Copy, window, cx),
+                    Some(workspace::SaveIntent::SaveAll) => w.save_all(window, cx),
+                    Some(workspace::SaveIntent::Skip) => {}
+                    _ => w.message("Mode d’enregistrement non pris en charge", true, cx),
+                }
+            }))
+            .on_action(cx.listener(|w, _: &workspace::SaveAs, window, cx| {
+                if w.form.is_none() && !w.tabs.is_empty() {
+                    w.present(Form::Copy, window, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|w, _: &workspace::SaveWithoutFormat, window, cx| {
+                    if w.form.is_none() {
+                        w.save(window, cx)
+                    }
+                }),
+            )
             .on_action(
                 cx.listener(|workspace, action: &workspace::DeploySearch, window, cx| {
                     workspace.deploy_search(action.clone(), window, cx)
@@ -2138,6 +2229,9 @@ impl PanelAction {
             Self::File("go-line") => "go_to_line::Toggle".into(),
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
             Self::File("new") => "workspace::NewFile".into(),
+            Self::File("save") => "workspace::Save".into(),
+            Self::File("save-all") => "workspace::SaveAll".into(),
+            Self::File("save-plain") => "workspace::SaveWithoutFormat".into(),
             Self::File("copy-as") => "workspace::SaveAs".into(),
             Self::File(command) if Method::from_command(command).is_some() => command.into(),
             Self::File(command) => format!("workspace::{command}"),
@@ -2168,6 +2262,9 @@ impl PanelAction {
             Self::File("undo") => Some("⌘Z"),
             Self::File("redo") => Some("⇧⌘Z"),
             Self::File("save") => Some("⌘S"),
+            Self::File("save-all") => Some("⌥⌘S"),
+            Self::File("save-plain") => Some("⌘K S"),
+            Self::File("copy-as") => Some("⇧⌘S"),
             _ => None,
         }
     }

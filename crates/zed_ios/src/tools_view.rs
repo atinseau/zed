@@ -1238,3 +1238,134 @@ impl Workspace {
         panel.child(list)
     }
 }
+
+impl Workspace {
+    pub(super) fn rename_panel(
+        &self,
+        panel: gpui::Div,
+        header: gpui::Div,
+        state: &rename::Session,
+        cx: &Cx,
+    ) -> gpui::Div {
+        let mut header = header
+            .pl_1()
+            .h(px(48.))
+            .child(form_field(cx.theme()).child(self.input.clone()));
+        let preview = state.preview.as_ref();
+        if !state.pending && !state.old.is_empty() {
+            let confirm = button(
+                cx,
+                "rename-confirm",
+                "",
+                if preview.is_some() {
+                    "Renommer"
+                } else {
+                    "Aperçu"
+                },
+                BLUE,
+                |w, window, cx| w.submit(window, cx),
+            )
+            .h(px(44.));
+            let controls = div().flex_none().child(confirm);
+            #[cfg(target_env = "sim")]
+            let controls = if self.touch_test && preview.is_some() {
+                workspace_smoke::locate_hit(controls)
+            } else {
+                controls
+            };
+            header = header.child(controls);
+        }
+        let mut panel = panel.child(header);
+        if state.pending {
+            return panel.child(note(
+                if state.old.is_empty() {
+                    "Identification du symbole…"
+                } else if preview.is_some() {
+                    "Vérification des fichiers…"
+                } else {
+                    "Calcul des modifications…"
+                },
+                BLUE,
+            ));
+        }
+        if !state.error.is_empty() {
+            panel = panel.child(note(state.error.clone(), ORANGE))
+        }
+        let Some(preview) = preview else {
+            if !state.old.is_empty() {
+                panel = panel.child(note(
+                    format!(
+                        "Saisissez le nouveau nom de « {} » pour examiner les modifications.",
+                        state.old
+                    ),
+                    MUTED,
+                ));
+            }
+            return panel;
+        };
+        let count: usize = preview.files.values().map(Vec::len).sum();
+        let files = preview.files.len();
+        let mut list = div()
+            .id("rename-preview")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        list = list.child(note(
+            format!(
+                "{count} modification{} · {files} fichier{} · Brouillons",
+                if count > 1 { "s" } else { "" },
+                if files > 1 { "s" } else { "" }
+            ),
+            MUTED,
+        ));
+        let mut index = 0usize;
+        for (path, hits) in &preview.files {
+            list = list.child(
+                row().gap_2().px_3().py_1().child(file_icon(path)).child(
+                    div()
+                        .text_size(px(13.))
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
+                        .text_color(rgb(BLUE))
+                        .child(path.clone()),
+                ),
+            );
+            for hit in hits {
+                let Some(edit) = &hit.edit else { continue };
+                let mut lines = div()
+                    .id(("rename-lines", index))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .text_size(px(12.))
+                    .font_family(".ZedMono")
+                    .whitespace_nowrap();
+                for (sign, value, color) in
+                    [("−", &edit.before, 0xffb3ae), ("+", &edit.after, GREEN)]
+                {
+                    lines = lines.child(
+                        div()
+                            .text_color(rgb(color))
+                            .child(format!("{sign} {}{value}{}", edit.prefix, edit.suffix)),
+                    );
+                }
+                list = list.child(
+                    row()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(hit.line.to_string()),
+                        )
+                        .child(lines),
+                );
+                index += 1;
+            }
+        }
+        panel.child(list)
+    }
+}

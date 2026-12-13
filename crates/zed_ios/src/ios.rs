@@ -42,6 +42,8 @@ mod palette;
 mod project_find;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "save_all.rs"]
+mod save_all;
 #[path = "search.rs"]
 mod search;
 #[path = "semantic.rs"]
@@ -51,7 +53,7 @@ pub(crate) mod semantic;
 mod smoke;
 #[path = "symbols.rs"]
 mod symbols;
-use semantic::Method;
+use semantic::{Method, rename};
 #[path = "view.rs"]
 mod view;
 #[cfg(target_env = "sim")]
@@ -165,6 +167,7 @@ enum Panel {
 enum Form {
     QuickOpen,
     Symbols,
+    Rename,
     GoToLine,
     ProjectFind(workspace::DeploySearch),
     ProjectReplace,
@@ -343,6 +346,8 @@ struct Workspace {
     history: navigation::History,
     finder: finder::Finder,
     symbols: Option<symbols::Picker>,
+    rename: Option<rename::Session>,
+    rename_history: VecDeque<rename::Group>,
     project_find: project_find::State,
     search: Option<search::Search>,
 }
@@ -398,6 +403,8 @@ impl Workspace {
             history: Default::default(),
             finder: Default::default(),
             symbols: None,
+            rename: None,
+            rename_history: Default::default(),
             project_find: Default::default(),
             search: None,
         }
@@ -448,7 +455,10 @@ impl Workspace {
             return;
         }
         self.notice.clear();
-        if matches!(self.form, Some(Form::QuickOpen | Form::Symbols)) {
+        if matches!(
+            self.form,
+            Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+        ) {
             self.dismiss(window, cx);
         }
         let prefill = match &form {
@@ -477,6 +487,7 @@ impl Workspace {
             }
             Form::Symbols => "Chercher un symbole",
             Form::QuickOpen => "Nom ou chemin:ligne",
+            Form::Rename => "Nouveau nom",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
@@ -531,6 +542,8 @@ impl Workspace {
                                 this.filter_paths(cx);
                             } else if matches!(this.form, Some(Form::Symbols)) {
                                 this.filter_symbols(cx);
+                            } else if matches!(this.form, Some(Form::Rename)) {
+                                this.rename_input_changed(cx);
                             } else if matches!(this.form, Some(Form::ActionFilter)) {
                                 this.palette.selected = None;
                                 this.action_scroll.scroll_to_item(0);
@@ -585,6 +598,9 @@ impl Workspace {
         {
             self.sidebar = sidebar;
             self.compact_panel = compact;
+        }
+        if let Some(state) = self.rename.take() {
+            (self.sidebar, self.compact_panel) = state.previous;
         }
         if let Some(state) = self.symbols.take() {
             (self.sidebar, self.compact_panel) = state.previous;
@@ -729,6 +745,7 @@ impl Workspace {
                 self.execute(path, operation, window, cx);
             }
             // Return reveals more results. Only a tap should run an action.
+            Form::Rename => self.submit_rename(input, window, cx)?,
             Form::Symbols => self.symbol_key(Command::Confirm, window, cx),
             Form::QuickOpen => self.finder_key(Command::Confirm, window, cx),
             Form::GoToLine => {
@@ -949,6 +966,7 @@ impl Workspace {
                             this.skipped.clear();
                             this.active = 0;
                             this.project_find = Default::default();
+                            this.rename_history.clear();
                             this.finder = Default::default();
                             this.history = Default::default();
                             this.project = Some(project);
@@ -1322,13 +1340,12 @@ impl Workspace {
             .find(|(_, tab)| tab.editor == editor)
         {
             let unchanged = tab.buffer.read(cx).text_snapshot().version() == snapshot.version();
-            tab.base = text;
-            // Mark only the version sent to storage. Later edits must stay dirty.
-            tab.buffer.update(cx, |buffer, cx| {
-                buffer.did_save(snapshot.version().clone(), None, cx)
-            });
-            tab.dirty = tab.buffer.read(cx).is_dirty();
-            tab.checkpoint(matches!(self.project, Some(Project::Server(_))), cx);
+            tab.record_save(
+                snapshot,
+                text,
+                matches!(self.project, Some(Project::Server(_))),
+                cx,
+            );
             let notice = if tab.dirty {
                 format!("{} · Modifications récentes non enregistrées", tab.path)
             } else {
@@ -1577,6 +1594,7 @@ impl Workspace {
             self.notice.clear();
         }
         self.project_find = Default::default();
+        self.rename_history.clear();
         self.finder = Default::default();
         self.history = Default::default();
         self.project = Some(session.project);
@@ -1655,6 +1673,8 @@ async fn install_editor_commands(
                     {
                         match command {
                             Command::Save => workspace.save(window, cx),
+                            Command::SaveAll => workspace.save_all(window, cx),
+                            Command::SaveAs => workspace.present(Form::Copy, window, cx),
                             Command::Undo => workspace.edit("undo", window, cx),
                             Command::Redo => workspace.edit("redo", window, cx),
                             Command::Palette => workspace.open_palette(window, cx),
@@ -1662,6 +1682,9 @@ async fn install_editor_commands(
                             Command::Forward => workspace.navigate_history(false, window, cx),
                             Command::Outline => workspace.open_symbols(false, window, cx),
                             Command::ProjectSymbols => workspace.open_symbols(true, window, cx),
+                            Command::Rename => {
+                                workspace.navigate_symbol(Method::Rename, window, cx)
+                            }
                             Command::Definition => {
                                 workspace.navigate_symbol(Method::Definition, window, cx)
                             }
@@ -1729,6 +1752,10 @@ pub fn run() -> Result<()> {
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
                     KeyBinding::new("cmd-f", FindText, None),
+                    KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
+                    KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),
+                    KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
+                    KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
                     KeyBinding::new("ctrl--", workspace::GoBack, None),
                     KeyBinding::new("ctrl-_", workspace::GoForward, None),
                     KeyBinding::new("cmd-shift-f", workspace::DeploySearch::default(), None),
@@ -1744,6 +1771,7 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
                     KeyBinding::new("cmd-n", NewFile, None),
                     KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
+                    KeyBinding::new("f2", editor::actions::Rename, None),
                     KeyBinding::new("f12", editor::actions::GoToDefinition::default(), None),
                     KeyBinding::new(
                         "alt-shift-f12",

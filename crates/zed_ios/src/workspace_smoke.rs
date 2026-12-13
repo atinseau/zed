@@ -1692,6 +1692,7 @@ async fn save_and_close_on_disk(
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
         symbol_navigation(&view, &directory, cx).await?;
+        batch_save_local(&view, &directory, cx).await?;
         if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
             remote_replacement(&view, cx).await?;
         }
@@ -3323,15 +3324,227 @@ async fn semantic_navigation(
         ensure!(tab.editor.read(cx).text(cx).get(range) == Some("total"));
         w.close(w.active, window, cx);
         w.close(1, window, cx);
-        w.close(0, window, cx);
-        w.discard(window, cx);
+        editor.update(cx, |field, cx| {
+            field.set_selected_text_range(offset..offset, window, cx)
+        });
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Rename)?;
+    wait_rename(view, cx).await?;
+    let before = editor.read_with(cx, |editor, cx| editor.text(cx));
+    let name = "montant";
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Rename form")?;
+        ensure!(
+            state.old == "total" && w.input.read(cx).text(cx) == "total",
+            "Symbol {} {}",
+            state.old,
+            state.error
+        );
+        w.input.update(cx, |field, cx| {
+            field.replace_text_in_range(None, name, window, cx)
+        });
+        ensure!(w.input.read(cx).text(cx) == name, "Name not selected");
+        w.apply(window, cx)
+    })??;
+    wait_rename(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Rename")?;
+        let preview = state
+            .preview
+            .as_ref()
+            .with_context(|| format!("Preview {}", state.error))?;
+        ensure!(
+            preview.files.len() == 3
+                && preview.files.values().map(Vec::len).sum::<usize>() == 5
+                && !preview.files.contains_key("archive.py")
+        );
+        ensure!(w.tabs.len() == 1 && editor.read(cx).text(cx) == before);
+        Ok(())
+    })??;
+    let Reply::Document(base, parent, _) = request("checkout.py", Operation::Read).await? else {
+        anyhow::bail!("Read conflict target")
+    };
+    let modified = format!("# Concurrent\n{base}");
+    ensure!(matches!(
+        request(
+            "checkout.py",
+            Operation::Save {
+                base,
+                text: modified.clone(),
+                parent
+            }
+        )
+        .await?,
+        Reply::Saved
+    ));
+    view.update_in(cx, |w, window, cx| w.apply(window, cx))??;
+    wait_rename(view, cx).await?;
+    SEARCH_HIT.set(None);
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Conflict not detected")?;
+        ensure!(
+            state.preview.is_none() && state.error.contains("changé"),
+            "Conflict {}",
+            state.error
+        );
+        ensure!(w.tabs.len() == 1 && editor.read(cx).text(cx) == before);
+        w.apply(window, cx)
+    })??;
+    wait_rename(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let state = w.rename.as_ref().context("Preview missing")?;
+        let preview = state
+            .preview
+            .as_ref()
+            .with_context(|| format!("Preview retry {}", state.error))?;
+        ensure!(
+            preview
+                .files
+                .get("checkout.py")
+                .and_then(|hits| hits.first())
+                .is_some_and(|hit| hit.line == 2)
+        );
+        Ok(())
+    })??;
+    for _ in 0..250 {
+        if SEARCH_HIT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let position = SEARCH_HIT.get().context("Rename button missing")?;
+    if std::env::var_os("ZED_IOS_RENAME_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_RENAME_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_rename(view, cx).await?;
+    let expect = |w: &Workspace, cx: &App, renamed: bool| -> Result<()> {
+        ensure!(
+            w.form.is_none() && w.tabs.len() == 3,
+            "Apply rename {:?} {}",
+            w.rename.as_ref().map(|s| &s.error),
+            w.notice
+        );
+        for tab in &w.tabs {
+            let original = match tab.path.as_str() {
+                "checkout.py" => modified.clone(),
+                "dashboard.py" => before.clone(),
+                "pricing.py" => {
+                    "# Prix TTC\ndef total(quantity: int) -> int:\n    return quantity * 15\n"
+                        .into()
+                }
+                _ => anyhow::bail!("Unexpected tab {}", tab.path),
+            };
+            let wanted = if renamed {
+                original.replace("total", name)
+            } else {
+                original
+            };
+            ensure!(
+                tab.editor.read(cx).text(cx) == wanted,
+                "Incorrect edit in {} after rename={renamed}",
+                tab.path
+            );
+        }
+        Ok(())
+    };
+    for (command, renamed) in [
+        (Command::Undo, true),
+        (Command::Redo, false),
+        (Command::Undo, true),
+    ] {
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            expect(w, cx, renamed)?;
+            window.request_virtual_keyboard();
+            cx.notify();
+            Ok(())
+        })??;
+        wait_responder(&commands, editor.entity_id(), true, cx).await?;
+        commands.send(command)?;
+    }
+    ensure!(
+        matches!(request("checkout.py",Operation::Read).await?,Reply::Document(text,..) if text==modified)
+    );
+    ensure!(
+        matches!(request("pricing.py",Operation::Read).await?,Reply::Document(text,..) if text.contains("def total(")&& text.contains("\r\n"))
+    );
+    ensure!(
+        matches!(request(main,Operation::Read).await?,Reply::Document(text,..) if text==original)
+    );
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        expect(w, cx, false)?;
+        ensure!(w.tabs[0].dirty);
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Redo)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        expect(w, cx, true)?;
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::SaveAll)?;
+    wait_for_storage(view, cx).await?;
+    for (path, expected) in [
+        (main, before.replace("total", name).replace('\n', "\r\n")),
+        ("checkout.py", modified.replace("total", name)),
+        (
+            "pricing.py",
+            "# Prix TTC\r\ndef montant(quantity: int) -> int:\r\n    return quantity * 15\r\n"
+                .into(),
+        ),
+        (
+            "archive.py",
+            "def total():\n    return 0\nprevious = total()\n".into(),
+        ),
+    ] {
+        let Reply::Document(actual, ..) = request(path, Operation::Read).await? else {
+            anyhow::bail!("Read {path}")
+        };
+        ensure!(
+            actual == expected,
+            "Batch content {path} {actual:?} expected {expected:?}"
+        );
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        expect(w, cx, true)?;
+        ensure!(
+            w.tabs.iter().all(|t| !t.dirty) && !w.error,
+            "SSH save all {}",
+            w.notice
+        );
+        for i in (0..3).rev() {
+            w.close(i, window, cx);
+            if matches!(w.form, Some(Form::Close(..))) {
+                w.discard(window, cx)
+            }
+        }
         ensure!(w.tabs.is_empty());
         window.dismiss_virtual_keyboard();
         Ok(())
     })??;
-    ensure!(
-        matches!(request(main,Operation::Read).await?,Reply::Document(text,..) if text==original)
+    eprintln!(
+        "ZED_IOS_RENAME_OK F2 · prepare · preview · stale · touch · 3 files · undo · redo · drafts"
     );
+    eprintln!("ZED_IOS_SAVE_ALL_SSH_OK UIKit · 3 files · CRLF · homonym unchanged");
     typescript_navigation(view, cx).await?;
     eprintln!(
         "ZED_IOS_LSP_OK basedpyright · UIKit F12 · back · references · homonym · UTF-16 · CRLF · draft unchanged"
@@ -3452,12 +3665,155 @@ async fn typescript_navigation(
             report.description
         );
         w.dismiss(window, cx);
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    view.update_in(cx, |_, window, cx| {
+        window.dispatch_action(Box::new(editor::actions::Rename), cx)
+    })?;
+    wait_rename(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Rename GPUI")?;
+        ensure!(
+            state.old == "Live",
+            "TypeScript rename {} {}",
+            state.old,
+            state.error
+        );
+        w.input
+            .update(cx, |field, cx| field.set_text("LiveCache", window, cx));
+        window.dispatch_action(Box::new(editor::actions::ConfirmRename), cx);
+        Ok(())
+    })??;
+    wait_rename(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("TypeScript review")?;
+        ensure!(
+            state
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.files.get(path).is_some_and(|hits| hits.len() == 2)),
+            "Preview GPUI {}",
+            state.error
+        );
+        w.input
+            .update(cx, |field, cx| field.set_text("AnotherCache", window, cx));
+        Ok(())
+    })??;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.rename.as_ref().is_some_and(|s| s.preview.is_none()),
+            "Stale preview after editing name"
+        );
+        w.dismiss(window, cx);
         ensure!(!w.tabs[0].dirty && editor.read(cx).text(cx) == source);
         w.close(0, window, cx);
         ensure!(w.tabs.is_empty());
         window.dismiss_virtual_keyboard();
         Ok(())
     })??;
-    eprintln!("ZED_IOS_TYPESCRIPT_OK vtsls · type · implementation · GPUI hover");
+    eprintln!(
+        "ZED_IOS_TYPESCRIPT_OK vtsls · type · implementation · GPUI hover · rename · preview invalidation · cancel"
+    );
+    Ok(())
+}
+
+async fn wait_rename(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..2200 {
+        if view.read_with(cx, |w, _| w.rename.as_ref().is_none_or(|s| !s.pending))? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Rename timed out")
+}
+
+async fn batch_save_local(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let names = ["batch-a.py", "batch-b.py"];
+    for name in names {
+        std::fs::write(directory.join(name), "pass\r\n")?;
+        view.update_in(cx, |w, window, cx| w.choose(name.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            let tab = w.tabs.get(w.active).context("Save tab")?;
+            ensure!(tab.path == name);
+            tab.editor.update(cx, |editor, cx| {
+                editor.set_selected_text_range(0..0, window, cx);
+                editor.replace_text_in_range(None, "# 🍎\n", window, cx);
+            });
+            Ok(())
+        })??;
+    }
+    let second = directory.join(names[1]);
+    std::fs::write(&second, "# externe\r\n")?;
+    view.update_in(cx, |w, window, cx| w.save_all(window, cx))?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.error && w.notice.contains(names[1]) && w.tabs.iter().all(|t| t.dirty),
+            "Save conflict {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    ensure!(
+        std::fs::read_to_string(directory.join(names[0]))? == "pass\r\n"
+            && std::fs::read_to_string(&second)? == "# externe\r\n"
+    );
+    std::fs::write(&second, "pass\r\n")?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.save_all(window, cx);
+        ensure!(w.busy);
+        w.tabs[1].editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(0..0, window, cx);
+            editor.replace_text_in_range(None, "# suite\n", window, cx);
+        });
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    for name in names {
+        ensure!(
+            std::fs::read_to_string(directory.join(name))? == "# 🍎\r\npass\r\n",
+            "Save batch {name}"
+        );
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            !w.tabs[0].dirty
+                && w.tabs[1].dirty
+                && w.tabs[1].editor.read(cx).text(cx).starts_with("# suite"),
+            "Late save {}",
+            w.notice
+        );
+        w.save_all(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    ensure!(std::fs::read_to_string(&second)? == "# suite\r\n# 🍎\r\npass\r\n");
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            !w.error && w.tabs.iter().all(|t| !t.dirty),
+            "Last save {}",
+            w.notice
+        );
+        w.close(1, window, cx);
+        w.close(0, window, cx);
+        ensure!(w.tabs.is_empty());
+        Ok(())
+    })??;
+    for name in names {
+        std::fs::remove_file(directory.join(name))?
+    }
+    eprintln!("ZED_IOS_SAVE_ALL_OK local · conflict · concurrent edit · retry");
     Ok(())
 }

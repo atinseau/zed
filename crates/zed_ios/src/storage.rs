@@ -94,6 +94,9 @@ pub struct Remote {
 
 impl Remote {
     pub fn parse(address: &str) -> Result<Self> {
+        const ENCODED_ADDRESS: &str = "Adresse encodée non prise en charge";
+        // URL parsing removes encoded dot segments before we see the path.
+        ensure!(!address.contains('%'), ENCODED_ADDRESS);
         let uri = url::Url::parse(&format!(
             "ssh://{}",
             address.trim().trim_start_matches("ssh://")
@@ -118,7 +121,7 @@ impl Remote {
         };
         ensure!(
             !root.contains('%') && !uri.username().contains('%'),
-            "Adresse encodée non prise en charge"
+            ENCODED_ADDRESS
         );
         Ok(Self {
             label: host.clone(),
@@ -458,6 +461,19 @@ pub(crate) fn check_regressions() -> Result<()> {
     settings
         .pins
         .insert("[Build.example]:22".into(), "known".into());
+    for address in [
+        "bob@mac/projects/%2e%2e/shared",
+        "ssh://bob@mac/projects/.%2E/shared",
+        "bob@mac/projects/%2e/shared",
+        "bob@mac/projects/Été 2026",
+        "b%6fb@mac/projects",
+    ] {
+        ensure!(
+            Remote::parse(address).is_err(),
+            "Accepted encoded SSH address: {address}"
+        );
+    }
+    ensure!(Remote::parse("ssh://bob@mac/projects/shared")?.root == "/projects/shared");
     let manual = Remote::parse("test@build.example")?;
     let session = Remote::parse("test@build.example")?;
     ensure!(session.canonical_root.set("/resolved".into()).is_ok());

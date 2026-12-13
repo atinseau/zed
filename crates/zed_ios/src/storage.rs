@@ -754,11 +754,22 @@ pub enum Reply {
     Git(source_control::Report),
     Navigation(crate::ios::semantic::Report),
     TaskComplete,
+    DebugComplete,
 }
 
 pub fn tasks_enabled(server: &Remote) -> bool {
     paired().is_some_and(|pair| {
         pair.tasks
+            && server
+                .paired_project
+                .as_ref()
+                .is_some_and(|p| p.id == pair.project_id)
+    })
+}
+
+pub fn debug_enabled(server: &Remote) -> bool {
+    paired().is_some_and(|pair| {
+        pair.debug
             && server
                 .paired_project
                 .as_ref()
@@ -958,6 +969,8 @@ pub(crate) fn check_regressions() -> Result<()> {
 pub struct Pairing {
     #[serde(default)]
     pub tasks: bool,
+    #[serde(default)]
+    pub debug: bool,
     pub server: Remote,
     pub pin: String,
     pub expires: u64,

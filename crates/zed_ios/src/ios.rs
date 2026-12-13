@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "debug.rs"]
+pub(crate) mod debug;
 #[path = "predictions.rs"]
 mod predictions;
 #[path = "recents.rs"]
@@ -21,6 +23,7 @@ pub(crate) mod recents;
 pub(crate) mod remote_session;
 #[path = "tab_session.rs"]
 pub(crate) mod tab_session;
+use zed_actions::debugger;
 #[path = "tasks.rs"]
 pub(crate) mod tasks;
 #[path = "thread_history.rs"]
@@ -202,6 +205,7 @@ impl Document {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Debug,
     Tasks,
     Search,
     Git,
@@ -386,6 +390,8 @@ impl Session {
 
 struct Workspace {
     previous_drafts: Vec<std::path::PathBuf>,
+    debug: debug::State,
+    debug_focus: gpui::FocusHandle,
     jobs: tasks::Jobs,
     git_report: Option<source_control::Report>,
     git_error: String,
@@ -472,6 +478,8 @@ impl Workspace {
             snippet_sheet: None,
             settings,
             position_task: None,
+            debug: debug::State::default(),
+            debug_focus: cx.focus_handle(),
             jobs: tasks::Jobs::default(),
             git_report: None,
             git_error: String::new(),
@@ -1578,7 +1586,7 @@ impl Workspace {
                         }
                     }
                     Ok(
-                        Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                        Reply::DebugComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Some(item) = identity {
@@ -2469,6 +2477,7 @@ impl Workspace {
         self.history = Default::default();
         self.tree_selection = None;
         self.tree_menu = false;
+        self.debug = debug::State::default();
         self.jobs = tasks::Jobs::default();
         self.project = Some(session.project);
         self.panel = Panel::Files;
@@ -2843,6 +2852,15 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
+        KeyBinding::new("f4", debugger::Start, Some("Editor || DuoDebug")),
+        KeyBinding::new("f5", debugger::Continue, Some("Editor || DuoDebug")),
+        KeyBinding::new("shift-f5", debugger::Stop, Some("Editor || DuoDebug")),
+        KeyBinding::new("f6", debugger::Pause, Some("Editor || DuoDebug")),
+        KeyBinding::new("f10", debugger::StepOver, Some("Editor || DuoDebug")),
+        KeyBinding::new("f11", debugger::StepInto, Some("Editor || DuoDebug")),
+        KeyBinding::new("shift-f11", debugger::StepOut, Some("Editor || DuoDebug")),
+        KeyBinding::new("cmd-shift-d", zed_actions::debug_panel::ToggleFocus, Some("Editor || DuoDebug")),
+        KeyBinding::new("f9", editor::actions::ToggleBreakpoint, Some("Editor || DuoDebug")),
         KeyBinding::new("cmd-shift-r", zed_actions::Spawn::modal(), Some("Editor")),
         KeyBinding::new("cmd-alt-r", zed_actions::Rerun::default(), Some("Editor")),
         KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),

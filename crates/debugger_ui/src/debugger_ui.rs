@@ -26,53 +26,29 @@ pub(crate) mod session;
 pub mod tests;
 
 // Let's see the diff-test in action.
+pub use zed_actions::debugger::*;
+
 actions!(
     debugger,
     [
-        /// Starts a new debugging session.
-        Start,
-        /// Continues all threads until the next breakpoint.
-        Continue,
         /// Continues the selected thread until the next breakpoint.
         ContinueThread,
         /// Detaches the debugger from the running process.
         Detach,
-        /// Pauses the currently running program.
-        Pause,
         /// Restarts the current debugging session.
         Restart,
         /// Reruns the current debugging session with the same configuration.
         RerunSession,
-        /// Steps into the next function call.
-        StepInto,
-        /// Steps over the current line.
-        StepOver,
-        /// Steps out of the current function.
-        StepOut,
         /// Steps back to the previous statement.
         StepBack,
-        /// Stops the debugging session.
-        Stop,
         /// Toggles whether to ignore all breakpoints.
         ToggleIgnoreBreakpoints,
-        /// Clears all breakpoints in the project.
-        ClearAllBreakpoints,
-        /// Focuses on the debugger console panel.
-        FocusConsole,
-        /// Focuses on the variables panel.
-        FocusVariables,
-        /// Focuses on the breakpoint list panel.
-        FocusBreakpointList,
-        /// Focuses on the call stack frames panel.
-        FocusFrames,
         /// Focuses on the loaded modules panel.
         FocusModules,
         /// Focuses on the loaded sources panel.
         FocusLoadedSources,
         /// Focuses on the terminal panel.
         FocusTerminal,
-        /// Toggles the thread picker dropdown.
-        ToggleThreadPicker,
         /// Toggles the session picker dropdown.
         ToggleSessionPicker,
         /// Reruns the last debugging session.

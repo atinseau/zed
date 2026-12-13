@@ -7339,6 +7339,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-debug-") {
+        return debug_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-task-") {
         return task_smoke::run(view, mode, id, cx).await;
     }
@@ -9632,6 +9635,8 @@ mod fix_smoke;
 #[path = "semantic_smoke.rs"]
 mod semantic_smoke;
 
+#[path = "debug_smoke.rs"]
+mod debug_smoke;
 #[path = "ex_smoke.rs"]
 mod ex_smoke;
 #[path = "format_smoke.rs"]

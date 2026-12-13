@@ -40,7 +40,13 @@ async fn wait(view: &View, cx: &mut Cx, ready: impl Fn(&Workspace) -> bool) -> R
 }
 // Hold the current UI until simctl has actually written its screenshot.
 // A fixed delay races the next tap on a busy host with multiple simulators.
-async fn capture(kind: &str, mode: &str, id: uuid::Uuid, name: &str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn capture(
+    kind: &str,
+    mode: &str,
+    id: uuid::Uuid,
+    name: &str,
+    cx: &mut Cx,
+) -> Result<()> {
     if mode != "mac" {
         return Ok(());
     }
@@ -55,7 +61,7 @@ async fn capture(kind: &str, mode: &str, id: uuid::Uuid, name: &str, cx: &mut Cx
     anyhow::bail!("Capture non confirmée {name}")
 }
 
-async fn confirm(view: &View, cx: &mut Cx) -> Result<()> {
+pub(super) async fn confirm(view: &View, cx: &mut Cx) -> Result<()> {
     let p = CONFIRM.take().context("missing task confirmation")?;
     press(view, p.x.into(), p.y.into(), cx).await
 }

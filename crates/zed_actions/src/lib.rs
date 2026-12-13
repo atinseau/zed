@@ -817,6 +817,41 @@ actions!(
     [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
 );
 
+pub mod debugger {
+    use gpui::actions;
+    actions!(
+        debugger,
+        [
+            /// Starts a new debugging session.
+            Start,
+            /// Continues all threads until the next breakpoint.
+            Continue,
+            /// Pauses the currently running program.
+            Pause,
+            /// Steps into the next function call.
+            StepInto,
+            /// Steps over the current line.
+            StepOver,
+            /// Steps out of the current function.
+            StepOut,
+            /// Stops the debugging session.
+            Stop,
+            /// Clears all breakpoints in the project.
+            ClearAllBreakpoints,
+            /// Focuses on the debugger console panel.
+            FocusConsole,
+            /// Focuses on the variables panel.
+            FocusVariables,
+            /// Focuses on the breakpoint list panel.
+            FocusBreakpointList,
+            /// Focuses on the call stack frames panel.
+            FocusFrames,
+            /// Toggles the thread picker dropdown.
+            ToggleThreadPicker,
+        ]
+    );
+}
+
 pub mod debug_panel {
     use gpui::actions;
     actions!(

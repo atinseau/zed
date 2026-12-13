@@ -34,7 +34,7 @@ fn destination(line: &str, root: &str, cwd: &str) -> Option<(String, finder::Pos
 }
 
 impl Workspace {
-    fn jump_task(
+    pub(super) fn jump_task(
         &mut self,
         path: String,
         position: finder::Position,

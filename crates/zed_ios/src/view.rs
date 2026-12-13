@@ -1,6 +1,8 @@
 use super::*;
 #[path = "conflicts.rs"]
 pub(super) mod conflicts;
+#[path = "debug_view.rs"]
+mod debug_view;
 #[path = "panes.rs"]
 pub(super) mod panes;
 #[path = "picture.rs"]
@@ -367,7 +369,7 @@ impl Workspace {
                 Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
             ) || matches!(
                 self.panel,
-                Panel::Tasks | Panel::Git | Panel::Agent | Panel::Search
+                Panel::Debug | Panel::Tasks | Panel::Git | Panel::Agent | Panel::Search
             ) {
                 300.
             } else if self.panel == Panel::Extensions {
@@ -452,6 +454,7 @@ impl Workspace {
                             | "snippets"
                             | "check"
                             | "tasks"
+                            | "debug"
                             | "go-line"
                             | "outline"
                             | "project-symbols"
@@ -653,6 +656,7 @@ impl Workspace {
             return self.finder_panel(panel, header, cx);
         }
         match self.panel {
+            Panel::Debug => return self.debug_panel(panel, header, cx),
             Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
             Panel::Git => return self.git_panel(panel, header, cx),
@@ -1422,7 +1426,8 @@ impl Workspace {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
-                        Panel::Tasks
+                        Panel::Debug
+                        | Panel::Tasks
                         | Panel::Actions
                         | Panel::Git
                         | Panel::Agent
@@ -1868,6 +1873,7 @@ impl Workspace {
         }) {
             commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
         }
+        commands.push(("debug", "debug", "Déboguer…"));
         commands.push(("tasks", "play_outlined", "Tâches du projet…"));
         let predictions = self.prediction_options(cx);
         if grouped {
@@ -2212,6 +2218,7 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            "debug" => self.open_debug(window, cx),
             "tasks" => self.open_jobs(&zed_actions::Spawn::modal(), window, cx),
             "rerun" => self.rerun_job(&zed_actions::Rerun::default(), window, cx),
             "go-line" => self.present(Form::GoToLine, window, cx),
@@ -3499,7 +3506,13 @@ impl Render for Workspace {
                 .get(self.active)
                 .is_some_and(|tab| tab.thread.pending.is_some());
         let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
-        if compact_git {
+        let compact_debug =
+            show_panel && !wide && self.form.is_none() && self.panel == Panel::Debug;
+        if compact_debug {
+            if !self.debug_focus.is_focused(window) {
+                window.focus(&self.debug_focus, cx)
+            }
+        } else if compact_git {
             if !self.git_focus.is_focused(window) {
                 window.focus(&self.git_focus, cx);
             }
@@ -3507,13 +3520,21 @@ impl Render for Workspace {
             if !self.agent_focus.is_focused(window) {
                 window.focus(&self.agent_focus, cx);
             }
-        } else if self.agent_focus.is_focused(window) || self.git_focus.is_focused(window) {
+        } else if self.agent_focus.is_focused(window)
+            || self.git_focus.is_focused(window)
+            || self.debug_focus.is_focused(window)
+        {
             self.focus(window, cx);
         }
         if show_panel {
-            let panel = self.panel_view(wide, cx).when(compact_git, |p| {
-                p.track_focus(&self.git_focus).key_context("DuoGit")
-            });
+            let panel = self
+                .panel_view(wide, cx)
+                .when(compact_debug, |p| {
+                    p.track_focus(&self.debug_focus).key_context("DuoDebug")
+                })
+                .when(compact_git, |p| {
+                    p.track_focus(&self.git_focus).key_context("DuoGit")
+                });
             let decision = self
                 .tabs
                 .get(self.active)
@@ -4343,6 +4364,7 @@ impl Render for Workspace {
                     workspace.open_remote_action(action, window, cx)
                 }),
             )
+            .map(|root| debug_view::bind(root, cx))
             .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {
                 if w.form.is_none() {
                     cx.stop_propagation();
@@ -4561,6 +4583,7 @@ impl PanelAction {
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
+            Self::File("debug") => "debugger::Start".into(),
             Self::File("tasks") => "task::Spawn".into(),
             Self::File("rerun") => "task::Rerun".into(),
             Self::File("clone") => "git::Clone".into(),

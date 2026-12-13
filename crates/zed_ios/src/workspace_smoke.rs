@@ -1688,6 +1688,10 @@ async fn save_and_close_on_disk(
         wait_for_storage(&view, cx).await?;
         view.update(cx, |workspace, cx| -> Result<()> {
             ensure!(!workspace.busy && workspace.active == 11);
+            ensure!(
+                workspace.syntax_languages().count()
+                    == 2 + usize::from(workspace.market.html.is_some())
+            );
             ensure!(workspace.settings.open_tabs == paths && workspace.session_paths() == paths);
             let syntax = cx.theme().syntax();
             for (index, tab) in workspace.tabs.iter().enumerate() {

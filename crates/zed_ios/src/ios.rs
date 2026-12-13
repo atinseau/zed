@@ -988,7 +988,8 @@ impl Workspace {
             return;
         }
         self.skipped.retain(|skipped| skipped != &path);
-        let document = self.create_document(path, PreparedText::new(text, parent), window, cx);
+        let document =
+            self.create_document(path, PreparedText::new(text, parent), false, window, cx);
         self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -997,6 +998,7 @@ impl Workspace {
         &mut self,
         path: String,
         text: PreparedText,
+        staged: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Document {
@@ -1006,7 +1008,13 @@ impl Workspace {
                 .as_ref()
                 .map(|support| support.language.clone())
         } else {
-            languages::load(&path, cx).unwrap_or_else(|error| {
+            // Staged tabs share one theme update just before they become visible.
+            let language = if staged {
+                languages::prepare(&path)
+            } else {
+                languages::load(&path, cx)
+            };
+            language.unwrap_or_else(|error| {
                 self.message(
                     format!("{path} · Texte sans coloration · {error}"),
                     true,
@@ -1249,7 +1257,7 @@ impl Workspace {
         // Keep partial tabs private so selection changes cannot checkpoint an
         // incomplete session or overwrite a temporarily unavailable active path.
         if let Some((path, text)) = session.documents.pop_front() {
-            tabs.push(self.create_document(path, text, window, cx));
+            tabs.push(self.create_document(path, text, true, window, cx));
             if !session.documents.is_empty() {
                 cx.on_next_frame(window, move |workspace, window, cx| {
                     workspace.restore_next_tab(session, tabs, window, cx);
@@ -1267,11 +1275,11 @@ impl Workspace {
         self.entries = session.entries;
         self.skipped = session.skipped;
         // Theme and HTML restoration can finish while these tabs are still private.
-        for language in tabs.iter().filter_map(|tab| tab.language.as_ref()) {
-            language.set_theme(cx.theme().syntax());
-        }
         self.tabs = tabs;
         self.sync_html(cx);
+        for language in self.syntax_languages() {
+            language.set_theme(cx.theme().syntax());
+        }
         self.active = self
             .tabs
             .iter()

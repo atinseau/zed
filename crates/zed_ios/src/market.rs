@@ -513,6 +513,7 @@ impl Market {
             .map(|theme| theme.name.clone())
             .collect();
         if let Some(html) = package.html {
+            html.language.set_theme(cx.theme().syntax());
             self.html = Some(html);
         }
         ThemeRegistry::global(cx).insert_theme_families(package.families);
@@ -884,16 +885,21 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn syntax_languages(&self) -> impl Iterator<Item = &language::Language> {
+        let mut seen = BTreeSet::new();
+        self.market
+            .html
+            .iter()
+            .map(|support| support.language.as_ref())
+            .chain(self.tabs.iter().filter_map(|tab| tab.language.as_deref()))
+            .filter(move |language| seen.insert(language.id()))
+    }
+
     fn activate_theme(&mut self, theme: std::sync::Arc<theme::Theme>, cx: &mut Context<Self>) {
         self.market.warnings.remove("theme");
         self.settings.editor_theme = Some(theme.name.to_string());
-        if let Some(support) = &self.market.html {
-            support.language.set_theme(theme.syntax());
-        }
-        for tab in &self.tabs {
-            if let Some(language) = &tab.language {
-                language.set_theme(theme.syntax());
-            }
+        for language in self.syntax_languages() {
+            language.set_theme(theme.syntax());
         }
         GlobalTheme::update_theme(cx, theme);
         cx.refresh_windows();

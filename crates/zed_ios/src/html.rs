@@ -7,7 +7,6 @@ use std::{
     ffi::{CStr, CString, c_char},
     sync::Arc,
 };
-use theme::ActiveTheme;
 
 pub(super) struct Support {
     pub language: Arc<Language>,
@@ -222,9 +221,6 @@ impl Workspace {
             .html
             .as_ref()
             .map(|support| support.language.clone());
-        if let Some(language) = &language {
-            language.set_theme(cx.theme().syntax());
-        }
         for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
             tab.buffer.update(cx, |buffer, cx| {
                 buffer.set_language_async(language.clone(), cx)
@@ -634,6 +630,7 @@ impl Workspace {
                     workspace.check_market_failures(cx)?;
                     let generation = workspace.html_generation;
                     workspace.activate_package(package, cx);
+                    ensure!(workspace.syntax_languages().count() == 1);
                     ensure!(
                         workspace.html_generation != generation && workspace.html_items.is_empty()
                     );
@@ -706,7 +703,11 @@ impl Workspace {
                             Ok::<_, anyhow::Error>(())
                         })?;
                         ensure!(tab.contents(false, cx)? == FORMATTED);
+                        let tabs = std::mem::take(&mut workspace.tabs);
+                        ensure!(workspace.syntax_languages().count() == 1);
+                        workspace.tabs = tabs;
                         workspace.unregister("html", &[], cx);
+                        ensure!(workspace.syntax_languages().next().is_none());
                         ensure!(workspace.tabs.iter().all(|tab| {
                             tab.language.is_none() && tab.buffer.read(cx).language().is_none()
                         }));

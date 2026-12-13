@@ -15,6 +15,7 @@ use gpui::{
 };
 use language::Buffer;
 use std::collections::VecDeque;
+use theme::ActiveTheme;
 
 #[path = "editor_commands.rs"]
 mod editor_commands;
@@ -1221,8 +1222,11 @@ impl Workspace {
         self.directory = session.directory;
         self.entries = session.entries;
         self.skipped = session.skipped;
+        // Theme and HTML restoration can finish while these tabs are still private.
+        for language in tabs.iter().filter_map(|tab| tab.language.as_ref()) {
+            language.set_theme(cx.theme().syntax());
+        }
         self.tabs = tabs;
-        // HTML support can finish loading between frames.
         self.sync_html(cx);
         self.active = self
             .tabs

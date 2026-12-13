@@ -1335,7 +1335,10 @@ async fn save_and_close_on_disk(
             })??;
         }
         let paths: Vec<_> = (0..MAX_RESTORED_TABS)
-            .map(|index| format!("long-document-name-{index}.rs"))
+            .map(|index| {
+                let extension = if index == 0 { "rs" } else { "go" };
+                format!("long-document-name-{index}.{extension}")
+            })
             .collect();
         let session = Session {
             project,
@@ -1343,14 +1346,21 @@ async fn save_and_close_on_disk(
             entries: Vec::new(),
             documents: paths
                 .iter()
-                .map(|path| (path.clone(), PreparedText::new("fn main() {}\r\n".into())))
+                .map(|path| (path.clone(), PreparedText::new("// hello\r\n".into())))
                 .collect(),
             skipped: Vec::new(),
             active: paths[11].clone(),
         };
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.settings.open_tabs = paths.clone();
+            // Only Rust is staged before the saved theme arrives. Later tabs must
+            // not reload its grammar and accidentally repair its capture map.
+            let saved = cx.theme().clone();
+            let mut initial = (*saved).clone();
+            initial.styles.syntax = Default::default();
+            theme::GlobalTheme::update_theme(cx, initial.into());
             workspace.restore_session(session, window, cx);
+            theme::GlobalTheme::update_theme(cx, saved);
             ensure!(workspace.busy && workspace.tabs.is_empty());
             Ok(())
         })??;
@@ -1358,10 +1368,19 @@ async fn save_and_close_on_disk(
         view.update(cx, |workspace, cx| -> Result<()> {
             ensure!(!workspace.busy && workspace.active == 11);
             ensure!(workspace.settings.open_tabs == paths && workspace.session_paths() == paths);
-            for tab in &workspace.tabs {
-                ensure!(tab.language_name().as_ref() == "Rust");
-                ensure!(tab.editor.read(cx).text(cx) == "fn main() {}\n");
-                ensure!(tab.contents(false, cx)? == "fn main() {}\r\n");
+            let syntax = cx.theme().syntax();
+            for (index, tab) in workspace.tabs.iter().enumerate() {
+                ensure!(tab.language_name().as_ref() == if index == 0 { "Rust" } else { "Go" });
+                ensure!(tab.editor.read(cx).text(cx) == "// hello\n");
+                ensure!(tab.contents(false, cx)? == "// hello\r\n");
+                let language = tab.language.as_ref().context("Missing restored language")?;
+                ensure!(
+                    language
+                        .highlight_text("// hello", 0..8)
+                        .any(|(_, id)| syntax.get_capture_name(id) == Some("comment")),
+                    "Missing restored comment color for {}",
+                    tab.path
+                );
             }
             workspace.tabs[11].dirty = true;
             cx.notify();

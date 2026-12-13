@@ -1,4 +1,4 @@
-import {CompletionItemKind, getLanguageService, TokenType} from 'vscode-html-languageservice'
+import {CompletionItemKind, getLanguageService, ScannerState, TokenType} from 'vscode-html-languageservice'
 import {TextDocument} from 'vscode-languageserver-textdocument'
 import {parseFragment} from 'parse5'
 
@@ -14,6 +14,30 @@ function completion(label, start, end, snippet) {
 
 function prefix(value) {
     return value.replace(/^\s*<?\/?/, "").toLowerCase()
+}
+
+function afterWhitespace(text, offset) {
+    return text.slice(offset).match(/[^\t\n\f\r ]/)?.[0] ?? ""
+}
+
+// Before a value the service can return an empty edit anywhere in the
+// whitespace after '='. Scan once for the full token, including its quotes.
+function attributeValue(text, start) {
+    const scanner = service.createScanner(text, start, ScannerState.BeforeAttributeValue)
+    let token = scanner.scan()
+    if (token === TokenType.Whitespace) token = scanner.scan()
+    if (token !== TokenType.AttributeValue) {
+        if (![TokenType.EOS, TokenType.StartTagClose, TokenType.StartTagSelfClose].includes(token)) return false
+        return {start, end: start, quote: '"'}
+    }
+    start = scanner.getTokenOffset()
+    const end = scanner.getTokenEnd()
+    const quote = text[start] === "'" ? "'" : '"'
+    if (text[start] === quote && (end === start + 1 || text[end - 1] !== quote)) return false
+    // Don't consume a following assignment or leave a stray quote behind.
+    if (!/^(?:$|[\t\n\f\r ]|\/?>)/.test(text.slice(end))) return false
+    if (/["'=]/.test(afterWhitespace(text, end))) return false
+    return {start, end, quote}
 }
 
 const maxBytes = 2 * 1024 * 1024
@@ -155,12 +179,13 @@ function run({op,text,cursor}){
     // Rejected candidates don't count toward the result limit. Thousands of
     // data attributes can share one long replacement prefix.
     const prefixes = new Map()
+    let afterName, value, entitySuffix
     let remaining = maxBytes
     for(const entry of service.doComplete(doc,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
-        const start = doc.offsetAt(edit.range.start)
+        let start = doc.offsetAt(edit.range.start)
         // Attribute values include any quotes to insert in filterText.
         const candidate = entry.kind === CompletionItemKind.Unit ? entry.label : entry.filterText ?? entry.label
         let typed = prefixes.get(start)
@@ -179,8 +204,29 @@ function run({op,text,cursor}){
             // A separated name could be unrelated text. Don't insert a second tag before it.
             if (/^\s+[\w:.-]/.test(text.slice(end))) continue
         }
-        const item = completion(entry.label, start, end, edit.newText)
+        let snippet = edit.newText
         const attribute = entry.kind === CompletionItemKind.Value || entry.kind === CompletionItemKind.Function
+        if (attribute) {
+            // Learned data attributes always include a value placeholder.
+            afterName ??= afterWhitespace(text, end)
+            if (afterName === '"' || afterName === "'") continue
+            if (afterName === "=") snippet = entry.label
+        } else if (entry.kind === CompletionItemKind.Unit && snippet.startsWith('"')) {
+            value ??= attributeValue(text, start)
+            if (!value) continue
+            start = value.start
+            end = value.end
+            snippet = value.quote + entry.label + value.quote
+        } else if (entry.kind === CompletionItemKind.Keyword && entry.label.startsWith("&")) {
+            entitySuffix ??= text.slice(end).match(/^[A-Za-z0-9]*;?/)[0]
+            if (entitySuffix && !entitySuffix.endsWith(";")) continue
+            end += entitySuffix.length
+        } else if (entry.label === "!DOCTYPE") {
+            const next = afterWhitespace(text, end)
+            if (next === ">") snippet = snippet.slice(0, -1)
+            else if (next && next !== "<") continue
+        }
+        const item = completion(entry.label, start, end, snippet)
         // At the end of whitespace the service inserts before the next attribute.
         // Keep the separator outside the snippet so the caret stays in place.
         if (attribute && start === end && /[^\t\n\f\r "'<>/=]/.test(text.charAt(end))) {

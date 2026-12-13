@@ -72,8 +72,20 @@ for (const [source, label, expected] of [
     ['<img a|lt="photo">', "alt", '<img alt|="photo">'],
     ["<img |/>", "alt", '<img alt="|"/>'],
     ["<input |", "disabled", "<input disabled|"],
+    ['<div data-user></div><div data-u|="42"></div>', "data-user", '<div data-user></div><div data-user|="42"></div>'],
+    ["🦀<div data-us|er  = '42'>", "data-user", "🦀<div data-user|  = '42'>"],
+    ['<div data-| = "42">', "data-", '<div data-| = "42">'],
+    ['<input type= |"email">', "text", '<input type= "text"|>'],
+    ["<input type=|  'email' disabled>", "text", "<input type=  'text'| disabled>"],
+    ["<input type=|'email'>", "text", "<input type='text'|>"],
+    ["<input type= | email/>", "text", '<input type=  "text"|/>'],
+    ["<input type='te|l'>", "text", "<input type='text|'>"],
+    ["<p>&am|;</p>", "&amp;", "<p>&amp;|</p>"],
+    ['🦀<p title="&am|p;">', "&amp;", '🦀<p title="&amp;|">'],
+    ["<|>", "!DOCTYPE", "<!DOCTYPE html|>"],
+    ["<|  >", "!DOCTYPE", "<!DOCTYPE html|  >"],
 ]) {
-    test("complete attribute in " + source, () => {
+    test("complete " + label + " in " + source, () => {
         const text = source.replace("|", "")
         const {items} = request("complete", text, source.indexOf("|"))
         const item = items.find(item => item.label === label)
@@ -83,6 +95,22 @@ for (const [source, label, expected] of [
         assert.equal(item.start + item.caret, expected.indexOf("|"))
     })
 }
+
+test("skip completions with ambiguous suffixes", () => {
+    for (const [source, label] of [
+        ['<img a|"user">', "alt"],
+        ['<input type= |name="user">', "text"],
+        ['<input type=|"email><p>body</p>', "text"],
+        ['<input type= |"email""other">', "text"],
+        ['<input type=te|" disabled>', "text"],
+        ['<input type=te| "email">', "text"],
+        ["<p>&am|biguous</p>", "&amp;"],
+        ['<|div class="user">', "!DOCTYPE"],
+    ]) {
+        const {items} = request("complete", source.replace("|", ""), source.indexOf("|"))
+        assert.ok(!items.some(item => item.label === label), source)
+    }
+})
 
 test("match attribute values without their insertion quotes", () => {
     for (const quote of ["", '"', "'"]) {

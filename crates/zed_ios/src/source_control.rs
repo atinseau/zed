@@ -19,6 +19,8 @@ pub mod http;
 mod hunks;
 #[path = "git_index.rs"]
 mod index_edit;
+#[path = "git_merge.rs"]
+pub mod merge;
 #[path = "git_sync.rs"]
 pub mod sync;
 
@@ -49,6 +51,11 @@ pub enum Command {
     Stage(String),
     Unstage(String),
     Commit(String),
+    Resolve {
+        path: String,
+        digest: String,
+    },
+    FinishMerge(String),
     Branch(String),
     Branches(branches::Query),
     Switch {
@@ -79,6 +86,8 @@ pub struct Report {
     pub initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<sync::Panel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_head: Option<String>,
     pub branch: String,
     pub revision: String,
     pub files: Vec<Change>,
@@ -252,6 +261,7 @@ fn snapshot(repo: &Repository) -> Result<Report> {
         "Les sous-modules Git ne sont pas pris en charge."
     );
     hash.update(report.author.as_bytes());
+    merge::fingerprint(repo, &index, &mut report, &mut hash)?;
     let mut options = git2::StatusOptions::new();
     options
         .include_untracked(true)
@@ -280,6 +290,15 @@ fn snapshot(repo: &Repository) -> Result<Report> {
         let path = Path::new(name);
         hash.update(name.as_bytes());
         hash.update(status.bits().to_be_bytes());
+        if status.is_conflicted() {
+            for stage in 1..=3 {
+                if let Some(item) = index.get_path(path, stage) {
+                    hash.update([stage as u8]);
+                    hash.update(item.id.as_bytes());
+                    hash.update(item.mode.to_be_bytes());
+                }
+            }
+        }
         if let Some(item) = index.get_path(path, 0) {
             hash.update(item.id.as_bytes());
             hash.update(item.mode.to_be_bytes());
@@ -470,6 +489,14 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
         ensure!(selected(&path, staged), "Fichier absent de cette vue Git");
         show_diff(&repo, &mut current, &path, staged)?;
         return Ok(current);
+    }
+    if let Resolve { path, digest } = request.command {
+        merge::resolve(&repo, &current, &path, &digest)?;
+        return snapshot(&repo);
+    }
+    if let FinishMerge(message) = request.command {
+        merge::finish(&repo, &current, &message)?;
+        return snapshot(&repo);
     }
     ensure!(
         repo.state() == git2::RepositoryState::Clean && !repo.head_detached()?,

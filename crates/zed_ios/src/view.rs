@@ -1,4 +1,6 @@
 use super::*;
+#[path = "conflicts.rs"]
+pub(super) mod conflicts;
 #[path = "panes.rs"]
 pub(super) mod panes;
 #[path = "picture.rs"]
@@ -207,6 +209,7 @@ impl Workspace {
         if let Some(form) = &self.form {
             return match form {
                 Form::Commit => "Commit Git".into(),
+                Form::Merge(_) => "Commit de fusion".into(),
                 Form::CloneUrl => "Cloner un dépôt".into(),
                 Form::CloneName(_) => "Dossier de destination".into(),
                 Form::CloneConfirm(..) => "Cloner sur mon iPhone".into(),
@@ -1715,6 +1718,10 @@ impl Workspace {
         let status = provider
             .and_then(|p| p.status)
             .filter(|_| self.form.is_none());
+        let merge = self.form.is_none() && active.conflicts.is_some();
+        if merge && let Some(controls) = self.conflict_controls(active, available, cx) {
+            content = content.child(controls);
+        }
         let field = div();
         #[cfg(target_env = "sim")]
         let field = if self.touch_test {
@@ -1793,16 +1800,19 @@ impl Workspace {
                     |w, window, cx| w.predict("predict-close", window, cx),
                 )))
             })
-            .when(show_keys && !predicted && status.is_none(), |element| {
-                element.child(tools.child(button(
-                    cx,
-                    "keyboard",
-                    "keyboard",
-                    "",
-                    MUTED,
-                    |_, window, _| window.dismiss_virtual_keyboard(),
-                )))
-            })
+            .when(
+                show_keys && !merge && !predicted && status.is_none(),
+                |element| {
+                    element.child(tools.child(button(
+                        cx,
+                        "keyboard",
+                        "keyboard",
+                        "",
+                        MUTED,
+                        |_, window, _| window.dismiss_virtual_keyboard(),
+                    )))
+                },
+            )
     }
 
     pub(super) fn html_active(&self) -> bool {
@@ -1838,6 +1848,12 @@ impl Workspace {
                 ("md-side", "split", "Aperçu à côté"),
                 ("md-follow", "file_markdown", "Suivre les Markdown"),
             ]);
+        }
+        if self.tabs.get(self.active).is_some_and(|t| {
+            !t.editor.read(cx).read_only(cx)
+                && (t.conflicts.is_some() || t.base.contains("<<<<<<< "))
+        }) {
+            commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
         }
         let predictions = self.prediction_options(cx);
         if grouped {
@@ -2025,6 +2041,14 @@ impl Workspace {
                     return;
                 };
                 let path = tab.path.clone();
+                if action == "stage-file" && tab.conflicts.is_some() {
+                    self.git_report = None;
+                    self.stage_resolution(&path, cx);
+                    if self.busy {
+                        self.reveal_git(window, cx);
+                    }
+                    return;
+                }
                 match action {
                     "file-diff" => GitCommand::Diff {
                         path,
@@ -2141,6 +2165,12 @@ impl Workspace {
             "blame-refresh" => self.blame_action(blame::Action::Refresh, window, cx),
             "stage-all" | "unstage-all" | "stage-file" | "unstage-file" | "file-diff" => {
                 self.git_index_action(command, window, cx)
+            }
+            "conflicts" => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.start_conflicts(window, cx);
+                    cx.notify();
+                }
             }
             "git-history" => self.open_git_history(true, window, cx),
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
@@ -2795,6 +2825,7 @@ impl Workspace {
             Form::TrackBranch(..) => "Créer",
             Form::RenameBranch(..) => "Renommer",
             Form::Commit => "Commit",
+            Form::Merge(_) => "Fusionner",
             Form::ThreadDelete(_, title) => {
                 prompt = prompt.child(div().px_2().py_1().whitespace_normal().child(format!(
                     "Supprimer définitivement « {title} » et tous ses échanges sur cet iPhone ?"
@@ -3445,15 +3476,22 @@ impl Render for Workspace {
                 .tabs
                 .get(self.active)
                 .is_some_and(|tab| tab.thread.pending.is_some());
-        if streaming_panel {
+        let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
+        if compact_git {
+            if !self.git_focus.is_focused(window) {
+                window.focus(&self.git_focus, cx);
+            }
+        } else if streaming_panel {
             if !self.agent_focus.is_focused(window) {
                 window.focus(&self.agent_focus, cx);
             }
-        } else if self.agent_focus.is_focused(window) {
+        } else if self.agent_focus.is_focused(window) || self.git_focus.is_focused(window) {
             self.focus(window, cx);
         }
         if show_panel {
-            let panel = self.panel_view(wide, cx);
+            let panel = self.panel_view(wide, cx).when(compact_git, |p| {
+                p.track_focus(&self.git_focus).key_context("DuoGit")
+            });
             let decision = self
                 .tabs
                 .get(self.active)
@@ -3646,8 +3684,37 @@ impl Render for Workspace {
                     cx.propagate()
                 }
             }))
+            .capture_action(cx.listener(|w, _: &editor::actions::GoToHunk, window, cx| {
+                if w.accepts_editor_commands(window, cx) && w.tabs[w.active].conflicts.is_some() {
+                    cx.stop_propagation();
+                    w.jump_conflict(true, window, cx)
+                }
+            }))
+            .capture_action(
+                cx.listener(|w, _: &editor::actions::GoToPreviousHunk, window, cx| {
+                    if w.accepts_editor_commands(window, cx) && w.tabs[w.active].conflicts.is_some()
+                    {
+                        cx.stop_propagation();
+                        w.jump_conflict(false, window, cx)
+                    }
+                }),
+            )
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git::StageAll, window, cx| {
+                d.capture_action(cx.listener(|w, _: &git::Commit, window, cx| {
+                    if w.form.is_none()
+                        && w.panel == Panel::Git
+                        && w.git_report.is_some()
+                        && (if w.wide_layout(window) {
+                            w.sidebar
+                        } else {
+                            w.compact_panel
+                        })
+                    {
+                        cx.stop_propagation();
+                        w.prompt_commit(window, cx);
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::StageAll, window, cx| {
                     if w.form.is_none() {
                         cx.stop_propagation();
                         w.git_index_action("stage-all", window, cx)

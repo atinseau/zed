@@ -143,6 +143,7 @@ impl LineEndings {
 }
 
 struct Document {
+    conflicts: Option<view::conflicts::Review>,
     predictions: Option<predictions::Handle>,
     format_on_save: bool,
     pinned: bool,
@@ -231,6 +232,7 @@ enum Form {
     RenameBranch(String, String),
     TrackBranch(String, String),
     Commit,
+    Merge(String),
     Branch,
     ThreadFilter(String),
     ThreadName(String, String),
@@ -429,6 +431,7 @@ struct Workspace {
     clear_notice: Option<gpui::Task<()>>,
     error: bool,
     form: Option<Form>,
+    git_focus: gpui::FocusHandle,
     agent_focus: gpui::FocusHandle,
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
@@ -510,6 +513,7 @@ impl Workspace {
             notice_expanded: false,
             clear_notice: None,
             form: None,
+            git_focus: cx.focus_handle(),
             agent_focus: cx.focus_handle(),
             input,
             input_events: None,
@@ -614,6 +618,7 @@ impl Workspace {
             Form::RenameEntry(_) => "Nouveau nom ou chemin relatif",
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
+            Form::Merge(_) => "Message du commit de fusion",
             Form::CloneUrl => "https://forge/organisation/projet.git",
             Form::CloneName(_) => "Nom du projet sur l’iPhone",
             Form::RemoteName => "Nom du distant",
@@ -1005,6 +1010,17 @@ impl Workspace {
                     },
                     cx,
                 );
+            }
+            Form::Merge(revision) => {
+                ensure!(!text.is_empty(), "Saisissez le message de fusion");
+                ensure!(
+                    self.git_report
+                        .as_ref()
+                        .is_some_and(|r| r.revision == revision),
+                    "Actualisez Git."
+                );
+                self.dismiss(window, cx);
+                self.run_git(GitCommand::FinishMerge(text), cx);
             }
             Form::Branch | Form::Commit => {
                 ensure!(!text.is_empty(), "Saisissez un texte");
@@ -1806,8 +1822,13 @@ impl Workspace {
         self.forget_closed(&path);
         self.skipped.retain(|skipped| skipped != &path);
         let document = self.create_document(path, text, None, window, cx);
+        let conflict =
+            document.base.contains("<<<<<<< ") && !document.editor.read(cx).read_only(cx);
         self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
+        if conflict {
+            self.tabs[self.active].start_conflicts(window, cx);
+        }
     }
 
     fn create_document(
@@ -1937,6 +1958,9 @@ impl Workspace {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *editor) else {
                     return;
                 };
+                if tab.conflicts.is_some() {
+                    tab.refresh_conflicts(cx);
+                }
                 let family = semantic::server_name(&tab.path);
                 let buffer = tab.buffer.read(cx);
                 tab.dirty = buffer.is_dirty();
@@ -1978,6 +2002,7 @@ impl Workspace {
         );
         Document {
             pinned: false,
+            conflicts: None,
             predictions: None,
             format_on_save: false,
             blame: Default::default(),
@@ -2176,6 +2201,8 @@ impl Workspace {
             GitCommand::Stage(_) => Some("Fichier indexé"),
             GitCommand::Unstage(_) => Some("Fichier retiré de l’index"),
             GitCommand::Commit(_) => Some("Commit créé"),
+            GitCommand::FinishMerge(_) => Some("Fusion terminée"),
+            GitCommand::Resolve { .. } => Some("Conflit résolu et fichier indexé"),
             GitCommand::TrackBranch { .. } => {
                 Some("Suivi configuré · touchez la branche pour l’activer")
             }
@@ -2189,7 +2216,11 @@ impl Workspace {
             command,
             GitCommand::Transfer(_) | GitCommand::AddRemote { .. }
         );
-        let committed = matches!(command, GitCommand::Commit(_));
+        let resolved = match &command {
+            GitCommand::Resolve { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let committed = matches!(command, GitCommand::Commit(_) | GitCommand::FinishMerge(_));
         self.message("Git…", false, cx);
         let job = cx.background_spawn(async move {
             let mut command = command;
@@ -2200,6 +2231,7 @@ impl Workspace {
                 && matches!(
                     command,
                     GitCommand::Stage(_)
+                        | GitCommand::Resolve { .. }
                         | GitCommand::Unstage(_)
                         | GitCommand::StageAll
                         | GitCommand::UnstageAll
@@ -2232,6 +2264,12 @@ impl Workspace {
                 this.notice.clear();
                 match result {
                     Ok(report) => {
+                        if let Some(path) = resolved
+                            && let Some(tab) =
+                                this.tabs.iter_mut().find(|t| t.path == path && !t.dirty)
+                        {
+                            tab.end_conflicts(cx);
+                        }
                         if committed {
                             this.invalidate_blame(cx);
                         }
@@ -2798,7 +2836,10 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         ),
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+        KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
         KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),
+        KeyBinding::new("cmd-f8", editor::actions::GoToHunk,Some("Editor")),
+        KeyBinding::new("cmd-shift-f8",editor::actions::GoToPreviousHunk,Some("Editor")),
         KeyBinding::new("cmd-shift-y", git::UnstageFile, Some("Editor")),
         KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
         KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),

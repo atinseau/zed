@@ -3,11 +3,18 @@ use super::*;
 use git2::Index;
 use std::os::unix::fs::OpenOptionsExt;
 
-fn check(repo: &Repository, revision: &str) -> Result<()> {
+fn check(repo: &Repository, revision: &str, resolving: bool) -> Result<()> {
+    let state = repo.state();
     ensure!(
-        repo.state() == git2::RepositoryState::Clean
-            && !repo.head_detached()?
-            && !repo.index()?.has_conflicts(),
+        !repo.head_detached()?
+            && if resolving {
+                matches!(
+                    state,
+                    git2::RepositoryState::Clean | git2::RepositoryState::Merge
+                )
+            } else {
+                state == git2::RepositoryState::Clean && !repo.index()?.has_conflicts()
+            },
         "Terminez l’opération Git sur ordinateur"
     );
     ensure!(
@@ -20,6 +27,15 @@ fn check(repo: &Repository, revision: &str) -> Result<()> {
 pub(super) fn edit(
     repo: &Repository,
     revision: &str,
+    update: impl FnOnce(&mut Index) -> Result<()>,
+) -> Result<()> {
+    publish(repo, revision, false, update)
+}
+
+pub(super) fn publish(
+    repo: &Repository,
+    revision: &str,
+    resolving: bool,
     update: impl FnOnce(&mut Index) -> Result<()>,
 ) -> Result<()> {
     let path = repo.path().join("index");
@@ -37,7 +53,7 @@ pub(super) fn edit(
             "Index Git non standard"
         );
         live.read(true)?;
-        check(repo, revision)?;
+        check(repo, revision, resolving)?;
         // An unborn repository can lack an index. Let libgit2 create one in a
         // private directory without ever releasing the standard writer lock.
         let temp = tempfile::Builder::new()
@@ -69,7 +85,7 @@ pub(super) fn edit(
             git2::RepositoryOpenFlags::NO_SEARCH,
             std::iter::empty::<&Path>(),
         )?;
-        check(&fresh, revision)?;
+        check(&fresh, revision, resolving)?;
         fs::rename(&lock, &path)?;
         Ok(())
     })();

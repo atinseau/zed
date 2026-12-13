@@ -77,6 +77,7 @@ impl Workspace {
                             && let Some(report) = &mut this.git_report
                         {
                             report.diff = None;
+                            report.diff_target = None;
                             report.review = None;
                         }
                         cx.notify();
@@ -137,6 +138,39 @@ impl Workspace {
         let mut panel = panel.child(header);
         if let Some(diff) = &report.diff {
             let mut body = div().id("git-diff").flex_1().min_h_0().overflow_y_scroll();
+            if let Some((path, staged)) = &report.diff_target {
+                let both = report
+                    .files
+                    .iter()
+                    .any(|f| f.path == *path && f.staged != *staged);
+                let target = GitCommand::Diff {
+                    path: path.clone(),
+                    staged: !*staged,
+                };
+                panel = panel.child(
+                    row()
+                        .pl_3()
+                        .gap_1()
+                        .flex_none()
+                        .child(label(path.clone()).text_size(px(12.)))
+                        .when(both, |r| {
+                            let side = div().child(
+                                button(
+                                    cx,
+                                    "diff-side",
+                                    "arrow_right_left",
+                                    if *staged { "Modifications" } else { "Index" },
+                                    BLUE,
+                                    move |w, _, cx| w.run_git(target.clone(), cx),
+                                )
+                                .h(px(44.)),
+                            );
+                            #[cfg(target_env = "sim")]
+                            let side = workspace_smoke::locate_index_side(side);
+                            r.child(side)
+                        }),
+                );
+            }
             if let Some(review) = &report.review {
                 let staged = review.staged;
                 let dirty = !staged
@@ -145,7 +179,9 @@ impl Workspace {
                         .iter()
                         .any(|tab| tab.path == review.path && tab.dirty);
                 let count = review.blocks.len();
-                panel = panel.child(note(review.path.clone(), TEXT));
+                if report.diff_target.is_none() {
+                    panel = panel.child(note(review.path.clone(), TEXT));
+                }
                 if dirty {
                     panel = panel.child(note("Enregistrez avant d’indexer les blocs.", ORANGE));
                 }
@@ -274,7 +310,51 @@ impl Workspace {
                 continue;
             }
             let name = if staged { "Index" } else { "Modifications" };
-            list = list.child(note(format!("{name} · {count}"), MUTED));
+            if count == 1 {
+                list = list.child(note(format!("{name} · 1"), MUTED));
+            } else {
+                let control = div().child(
+                    button(
+                        cx,
+                        if staged { "unstage-all" } else { "stage-all" },
+                        if staged {
+                            "square_minus"
+                        } else {
+                            "square_plus"
+                        },
+                        if staged {
+                            "Tout retirer"
+                        } else {
+                            "Tout indexer"
+                        },
+                        if self.busy { MUTED } else { BLUE },
+                        move |workspace, _, cx| {
+                            workspace.run_git(
+                                if staged {
+                                    GitCommand::UnstageAll
+                                } else {
+                                    GitCommand::StageAll
+                                },
+                                cx,
+                            );
+                        },
+                    )
+                    .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let control = workspace_smoke::locate_index(control, staged);
+                list = list.child(
+                    row()
+                        .pl_3()
+                        .gap_1()
+                        .child(
+                            label(format!("{name} · {count}"))
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED)),
+                        )
+                        .child(control),
+                );
+            }
             for (index, file) in report
                 .files
                 .iter()

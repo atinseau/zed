@@ -347,6 +347,9 @@ impl Workspace {
                         "copy-as"
                             | "save-all"
                             | "git-history"
+                            | "file-diff"
+                            | "stage-file"
+                            | "unstage-file"
                             | "blame"
                             | "inline-blame"
                             | "blame-info"
@@ -405,6 +408,8 @@ impl Workspace {
                     push("Publier la branche", PanelAction::File("push"));
                     push("Ajouter un distant Git", PanelAction::File("add-remote"));
                     push("Historique du dépôt", PanelAction::File("git-log"));
+                    push("Tout indexer", PanelAction::File("stage-all"));
+                    push("Tout retirer de l’index", PanelAction::File("unstage-all"));
                 }
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
@@ -1269,6 +1274,13 @@ impl Workspace {
     fn git_file_commands(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let mode = self.tabs.get(self.active).map(|t| &t.blame);
         let mut commands = vec![
+            ("file-diff", "git_branch", "Voir les modifications"),
+            ("stage-file", "square_plus", "Indexer le fichier"),
+            (
+                "unstage-file",
+                "square_minus",
+                "Retirer le fichier de l’index",
+            ),
             ("git-history", "git_graph", "Historique du fichier"),
             (
                 "blame",
@@ -1297,6 +1309,47 @@ impl Workspace {
         commands
     }
 
+    fn git_index_action(&mut self, action: &str, window: &mut Window, cx: &mut Cx) {
+        if self.busy || !self.git_supported() || self.form.is_some() {
+            return;
+        }
+        let command = match action {
+            "stage-all" => GitCommand::StageAll,
+            "unstage-all" => GitCommand::UnstageAll,
+            _ => {
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return;
+                };
+                let path = tab.path.clone();
+                match action {
+                    "file-diff" => GitCommand::Diff {
+                        path,
+                        staged: false,
+                    },
+                    "stage-file" => GitCommand::Stage(path),
+                    "unstage-file" => GitCommand::Unstage(path),
+                    _ => return,
+                }
+            }
+        };
+        // Preserve the revision when the user can see the affected file list.
+        let visible = self.panel == Panel::Git
+            && if self.wide_layout(window) {
+                self.sidebar
+            } else {
+                self.compact_panel
+            };
+        let refresh = !visible || !matches!(command, GitCommand::StageAll | GitCommand::UnstageAll);
+        if refresh {
+            self.git_report = None;
+        }
+        self.run_git(command, cx);
+        // Keep the draft and its focus visible when validation blocks staging.
+        if self.busy {
+            self.reveal_git(window, cx);
+        }
+    }
+
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
         if matches!(command, "git-menu" | "git-return") {
             self.git_menu = command == "git-menu";
@@ -1316,6 +1369,9 @@ impl Workspace {
             "blame-info" => self.blame_action(blame::Action::Inspect, window, cx),
             "blame-commit" => self.blame_action(blame::Action::Commit, window, cx),
             "blame-refresh" => self.blame_action(blame::Action::Refresh, window, cx),
+            "stage-all" | "unstage-all" | "stage-file" | "unstage-file" | "file-diff" => {
+                self.git_index_action(command, window, cx)
+            }
             "git-history" => self.open_git_history(true, window, cx),
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
             "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
@@ -2303,7 +2359,47 @@ impl Render for Workspace {
                 }
             }))
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git::Fetch, window, cx| {
+                d.capture_action(cx.listener(|w, _: &git::StageAll, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.git_index_action("stage-all", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::UnstageAll, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.git_index_action("unstage-all", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::StageFile, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.git_index_action("stage-file", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::UnstageFile, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.git_index_action("unstage-file", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::OpenFileDiff, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.git_index_action("file-diff", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::Fetch, window, cx| {
                     if w.form.is_none() {
                         cx.stop_propagation();
                         w.open_remotes(SyncMode::Fetch, false, window, cx);
@@ -2853,6 +2949,11 @@ impl PanelAction {
             Self::File("push") => "git::Push".into(),
             Self::File("pull") => "git::Pull".into(),
             Self::File("add-remote") => "git::CreateRemote".into(),
+            Self::File("stage-all") => "git::StageAll".into(),
+            Self::File("unstage-all") => "git::UnstageAll".into(),
+            Self::File("stage-file") => "git::StageFile".into(),
+            Self::File("unstage-file") => "git::UnstageFile".into(),
+            Self::File("file-diff") => "git::OpenFileDiff".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),

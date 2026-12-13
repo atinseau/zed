@@ -2151,7 +2151,7 @@ async fn git_block_buttons(
     view: &gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    let name = format!("Git-{}", uuid::Uuid::new_v4());
+    let name = format!("Atelier-{}", &uuid::Uuid::new_v4().to_string()[..6]);
     storage::new_project(&name)?;
     let directory = storage::projects().join(&name);
     let project = Project::local(name);
@@ -2220,6 +2220,7 @@ async fn git_block_buttons(
             })??;
             ensure!(std::fs::read_to_string(&file)? == work);
         }
+        index_buttons(view,&directory,&path,cx).await?;
         for (limit,subject) in [(25,"Préciser le seuil de visibilité"),(30,"Ajuster le seuil par défaut"),(40,"Adopter le thème sombre")]{
             let version=if limit==40{work.clone()}else{base.replace("20;",&format!("{limit};"))};
             std::fs::write(&file,version)?;
@@ -5567,6 +5568,193 @@ async fn clone_buttons(
     view.update(cx, |w, cx| w.refresh_projects(cx))?;
     eprintln!(
         "ZED_IOS_CLONE_TOUCH_OK git::Clone · Projects · collision · auth · cancel · retry · release/duo · clean editor"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static ADD_ALL: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static RESET_ALL: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_index(d: gpui::Div, staged: bool) -> gpui::Div {
+    d.on_children_prepainted(move |bounds, _, _| {
+        let target = if staged { &RESET_ALL } else { &ADD_ALL };
+        target.set(bounds.first().map(|b| b.center()));
+    })
+}
+
+thread_local! {
+    static DIFF_SIDE:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_index_side(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| DIFF_SIDE.set(bounds.first().map(|b| b.center())))
+}
+
+async fn wait_for_index(
+    view: &gpui::WeakEntity<Workspace>,
+    (staged, total): (usize, usize),
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..400 {
+        if view.read_with(cx, |w, _| w.panel == Panel::Git)? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(w.panel == Panel::Git, "Git shortcut failed · {}", w.notice);
+        let report = w
+            .git_report
+            .as_ref()
+            .with_context(|| format!("Git · {} · {}", w.git_error, w.notice))?;
+        ensure!(
+            report.files.len() == total
+                && report.files.iter().filter(|f| f.staged).count() == staged,
+            "Expected {staged} indexed files · {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    Ok(())
+}
+
+async fn index_key(
+    view: &gpui::WeakEntity<Workspace>,
+    key: &'static str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |w, window, cx| {
+        w.panel = Panel::Files;
+        w.sidebar = false;
+        w.compact_panel = false;
+        w.focus(window, cx);
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let _ =
+                    tx.send(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+            });
+            window.refresh();
+        });
+        cx.notify();
+    })?;
+    ensure!(rx.await?, "Unbound {key}");
+    Ok(())
+}
+
+async fn index_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    path: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let readme = directory.join("README.md");
+    std::fs::write(&readme, "# Duo")?;
+    let project = view
+        .read_with(cx, |w, _| w.project.clone())?
+        .context("Missing repository")?;
+    let run =
+        |command, revision| storage::git(&project, source_control::Request { command, revision });
+    let status = run(GitCommand::Status, String::new())?;
+    run(GitCommand::Stage("README.md".into()), status.revision)?;
+    let extra = directory.join("colors.json");
+    std::fs::write(&extra, "{\"mode\":\"dark\"}\n")?;
+    let original = std::fs::read(directory.join(path))?;
+    view.update(cx, |w, cx| {
+        w.panel = Panel::Files;
+        w.compact_panel = false;
+        w.sidebar = false;
+        cx.notify();
+    })?;
+    open_completion_file(view, path, cx).await?;
+    index_key(view, "cmd-y", cx).await?;
+    wait_for_index(view, (2, 3), cx).await?;
+    // The staged version and the worktree must be independently reviewable.
+    std::fs::write(
+        directory.join(path),
+        [original.as_slice(), b"// saved later\n"].concat(),
+    )?;
+    view.update(cx, |w, cx| w.run_git(GitCommand::Status, cx))?;
+    wait_for_index(view, (2, 4), cx).await?;
+    if std::env::var_os("ZED_IOS_INDEX_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_INDEX_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    DIFF_SIDE.set(None);
+    dispatch_git_action(view, git::OpenFileDiff, cx).await?;
+    wait_for_index(view, (2, 4), cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.review.as_ref())
+            .is_some_and(|r| !r.staged
+                && r.blocks.len() == 1
+                && r.blocks[0].text.contains("saved later")))?,
+        "Missing worktree diff"
+    );
+    tap_git(view, &DIFF_SIDE, cx).await?;
+    wait_for_index(view, (2, 4), cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.review.as_ref())
+            .is_some_and(|r| r.staged && r.path == path && r.blocks.len() == 2))?,
+        "Wrong diff"
+    );
+    std::fs::write(directory.join(path), &original)?;
+    ADD_ALL.set(None);
+    index_key(view, "cmd-shift-y", cx).await?;
+    wait_for_index(view, (1, 3), cx).await?;
+    RESET_ALL.set(None);
+    tap_git(view, &ADD_ALL, cx).await?;
+    wait_for_index(view, (3, 3), cx).await?;
+    tap_git(view, &RESET_ALL, cx).await?;
+    wait_for_index(view, (0, 3), cx).await?;
+    index_key(view, "cmd-ctrl-y", cx).await?;
+    wait_for_index(view, (3, 3), cx).await?;
+    index_key(view, "cmd-ctrl-shift-y", cx).await?;
+    wait_for_index(view, (0, 3), cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        w.compact_panel = false;
+        w.panel = Panel::Files;
+        w.focus(window, cx);
+        w.edit("draft", window, cx);
+        cx.notify();
+    })?;
+    for _ in 0..300 {
+        if view.read_with(cx, |w, _| w.tabs[0].dirty)? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.tabs[0].dirty, "Missing draft");
+        w.command(view::PanelAction::File("stage-all"), window, cx);
+        ensure!(
+            !w.busy
+                && !w.compact_panel
+                && w.panel == Panel::Files
+                && w.error
+                && w.notice.contains("brouillons"),
+            "Dirty editor not blocked"
+        );
+        close_completion_file(w, window, cx)
+    })??;
+    ensure!(std::fs::read(directory.join(path))? == original);
+    ensure!(std::fs::read_to_string(&extra)? == "{\"mode\":\"dark\"}\n");
+    std::fs::remove_file(extra)?;
+    std::fs::remove_file(readme)?;
+    eprintln!(
+        "ZED_IOS_GIT_INDEX_TOUCH_OK GPUI · StageFile · OpenFileDiff · UnstageFile · StageAll · UnstageAll · 4 keys · diff switch · dirty blocked"
     );
     Ok(())
 }

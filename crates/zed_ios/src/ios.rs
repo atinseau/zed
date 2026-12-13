@@ -1652,6 +1652,14 @@ impl Workspace {
         let Some(project) = self.project.clone() else {
             return;
         };
+        if matches!(&command, GitCommand::StageAll) && self.tabs.iter().any(|tab| tab.dirty) {
+            self.message(
+                "Enregistrez les brouillons avant de tout indexer.",
+                true,
+                cx,
+            );
+            return;
+        }
         if let GitCommand::Stage(path)
         | GitCommand::Hunk {
             path,
@@ -1671,6 +1679,10 @@ impl Workspace {
         let notice = match &command {
             GitCommand::Hunk { staged: true, .. } => Some("Bloc retiré de l’index"),
             GitCommand::Hunk { staged: false, .. } => Some("Bloc indexé"),
+            GitCommand::StageAll => Some("Modifications indexées"),
+            GitCommand::UnstageAll => Some("Index vidé · fichiers conservés"),
+            GitCommand::Stage(_) => Some("Fichier indexé"),
+            GitCommand::Unstage(_) => Some("Fichier retiré de l’index"),
             GitCommand::Commit(_) => Some("Commit créé"),
             GitCommand::TrackBranch { .. } => {
                 Some("Suivi configuré · touchez la branche pour l’activer")
@@ -1688,6 +1700,37 @@ impl Workspace {
         let committed = matches!(command, GitCommand::Commit(_));
         self.message("Git…", false, cx);
         let job = cx.background_spawn(async move {
+            let mut command = command;
+            let mut revision = revision;
+            // Direct editor actions have no status panel to supply a revision.
+            // Reuse the normal stale-index checks for the subsequent operation.
+            if revision.is_empty()
+                && matches!(
+                    command,
+                    GitCommand::Stage(_)
+                        | GitCommand::Unstage(_)
+                        | GitCommand::StageAll
+                        | GitCommand::UnstageAll
+                        | GitCommand::Diff { .. }
+                )
+            {
+                let current = storage::git(
+                    &project,
+                    source_control::Request {
+                        command: GitCommand::Status,
+                        revision: String::new(),
+                    },
+                )?;
+                ensure!(current.initialized, "Initialisez d’abord le dépôt Git.");
+                if let GitCommand::Diff { path, staged } = &mut command {
+                    *staged = !current.files.iter().any(|f| f.path == *path && !f.staged);
+                    ensure!(
+                        current.files.iter().any(|f| f.path == *path),
+                        "Aucune modification enregistrée pour ce fichier."
+                    );
+                }
+                revision = current.revision;
+            }
             storage::git(&project, source_control::Request { command, revision })
         });
         cx.spawn(async move |view, cx| {
@@ -2011,6 +2054,10 @@ pub fn run() -> Result<()> {
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
                     KeyBinding::new("cmd-f", FindText, None),
+                    KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
+                    KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+                    KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),
+                    KeyBinding::new("cmd-shift-y", git::UnstageFile, Some("Editor")),
                     KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
                     KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),
                     KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),

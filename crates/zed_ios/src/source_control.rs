@@ -17,6 +17,8 @@ pub mod history;
 pub mod http;
 #[path = "git_hunks.rs"]
 mod hunks;
+#[path = "git_index.rs"]
+mod index_edit;
 #[path = "git_sync.rs"]
 pub mod sync;
 
@@ -42,6 +44,8 @@ pub enum Command {
         staged: bool,
         token: String,
     },
+    StageAll,
+    UnstageAll,
     Stage(String),
     Unstage(String),
     Commit(String),
@@ -86,6 +90,8 @@ pub struct Report {
     #[serde(skip)]
     head: Option<git2::Oid>,
     pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_target: Option<(String, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<hunks::Review>,
     pub branches: Vec<String>,
@@ -381,6 +387,7 @@ fn render_patch(diff: &git2::Diff<'_>) -> Result<String> {
 }
 
 fn show_diff(repo: &Repository, report: &mut Report, path: &str, staged: bool) -> Result<()> {
+    report.diff_target = Some((path.to_owned(), staged));
     report.review = hunks::review(repo, path, staged)?;
     report.diff = Some(if let Some(review) = &report.review {
         // Older clients consume only the plain-text diff.
@@ -490,35 +497,10 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
             }
             return Ok(updated);
         }
-        Stage(name) => {
-            ensure!(selected(&name, false), "Fichier absent des modifications");
-            let path = Path::new(&name);
-            if root.join(path).try_exists()? || root.join(path).is_symlink() {
-                let meta = fs::symlink_metadata(root.join(path))?;
-                ensure!(
-                    meta.is_file() && meta.len() <= LIMIT,
-                    "Fichier trop volumineux ou non standard"
-                );
-                index.add_path(path)?;
-            } else {
-                index.remove_path(path)?;
-            }
-            index.write()?;
-        }
-        Unstage(name) => {
-            ensure!(selected(&name, true), "Fichier non indexé");
-            let path = Path::new(&name);
-            let mut original = git2::Index::new()?;
-            if !current.history.is_empty() {
-                original.read_tree(&repo.head()?.peel_to_tree()?)?;
-            }
-            if let Some(entry) = original.get_path(path, 0) {
-                index.add(&entry)?;
-            } else {
-                index.remove_path(path)?;
-            }
-            index.write()?;
-        }
+        Stage(name) => index_edit::files(&repo, &current, false, Some(&name))?,
+        Unstage(name) => index_edit::files(&repo, &current, true, Some(&name))?,
+        StageAll => index_edit::files(&repo, &current, false, None)?,
+        UnstageAll => index_edit::files(&repo, &current, true, None)?,
         Commit(message) => {
             ensure!(
                 !message.trim().is_empty() && message.len() <= 1024,
@@ -954,6 +936,27 @@ mod tests {
             })
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lock_detects_worktree_edits_during_batch() -> Result<()> {
+        let project = Project::new()?;
+        let path = project.0.join("work");
+        fs::write(&path, "original")?;
+        let initial = project.run(Init, &Report::default())?;
+        let indexed = project.run(StageAll, &initial)?;
+        let repo = Repository::open(&project.0)?;
+        let index_path = repo.path().join("index");
+        let before = fs::read(&index_path)?;
+        let failed = index_edit::edit(&repo, &indexed.revision, |pending| {
+            pending.remove_path(Path::new("work"))?;
+            fs::write(&path, "changed by another editor")?;
+            Ok(())
+        });
+        ensure!(failed.is_err() && !repo.path().join("index.lock").exists());
+        ensure!(fs::read(index_path)? == before);
+        ensure!(fs::read_to_string(path)? == "changed by another editor");
         Ok(())
     }
 

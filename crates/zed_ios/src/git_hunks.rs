@@ -1,6 +1,5 @@
 use super::*;
-use git2::{Delta, FileMode, Index, IndexTime, Patch};
-use std::os::unix::fs::OpenOptionsExt;
+use git2::{Delta, FileMode, IndexTime, Patch};
 
 #[derive(Serialize, Deserialize)]
 pub struct Review {
@@ -173,38 +172,7 @@ pub(super) fn apply(
     staged: bool,
     token: &str,
 ) -> Result<()> {
-    // Take Git's standard lock before reloading the index. A concurrent Git
-    // writer must either finish before this check or see an existing lock.
-    let index_path = repo.path().join("index");
-    let lock = repo.path().join("index.lock");
-    let mut output = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock)
-        .context("Index Git verrouillé ou inaccessible")?;
-    let result = (|| -> Result<()> {
-        let mut source = fs::File::open(&index_path)?;
-        let permissions = source.metadata()?.permissions();
-        std::io::copy(&mut source, &mut output)?;
-        drop(output);
-        let mut index = Index::open(&lock)?;
-        let mut live = repo.index()?;
-        ensure!(
-            live.path() == Some(index_path.as_path()),
-            "Index Git non standard"
-        );
-        live.read(true)?;
-        ensure!(
-            snapshot(repo)?.revision == revision,
-            "Le dépôt a changé. Actualisez Git."
-        );
-        ensure!(
-            repo.state() == git2::RepositoryState::Clean
-                && !repo.head_detached()?
-                && !index.has_conflicts(),
-            "Terminez l’opération Git sur ordinateur"
-        );
+    index_edit::edit(repo, revision, |index| {
         let review =
             review(repo, path, staged)?.context("Ce diff ne permet pas l’indexation par bloc")?;
         let block = review
@@ -224,18 +192,6 @@ pub(super) fn apply(
         entry.mtime = IndexTime::new(0, 0);
         entry.ctime = IndexTime::new(0, 0);
         index.add(&entry)?;
-        index.write()?;
-        fs::set_permissions(&lock, permissions)?;
-        fs::File::open(&lock)?.sync_all()?;
-        fs::rename(&lock, &index_path)?;
         Ok(())
-    })();
-    if result.is_err()
-        && let Err(error) = fs::remove_file(&lock)
-    {
-        eprintln!("Git index lock: {error}");
-    }
-    result?;
-    repo.index()?.read(true)?;
-    Ok(())
+    })
 }

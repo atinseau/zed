@@ -230,7 +230,23 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
             "local"
         }
     );
-    let staged = run(Stage(path.clone()), &undone.revision)?;
+    let all = run(StageAll, &undone.revision)?;
+    ensure!(!all.files.is_empty() && all.files.iter().all(|f| f.staged));
+    ensure!(run(UnstageAll, &undone.revision).is_err());
+    let restored = run(UnstageAll, &all.revision)?;
+    ensure!(restored.revision == undone.revision && !restored.files.iter().any(|f| f.staged));
+    ensure!(
+        matches!(perform(project,&path,&Operation::Read,pin.clone())?,Reply::Document(work,..) if work == text)
+    );
+    eprintln!(
+        "ZED_IOS_GIT_INDEX_OK {} · all · stale · reset · unchanged",
+        if matches!(project, Project::Server(_)) {
+            "SSH"
+        } else {
+            "local"
+        }
+    );
+    let staged = run(Stage(path.clone()), &restored.revision)?;
     let saved = run(Commit("Version Duo".into()), &staged.revision)?;
     let refs = run(Branches(Default::default()), "")?
         .picker

@@ -1049,7 +1049,10 @@ pub(super) fn tap_filter(header: gpui::Div) -> gpui::Div {
                     assert!(input.focus_handle(cx).is_focused(window));
                     input.update(cx, |field, cx| {
                         field.replace_text_in_range(None, "tout selec", window, cx);
+                        field.set_selected_text_range(5..10, window, cx);
+                        field.replace_text_in_range(None, "\n", window, cx);
                     });
+                    assert_eq!(input.read(cx).text(cx), "tout selec");
                 });
             });
         }
@@ -1111,11 +1114,12 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
                 assert_eq!(input.read(cx).text(cx), "te\nxt");
                 input.update(cx, |field, cx| {
                     field.set_text("text", window, cx);
-                    field.set_selected_text_range(2..2, window, cx);
+                    field.set_selected_text_range(1..3, window, cx);
                     field.replace_text_in_range(None, "\n", window, cx);
                 });
                 window.on_next_frame(move |window, cx| {
                     assert!(workspace.read(cx).form.is_none());
+                    assert_eq!(input.read(cx).text(cx), "text");
                     let selection = editor.update(cx, |editor, cx| {
                         editor.selected_text_range(false, window, cx)
                     });

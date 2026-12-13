@@ -198,6 +198,20 @@ test("bound the formatter's actual indentation when raw text hides closing tags"
     }
 })
 
+test("round-trip markup-like text in titles and other literal HTML bodies", () => {
+    for (const tag of ["title", "TITLE", "iframe", "xmp", "noembed", "noframes", "noscript", "plaintext"]) {
+        const body = "  Use <br/> here 🦀\n&lt;em&gt;  "
+        const element = `<${tag}>${body}</${tag}>`
+        const source = "<div><div>" + element + "</div></div>"
+        const {formatted} = request("format", source)
+        assert.ok(formatted.startsWith("<div>\n  <div>"), tag)
+        assert.ok(formatted.includes(element), tag)
+        assert.equal(request("format", formatted).formatted, formatted, tag)
+    }
+    const source = "<title>Use <br/> here</title>"
+    assert.equal(request("format", source).formatted, source)
+})
+
 test("preserve exact protected bodies while formatting the surrounding HTML", () => {
     for (const [tag, body] of [
         ["textarea", "  \nabc"],

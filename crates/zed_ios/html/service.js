@@ -145,6 +145,11 @@ function diagnostic(code) {
     return "Vérifiez la syntaxe HTML à cet endroit"
 }
 
+const literalTags = new Set([
+    "title", "textarea",
+    ...Object.values(htmlSyntax.TAG_NAMES).filter(tag => htmlSyntax.hasUnescapedText(tag, true)),
+])
+
 // Literal tags can also close an ancestor or hide later markup from the
 // language service. Mask them before its parse, keeping UTF-16 offsets intact.
 function maskLiteralContent(text, onParseError) {
@@ -153,8 +158,7 @@ function maskLiteralContent(text, onParseError) {
     while (nodes.length) {
         const node = nodes.pop()
         const tag = node.tagName
-        if (node.namespaceURI === htmlSyntax.NS.HTML &&
-            (tag === "textarea" || tag === "title" || htmlSyntax.hasUnescapedText(tag, true))) {
+        if (node.namespaceURI === htmlSyntax.NS.HTML && literalTags.has(tag)) {
             const location = node.sourceCodeLocation
             const start = location.startTag.endOffset
             const end = location.endTag?.startOffset ?? text.length
@@ -248,13 +252,17 @@ function run({op,text,cursor}){
     const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
         try {
-            const protectedTags = formatEmbedded(text) ? ["pre", "textarea"] : ["pre", "textarea", "style", "script"]
+            const protectedTags = new Set(["pre", ...literalTags])
+            if (formatEmbedded(text)) {
+                protectedTags.delete("style")
+                protectedTags.delete("script")
+            }
             const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
                 tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
-                contentUnformatted: protectedTags.join(",")
+                contentUnformatted: [...protectedTags].join(",")
             }))
             if (!fits(formatted, maxBytes)) return {error: "Résultat supérieur à 2 Mio"}
-            return preserveContent(text, formatted, new Set(protectedTags))
+            return preserveContent(text, formatted, protectedTags)
         } catch (error) {
             if (error instanceof RangeError) return {error: error.message}
             throw error

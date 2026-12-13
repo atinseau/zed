@@ -9482,6 +9482,20 @@ async fn markdown_stage(
     picker_keystroke(view, "cmd-k", cx).await?;
     picker_keystroke(view, "v", cx).await?;
     markdown_ready(view, cx).await?;
+    // UIKit can still be animating the keyboard out on a freshly created Duo.
+    // Wait for the real split layout, not merely the first non-empty panel.
+    for _ in 0..120 {
+        if view.read_with(cx, |w, _| {
+            w.preview.view.as_ref().is_some_and(|v| {
+                v.mode == Mode::Side && view::preview::split_axis(v.viewport).is_some()
+            })
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
     view.update_in(cx, |w, window, cx| -> Result<()> {
         let v = w.preview.view.as_ref().context("Side")?;
         ensure!(

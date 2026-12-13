@@ -16,6 +16,12 @@ const EXPANDED: u64 = 12 * 1024 * 1024;
 const MANIFEST_LIMIT: usize = 64 * 1024;
 const MAX_PACKAGES: usize = 32;
 const MAX_INSTALLED_VARIANTS: usize = 512;
+const MAX_INSTALLED_SNIPPETS: usize = 4096;
+#[derive(Clone, Copy)]
+struct Capacity {
+    themes: usize,
+    snippets: usize,
+}
 const API: &str = "https://api.zed.dev/extensions";
 
 #[derive(Default)]
@@ -31,11 +37,14 @@ pub(super) struct Market {
     queued_search: Option<String>,
     pub expanded: Option<String>,
     pub shown: usize,
+    pub snippets_only: bool,
 }
 pub(super) struct Installed {
     pub name: String,
     pub version: String,
     pub variants: Vec<SharedString>,
+    pub snippets: snippets::Bundle,
+    pub enabled: bool,
 }
 
 fn network_error(error: reqwest::Error) -> anyhow::Error {
@@ -89,6 +98,22 @@ fn get(url: url::Url) -> Result<Vec<u8>> {
     })
 }
 
+fn data_only(features: &BTreeSet<ExtensionProvides>) -> bool {
+    !features.is_empty()
+        && features.iter().all(|feature| {
+            matches!(
+                feature,
+                ExtensionProvides::Themes | ExtensionProvides::Snippets
+            )
+        })
+}
+
+pub(super) fn has_snippets(item: &ExtensionMetadata) -> bool {
+    item.manifest
+        .provides
+        .contains(&ExtensionProvides::Snippets)
+}
+
 pub(super) fn supported(item: &ExtensionMetadata) -> bool {
     if item.id.as_ref() == "html" {
         return item.manifest.version.as_ref() == "0.3.2"
@@ -96,15 +121,38 @@ pub(super) fn supported(item: &ExtensionMetadata) -> bool {
     }
     valid_id(&item.id)
         && item.manifest.wasm_api_version.is_none()
-        && item.manifest.provides == BTreeSet::from([ExtensionProvides::Themes])
+        && data_only(&item.manifest.provides)
         && item.manifest.schema_version == Some(SchemaVersion::CURRENT.0)
 }
 struct Catalog {
     items: Vec<ExtensionMetadata>,
-    html_warning: Option<String>,
+    warning: Option<String>,
 }
 
 impl Catalog {
+    fn include_snippets(&mut self, response: Result<Vec<u8>>) {
+        let catalog = response
+            .and_then(|bytes| Ok(serde_json::from_slice::<GetExtensionsResponse>(&bytes)?.data));
+        match catalog {
+            Ok(items) => {
+                let mut seen: BTreeSet<_> = self.items.iter().map(|item| item.id.clone()).collect();
+                self.items.extend(items.into_iter().filter(|item| {
+                    has_snippets(item) && supported(item) && seen.insert(item.id.clone())
+                }));
+                self.items
+                    .sort_by_key(|item| std::cmp::Reverse(item.download_count));
+            }
+            Err(error) => {
+                let message =
+                    format!("Catalogue d’extraits indisponible · {error}. Actualisez la liste.");
+                self.warning = Some(match self.warning.take() {
+                    Some(old) => format!("{old} {message}"),
+                    None => message,
+                });
+            }
+        }
+    }
+
     fn include_html(&mut self, response: Result<Vec<u8>>) {
         let html = response.and_then(|bytes| {
             serde_json::from_slice::<GetExtensionsResponse>(&bytes)?
@@ -116,7 +164,7 @@ impl Catalog {
         match html {
             Ok(item) => self.items.insert(0, item),
             Err(error) => {
-                self.html_warning = Some(format!(
+                self.warning = Some(format!(
                     "Catalogue HTML indisponible · {error}. Actualisez la liste."
                 ))
             }
@@ -137,12 +185,18 @@ fn catalog(query: &str) -> Result<Catalog> {
     items.retain(|item| valid_id(&item.id));
     let mut catalog = Catalog {
         items,
-        html_warning: None,
+        warning: None,
     };
     if query.is_empty() {
         let mut html_url = url::Url::parse(API)?;
         html_url.query_pairs_mut().append_pair("filter", "html");
         catalog.include_html(get(html_url));
+        let mut snippets_url = url::Url::parse(API)?;
+        snippets_url
+            .query_pairs_mut()
+            .append_pair("max_schema_version", &SchemaVersion::CURRENT.to_string())
+            .append_pair("provides", "snippets");
+        catalog.include_snippets(get(snippets_url));
     }
     Ok(catalog)
 }
@@ -165,6 +219,8 @@ pub(super) struct Package {
     bytes: Vec<u8>,
     manifest: ExtensionManifest,
     families: Vec<theme::ThemeFamily>,
+    snippets: snippets::Bundle,
+    enabled: bool,
 }
 fn download(item: &ExtensionMetadata) -> Result<Package> {
     ensure!(supported(item), "Extension incompatible avec le moteur iOS");
@@ -175,6 +231,10 @@ fn download(item: &ExtensionMetadata) -> Result<Package> {
     ensure!(
         package.manifest.version == item.manifest.version,
         "Version inattendue"
+    );
+    ensure!(
+        package.html.is_some() || package.manifest.provides() == item.manifest.provides,
+        "Le contenu ne correspond pas au catalogue"
     );
     Ok(package)
 }
@@ -376,6 +436,48 @@ fn check_style_limit() -> Result<()> {
     Ok(())
 }
 
+fn snippet_scope(path: &str) -> Option<&str> {
+    let name = if path == "snippets.json" {
+        path
+    } else {
+        path.strip_prefix("snippets/")?
+    };
+    name.strip_suffix(".json")
+        .filter(|name| storage::valid(name))
+}
+
+fn read_snippets(
+    manifest: &ExtensionManifest,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<snippets::Bundle> {
+    let mut bundle = snippets::Bundle::new();
+    let Some(paths) = manifest.snippets.as_ref() else {
+        return Ok(bundle);
+    };
+    let mut bytes = 0;
+    let mut total = 0;
+    for path in paths.paths() {
+        let path = path.to_str().context("Nom de fichier invalide")?;
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let scope = snippet_scope(path).context("Chemin d’extraits non pris en charge")?;
+        let data = files
+            .remove(path)
+            .with_context(|| format!("Extraits absents ou répétés · {path}"))?;
+        bytes += data.len();
+        ensure!(bytes <= 1024 * 1024, "Plus de 1 Mio d’extraits");
+        let entries = snippets::parse(std::str::from_utf8(&data)?)
+            .with_context(|| format!("Extraits invalides · {path}"))?;
+        total += entries.len();
+        ensure!(total <= 1024, "Plus de 1 024 extraits dans l’extension");
+        ensure!(
+            bundle.insert(scope.to_owned(), entries).is_none(),
+            "Portée d’extraits répétée"
+        );
+    }
+    ensure!(total > 0, "Aucun extrait dans l’extension");
+    Ok(bundle)
+}
+
 fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     ensure!(bytes.len() as u64 <= LIMIT, "Archive trop volumineuse");
     let is_html = id == "html";
@@ -419,7 +521,8 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
                     || (is_html
                         && (matches!(path.as_str(), "extension.wasm" | "grammars/html.wasm")
                             || path.starts_with("languages/html/")))
-                    || (path.starts_with("themes/") && path.ends_with(".json")),
+                    || (path.starts_with("themes/") && path.ends_with(".json"))
+                    || snippet_scope(&path).is_some(),
                 "Contenu non pris en charge"
             );
             let mut data = Vec::new();
@@ -451,13 +554,19 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
             bytes,
             manifest,
             families: vec![],
+            snippets: Default::default(),
+            enabled: true,
         });
     }
     ensure!(
-        manifest.provides() == BTreeSet::from([ExtensionProvides::Themes])
+        data_only(&manifest.provides())
             && manifest.lib.kind.is_none()
-            && manifest.capabilities.is_empty(),
-        "Seuls les thèmes sans code sont acceptés"
+            && manifest.lib.version.is_none()
+            && manifest.capabilities.is_empty()
+            && manifest.slash_commands.is_empty()
+            && manifest.debug_locators.is_empty()
+            && manifest.language_model_providers.is_empty(),
+        "Seuls les thèmes et extraits sans code sont acceptés"
     );
     let mut families = Vec::new();
     let mut remaining = ThemeBudget::new();
@@ -468,7 +577,14 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
             &mut remaining,
         )?));
     }
+    let snippets = read_snippets(&manifest, &mut files)?;
+    ensure!(
+        !files.keys().any(|path| snippet_scope(path).is_some()),
+        "Fichier d’extraits non déclaré"
+    );
     Ok(Package {
+        snippets,
+        enabled: true,
         html: None,
         bytes,
         manifest,
@@ -478,6 +594,7 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
 impl Market {
     fn submit_search(&mut self, query: String) -> Option<String> {
         self.query = query.clone();
+        self.snippets_only = false;
         self.items.clear();
         if self.pending {
             self.queued_search = Some(query);
@@ -492,7 +609,7 @@ impl Market {
         self.queued_search.take()
     }
 
-    fn capacity(&self) -> Result<usize> {
+    fn capacity(&self) -> Result<Capacity> {
         ensure!(
             self.installed.len() < MAX_PACKAGES,
             "Limite de 32 extensions atteinte"
@@ -502,10 +619,22 @@ impl Market {
             .values()
             .map(|package| package.variants.len())
             .sum::<usize>();
-        Ok(MAX_INSTALLED_VARIANTS.saturating_sub(used))
+        let used_snippets: usize = self
+            .installed
+            .values()
+            .flat_map(|package| package.snippets.values())
+            .map(Vec::len)
+            .sum();
+        Ok(Capacity {
+            themes: MAX_INSTALLED_VARIANTS.saturating_sub(used),
+            snippets: MAX_INSTALLED_SNIPPETS.saturating_sub(used_snippets),
+        })
     }
 
-    fn register(&mut self, package: Package, cx: &mut App) {
+    fn register(&mut self, package: Package, library: &snippets::Library, cx: &mut App) {
+        if package.enabled && !package.snippets.is_empty() {
+            library.install(package.manifest.id.to_string(), package.snippets.clone());
+        }
         let variants = package
             .families
             .iter()
@@ -523,6 +652,8 @@ impl Market {
                 name: package.manifest.name,
                 version: package.manifest.version.to_string(),
                 variants,
+                snippets: package.snippets,
+                enabled: package.enabled,
             },
         );
     }
@@ -565,7 +696,24 @@ impl Market {
                             let id = id.clone();
                             async move {
                                 let available = capacity?;
-                                let package = unpack(&id, read_archive(&file(&id)?)?)?;
+                                let path = file(&id)?;
+                                let inactive = path.with_extension("inactive");
+                                let enabled = !inactive.try_exists()?;
+                                ensure!(
+                                    enabled || !path.try_exists()?,
+                                    "Deux archives pour la même extension"
+                                );
+                                let mut package = unpack(
+                                    &id,
+                                    read_archive(if enabled { &path } else { &inactive })?,
+                                )?;
+                                ensure!(
+                                    enabled
+                                        || (!package.snippets.is_empty()
+                                            && package.families.is_empty()),
+                                    "Extension suspendue non reconnue"
+                                );
+                                package.enabled = enabled;
                                 package.validate(&registry, available)?;
                                 Ok::<_, anyhow::Error>(package)
                             }
@@ -626,7 +774,7 @@ impl Market {
 }
 
 impl Package {
-    fn validate(&self, registry: &ThemeRegistry, capacity: usize) -> Result<()> {
+    fn validate(&self, registry: &ThemeRegistry, capacity: Capacity) -> Result<()> {
         let mut names = BTreeSet::new();
         for entry in self.families.iter().flat_map(|family| &family.themes) {
             ensure!(
@@ -638,17 +786,26 @@ impl Package {
             );
         }
         ensure!(
-            self.html.is_some() || (!names.is_empty() && names.len() <= MAX_VARIANTS),
+            self.html.is_some()
+                || ((!names.is_empty() || !self.snippets.is_empty())
+                    && names.len() <= MAX_VARIANTS),
             "Nombre de thèmes invalide"
         );
-        ensure!(names.len() <= capacity, "Limite de 512 thèmes atteinte");
+        ensure!(
+            names.len() <= capacity.themes,
+            "Limite de 512 thèmes atteinte"
+        );
+        ensure!(
+            self.snippets.values().map(Vec::len).sum::<usize>() <= capacity.snippets,
+            "Limite de 4 096 extraits d’extensions atteinte"
+        );
         Ok(())
     }
 
     fn persist(
         self,
         registry: &ThemeRegistry,
-        capacity: usize,
+        capacity: Capacity,
         path: &std::path::Path,
     ) -> Result<Self> {
         self.validate(registry, capacity)?;
@@ -679,7 +836,9 @@ fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     let mut entries = fs::read_dir(root)?;
     for entry in entries.by_ref().take(MAX_PACKAGES * 4) {
         let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "tgz")
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "tgz" || extension == "inactive")
             && let Some(id) = path
                 .file_stem()
                 .and_then(|name| name.to_str())
@@ -754,7 +913,7 @@ impl Workspace {
         self.market
             .warnings
             .remove(&format!("archive/{}", package.manifest.id));
-        self.market.register(package, cx);
+        self.market.register(package, &self.snippets, cx);
         if html {
             self.sync_html(cx);
         }
@@ -788,11 +947,8 @@ impl Workspace {
             if let Err(error) = this.update(cx, |this, cx| {
                 this.market.shown = 16;
                 match response {
-                    Ok(Catalog {
-                        items,
-                        html_warning,
-                    }) => {
-                        if let Some(message) = html_warning {
+                    Ok(Catalog { items, warning }) => {
+                        if let Some(message) = warning {
                             this.market.warnings.insert("catalog".into(), message);
                         } else if this.market.query.is_empty()
                             && this.market.queued_search.is_none()
@@ -830,7 +986,12 @@ impl Workspace {
         let id = item.id.to_string();
         let job = cx.background_spawn(async move {
             let capacity = capacity?;
-            download(&item)?.persist(&registry, capacity, &file(&item.id)?)
+            let path = file(&item.id)?;
+            ensure!(
+                !path.with_extension("inactive").try_exists()?,
+                "Une archive suspendue existe déjà"
+            );
+            download(&item)?.persist(&registry, capacity, &path)
         });
         cx.spawn(async move |this, cx| {
             let response = job.await;
@@ -905,6 +1066,59 @@ impl Workspace {
         cx.refresh_windows();
         cx.notify();
     }
+    pub(super) fn toggle_snippet_pack(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(!self.market.pending, "Opération en cours");
+        let entry = self.market.installed.get(id).context("Extension absente")?;
+        ensure!(
+            !entry.snippets.is_empty() && entry.variants.is_empty(),
+            "Extension mixte"
+        );
+        let enable = !entry.enabled;
+        let active = file(id)?;
+        let inactive = active.with_extension("inactive");
+        let (source, destination) = if enable {
+            (inactive, active)
+        } else {
+            (active, inactive)
+        };
+        self.market.pending = true;
+        self.market.status = "Mise à jour des extraits…".into();
+        let id = id.to_owned();
+        let job = cx.background_spawn(async move {
+            ensure!(
+                !destination.try_exists()?,
+                "Une seconde archive existe déjà"
+            );
+            fs::rename(source, destination)?;
+            Ok::<(), anyhow::Error>(())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            if let Err(error) = view.update(cx, |w, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(entry) = w.market.installed.get_mut(&id) {
+                            entry.enabled = enable;
+                            if enable {
+                                w.snippets.install(id, entry.snippets.clone());
+                            } else {
+                                w.snippets.uninstall(&id);
+                            }
+                        }
+                        w.market.status.clear();
+                    }
+                    Err(e) => w.market_failure(format!("Modification impossible · {e}"), cx),
+                }
+                w.finish_market(cx);
+            }) {
+                eprintln!("Extensions: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
         let names = self
             .market
@@ -921,7 +1135,10 @@ impl Workspace {
             .contains(&cx.theme().name)
             .then(|| ThemeRegistry::global(cx).get("One Dark"))
             .transpose()?;
-        let path = file(id)?;
+        let mut path = file(id)?;
+        if !self.market.installed[id].enabled {
+            path.set_extension("inactive");
+        }
         let id = id.to_owned();
         let reset = fallback.is_some();
         self.market.pending = true;
@@ -979,6 +1196,7 @@ impl Workspace {
     pub(super) fn unregister(&mut self, id: &str, names: &[SharedString], cx: &mut Context<Self>) {
         ThemeRegistry::global(cx).remove_user_themes(names);
         self.market.installed.remove(id);
+        self.snippets.uninstall(id);
         if id == "html" {
             self.market.html = None;
             self.sync_html(cx);
@@ -1074,13 +1292,15 @@ fn check_pending_search() -> Result<()> {
 fn check_capacity() -> Result<()> {
     let mut market = Market::default();
     for index in 0..MAX_PACKAGES {
-        ensure!(market.capacity()? == MAX_INSTALLED_VARIANTS - index);
+        ensure!(market.capacity()?.themes == MAX_INSTALLED_VARIANTS - index);
         market.installed.insert(
             index.to_string(),
             Installed {
                 name: index.to_string(),
                 version: "1".into(),
                 variants: vec!["test".into()],
+                snippets: Default::default(),
+                enabled: true,
             },
         );
     }
@@ -1103,21 +1323,26 @@ fn theme_archive(name: &str, extra: Option<&str>) -> Result<Vec<u8>> {
 
 #[cfg(target_env = "sim")]
 fn theme_archive_with_manifest(name: &str, extra: Option<&str>, manifest: &str) -> Result<Vec<u8>> {
-    use std::io::Write;
     let family = serde_json::json!({
         "name":"Test","author":"Test",
         "themes":[{"name":name,"appearance":"dark","style":{}}]
     })
     .to_string();
+    let mut files = vec![
+        ("extension.toml", manifest),
+        ("themes/test.json", family.as_str()),
+    ];
+    if let Some(path) = extra {
+        files.push((path, "unexpected"));
+    }
+    fixture_archive(files)
+}
+
+#[cfg(target_env = "sim")]
+fn fixture_archive(files: Vec<(&str, &str)>) -> Result<Vec<u8>> {
+    use std::io::Write;
     let tar = futures::executor::block_on(async {
         let mut archive = async_tar::Builder::new(Vec::new());
-        let mut files = vec![
-            ("extension.toml", manifest),
-            ("themes/test.json", family.as_str()),
-        ];
-        if let Some(path) = extra {
-            files.push((path, "unexpected"));
-        }
         for (path, data) in files {
             let mut header = async_tar::Header::new_gnu();
             header.set_size(data.len() as u64);
@@ -1140,12 +1365,12 @@ fn check_partial_results(root: &std::path::Path) -> Result<()> {
             "id":"test","name":"test","version":"1.0.0","repository":"","authors":[],
             "published_at":"2020-01-01T00:00:00Z","download_count":0
         }))?],
-        html_warning: None,
+        warning: None,
     };
     catalog.include_html(Err(anyhow::anyhow!("hors ligne")));
-    ensure!(catalog.html_warning.take().is_some() && catalog.items.len() == 1);
+    ensure!(catalog.warning.take().is_some() && catalog.items.len() == 1);
     catalog.include_html(Ok(b"invalid".to_vec()));
-    ensure!(catalog.html_warning.is_some() && catalog.items.len() == 1);
+    ensure!(catalog.warning.is_some() && catalog.items.len() == 1);
 
     fs::write(root.join("broken.tgz"), b"invalid")?;
     fs::write(root.join("test.tgz"), theme_archive("Test", None)?)?;
@@ -1181,6 +1406,7 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
             && message.contains("réessayez")
     );
     check_capacity()?;
+    check_snippet_archive(cx)?;
     check_variant_limit()?;
     check_pending_search()?;
     check_transfer_deadline()?;
@@ -1237,15 +1463,116 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
         let before = registry.list_names();
         let collision = unpack("test", theme_archive("One Dark", None)?)?;
         let path = root.join("collision.tgz");
-        ensure!(collision.persist(&registry, MAX_VARIANTS, &path).is_err());
+        ensure!(
+            collision
+                .persist(&registry, Market::default().capacity()?, &path)
+                .is_err()
+        );
         ensure!(!path.try_exists()?);
         let package = unpack("test", theme_archive("Zed iOS fixture", None)?)?;
-        package.validate(&registry, MAX_VARIANTS)?;
+        package.validate(&registry, Market::default().capacity()?)?;
         let missing = root.join("missing").join("test.tgz");
-        ensure!(package.persist(&registry, MAX_VARIANTS, &missing).is_err());
+        ensure!(
+            package
+                .persist(&registry, Market::default().capacity()?, &missing)
+                .is_err()
+        );
         ensure!(!missing.try_exists()? && registry.list_names() == before);
         Ok(())
     })();
     fs::remove_dir_all(root)?;
     result
+}
+
+#[cfg(target_env = "sim")]
+fn check_snippet_archive(cx: &App) -> Result<()> {
+    const META: &str = r#"id = "test"
+name = "Extraits"
+version = "1.0.0"
+schema_version = 1
+"#;
+    let archive = |decl: &str, entries: &[(&str, &str)]| -> Result<Package> {
+        let manifest = format!("{META}snippets = {decl}\n");
+        let mut files = vec![("extension.toml", manifest.as_str())];
+        files.extend_from_slice(entries);
+        unpack("test", fixture_archive(files)?)
+    };
+    let one = r#""./snippets/python.json""#;
+    let python = (
+        "snippets/python.json",
+        r#"{"Value":{"body":"def $1():$0","prefix":"fn"}}"#,
+    );
+    let global = (
+        "snippets.json",
+        r#"{"Remark":{"body":"// $1","prefix":"remark"}}"#,
+    );
+    let list = r#"["snippets.json","./snippets/python.json"]"#;
+    let registry = ThemeRegistry::global(cx);
+    let package = archive(list, &[global, python])?;
+    package.validate(
+        &registry,
+        Capacity {
+            themes: 0,
+            snippets: 2,
+        },
+    )?;
+    ensure!(
+        package
+            .validate(
+                &registry,
+                Capacity {
+                    themes: 512,
+                    snippets: 1
+                }
+            )
+            .is_err()
+    );
+    let library = snippets::Library::default();
+    library.install("both".into(), package.snippets);
+    ensure!(library.entries("python").len() == 2 && library.entries("rust").len() == 1);
+    let second = archive(one, &[python])?;
+    library.install("python".into(), second.snippets);
+    ensure!(library.entries("python").len() == 2, "Duplicate template");
+    library.uninstall("both");
+    ensure!(library.entries("python").len() == 1 && library.entries("rust").is_empty());
+    library.uninstall("python");
+    ensure!(library.entries("python").is_empty());
+    for (decl, entries) in [
+        (one, vec![]),
+        (one, vec![python, global]),
+        (one, vec![python, python]),
+        (one, vec![(python.0, "{}")]),
+        (one, vec![(python.0, "{")]),
+        (one, vec![(python.0, r#"{"Invalid":{"body":"$invalid"}}"#)]),
+        (one, vec![python, ("extension.wasm", "unsupported")]),
+        (
+            r#""snippets/a/b.json""#,
+            vec![("snippets/a/b.json", python.1)],
+        ),
+        (
+            r#"["snippets/python.json","./snippets/python.json"]"#,
+            vec![python],
+        ),
+        (
+            r#""snippets/python.json"
+[lib]
+kind = "Rust""#,
+            vec![python],
+        ),
+    ] {
+        ensure!(
+            archive(decl, &entries).is_err(),
+            "Invalid snippet archive accepted {decl}"
+        );
+    }
+    let mut catalog = Catalog {
+        items: vec![],
+        warning: None,
+    };
+    catalog.include_snippets(Err(anyhow::anyhow!("offline")));
+    ensure!(catalog.warning.is_some());
+    eprintln!(
+        "ZED_MARKET_SNIPPET_FIXTURES_OK single · multiple · global · limits · duplicate · malformed · removal"
+    );
+    Ok(())
 }

@@ -13,12 +13,14 @@ actions!(snippets, [ConfigureSnippets]);
 
 const GLOBAL: &str = "snippets";
 const LIMIT: usize = 256 * 1024;
-type Entries = Vec<Arc<Snippet>>;
+pub(super) type Entries = Vec<Arc<Snippet>>;
+pub(super) type Bundle = BTreeMap<String, Entries>;
 
 #[derive(Default)]
 struct Sources {
     personal: BTreeMap<String, Entries>,
-    project: BTreeMap<String, Entries>,
+    project: Bundle,
+    extensions: BTreeMap<String, Bundle>,
 }
 
 #[derive(Clone, Default)]
@@ -27,6 +29,7 @@ pub(super) struct Library(Rc<RefCell<Sources>>);
 pub(super) struct Sheet {
     pub scope: String,
     pub target: Entity<Editor>,
+    pub pack: Option<(String, Entries)>,
     pub filter: Entity<Editor>,
     pub scroll: gpui::ScrollHandle,
     _subscription: gpui::Subscription,
@@ -47,7 +50,9 @@ pub(super) fn scope(language: Option<&language::Language>) -> String {
 pub(super) fn directory() -> PathBuf {
     let dir = storage::data().join("snippets");
     #[cfg(target_env = "sim")]
-    if std::env::var_os("ZED_IOS_SMOKE").is_some() {
+    if std::env::var_os("ZED_IOS_SMOKE").is_some()
+        || std::env::var_os("ZED_IOS_MARKET_CHECK").is_some()
+    {
         return storage::data().join(format!("qa-snippets-{}", std::process::id()));
     }
     dir
@@ -67,7 +72,7 @@ fn read(scope: &str) -> Result<Option<String>> {
     Ok(Some(fs::read_to_string(path)?))
 }
 
-fn parse(source: &str) -> Result<Entries> {
+pub(super) fn parse(source: &str) -> Result<Entries> {
     ensure!(source.len() <= LIMIT, "La bibliothèque dépasse 256 Kio");
     let value: serde_json::Value = serde_json_lenient::from_str(source).context("JSON invalide")?;
     // Check decoded strings before the recursive desktop parser sees them.
@@ -131,12 +136,37 @@ impl Library {
                 }
             }
         }
-        result.into_values().collect()
+        // Two extensions can supply different prefixes for the same title.
+        // Personal and explicitly enabled project definitions take precedence.
+        let mut external = BTreeMap::new();
+        for bundle in sources.extensions.values() {
+            for key in [GLOBAL, scope] {
+                for snippet in bundle.get(key).into_iter().flatten() {
+                    if !result.contains_key(&snippet.name) {
+                        external
+                            .entry((&snippet.name, &snippet.prefix))
+                            .or_insert_with(|| snippet.clone());
+                    }
+                }
+            }
+        }
+        result.into_values().chain(external.into_values()).collect()
+    }
+
+    pub fn install(&self, id: String, entries: Bundle) {
+        self.0.borrow_mut().extensions.insert(id, entries);
+    }
+
+    pub fn uninstall(&self, id: &str) {
+        self.0.borrow_mut().extensions.remove(id);
     }
 
     pub fn filtered(&self, scope: &str, query: &str) -> Entries {
+        Self::matching(self.entries(scope), query)
+    }
+
+    pub fn matching(mut entries: Entries, query: &str) -> Entries {
         let query = query.to_lowercase();
-        let mut entries = self.entries(scope);
         if !query.trim().is_empty() {
             entries.retain(|entry| {
                 let key = format!(
@@ -168,6 +198,7 @@ impl Library {
         let word = word.to_lowercase();
         [&sources.personal, &sources.project]
             .into_iter()
+            .chain(sources.extensions.values())
             .any(|map| {
                 [GLOBAL, scope].into_iter().any(|key| {
                     map.get(key)
@@ -186,7 +217,47 @@ pub(super) fn project_scope(path: &str) -> Option<&str> {
         .filter(|s| storage::valid(s))
 }
 
+impl Sheet {
+    pub fn choices(&self, library: &Library, query: &str) -> Entries {
+        if let Some((_, entries)) = &self.pack {
+            Library::matching(entries.clone(), query)
+        } else {
+            library.filtered(&self.scope, query)
+        }
+    }
+}
+
 impl Workspace {
+    pub(super) fn show_pack(
+        &mut self,
+        id: &str,
+        scope: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.market.pending
+            || self.snippet_sheet.is_some()
+            || !self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| !tab.editor.read(cx).read_only(cx))
+        {
+            return;
+        }
+        let Some(package) = self.market.installed.get(id).filter(|p| p.enabled) else {
+            return;
+        };
+        let Some(entries) = package.snippets.get(scope) else {
+            return;
+        };
+        let pack = (format!("{} · {scope}", package.name), entries.clone());
+        self.show_snippets(window, cx);
+        if let Some(sheet) = &mut self.snippet_sheet {
+            sheet.pack = Some(pack);
+            sheet.error.clear();
+        }
+    }
+
     pub(super) fn show_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.form.is_some() || self.snippet_sheet.is_some() {
             return;
@@ -221,6 +292,7 @@ impl Workspace {
             scroll,
             _subscription: subscription,
             target: tab.editor.clone(),
+            pack: None,
             draft: None,
             error,
         });
@@ -368,6 +440,7 @@ impl Workspace {
             return;
         };
         let editor = tab.editor.clone();
+        self.compact_panel = false;
         self.close_snippets(window, cx);
         editor.update(cx, |e, cx| {
             e.insert_snippet_at_selections(

@@ -42,14 +42,26 @@ impl Workspace {
                         .child(draft.editor.clone()),
                 );
         } else {
-            page = page.child(header.child(title.child("Extraits de code")).child(button(
-                cx,
-                "close-snippets",
-                "",
-                "Fermer",
-                TEXT,
-                |w, window, cx| w.close_snippets(window, cx),
-            )));
+            page = page.child(
+                header
+                    .child(
+                        title.child(
+                            sheet
+                                .pack
+                                .as_ref()
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| "Extraits de code".to_string()),
+                        ),
+                    )
+                    .child(button(
+                        cx,
+                        "close-snippets",
+                        "",
+                        "Fermer",
+                        TEXT,
+                        |w, window, cx| w.close_snippets(window, cx),
+                    )),
+            );
             let writable = !sheet.target.read(cx).read_only(cx);
             let query = sheet.filter.read(cx).text(cx);
             let searching = !query.trim().is_empty();
@@ -91,7 +103,7 @@ impl Workspace {
                     .text_color(rgb(MUTED))
                     .child(label)
             };
-            if !searching {
+            if !searching && sheet.pack.is_none() {
                 list = list
                     .child(section("Configurer sur cet iPhone"))
                     .child(settings(
@@ -129,7 +141,18 @@ impl Workspace {
             }
             if writable {
                 list = list.child(section("Insérer à la sélection"));
-                let entries = self.snippets.filtered(&sheet.scope, &query);
+                if sheet.pack.is_some()
+                    && let Some(tab) = self.tabs.get(self.active)
+                {
+                    list = list.child(
+                        div()
+                            .mb_2()
+                            .truncate()
+                            .text_color(rgb(BLUE))
+                            .child(tab.path.clone()),
+                    );
+                }
+                let entries = sheet.choices(&self.snippets, &query);
                 if entries.is_empty() {
                     let message = if searching {
                         "Aucun extrait trouvé"

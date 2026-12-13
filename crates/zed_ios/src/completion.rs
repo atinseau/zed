@@ -22,7 +22,6 @@ pub(super) struct Suggestion {
 struct Provider {
     paired: bool,
     library: snippets::Library,
-    scope: String,
     local_only: Cell<bool>,
     workspace: WeakEntity<Workspace>,
     automatic: Cell<bool>,
@@ -34,12 +33,10 @@ pub(in crate::ios) fn attach(
     workspace: WeakEntity<Workspace>,
     paired: bool,
     library: snippets::Library,
-    scope: String,
 ) {
     editor.set_completion_provider(Some(Rc::new(Provider {
         paired,
         library,
-        scope,
         local_only: Cell::new(false),
         workspace,
         automatic: Cell::new(false),
@@ -127,6 +124,22 @@ fn response(
     }])
 }
 
+fn completion_context(snapshot: &language::BufferSnapshot, offset: usize) -> (usize, bool) {
+    let (word, kind) = snapshot.surrounding_word(offset, Some(CharScopeContext::Completion));
+    let start = if kind == Some(CharKind::Word) {
+        word.start
+    } else {
+        offset
+    };
+    let mut previous = snapshot.reversed_chars_at(start);
+    let member = match previous.next() {
+        Some('.') => true,
+        Some(':') => previous.next() == Some(':'),
+        _ => false,
+    };
+    (start, member)
+}
+
 impl CompletionProvider for Provider {
     fn is_completion_trigger(
         &self,
@@ -141,23 +154,12 @@ impl CompletionProvider for Provider {
         }
         let snapshot = buffer.read(cx).snapshot();
         let offset = language::ToOffset::to_offset(&position, &snapshot);
-        let (word, kind) = snapshot.surrounding_word(offset, Some(CharScopeContext::Completion));
-        let start = if kind == Some(CharKind::Word) {
-            word.start
-        } else {
-            offset
-        };
-        let mut previous = snapshot.reversed_chars_at(start);
-        let trigger = match previous.next() {
-            Some('.') => true,
-            Some(':') => previous.next() == Some(':'),
-            _ => false,
-        };
+        let (start, trigger) = completion_context(&snapshot, offset);
         let remote = self.paired && trigger;
         let local = offset > start
             && offset - start <= 128
             && self.library.has_prefix(
-                &self.scope,
+                &snippets::scope(buffer.read(cx).language().map(|l| l.as_ref())),
                 &snapshot.text_for_range(start..offset).collect::<String>(),
             );
         self.local_only.set(local && !remote);
@@ -173,7 +175,9 @@ impl CompletionProvider for Provider {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
-        let entries = self.library.entries(&self.scope);
+        let entries = self.library.entries(&snippets::scope(
+            buffer.read(cx).language().map(|l| l.as_ref()),
+        ));
         let templates = if entries.is_empty() {
             None
         } else {
@@ -198,9 +202,25 @@ impl CompletionProvider for Provider {
         let offset = language::ToOffset::to_offset(&position, buffer.read(cx));
         let version = buffer.read(cx).text_snapshot().version().clone();
         let paired = self.paired;
+        let member = if paired && templates.is_some() {
+            let snapshot = buffer.read(cx).snapshot();
+            let (start, member) = completion_context(&snapshot, offset);
+            member.then_some((start, snapshot))
+        } else {
+            None
+        };
         cx.spawn_in(window, async move |_, cx| {
             let local = if let Some(task) = templates {
-                task.await.ok().filter(|r| !r.completions.is_empty())
+                task.await.ok().and_then(|mut response| {
+                    // Only offer snippets that matched the separator on member
+                    // access. Leave Zed's word fallback available for empty replies.
+                    if let Some((start, snapshot)) = member {
+                        response.completions.retain(|c| {
+                            language::ToOffset::to_offset(&c.replace_range.start, &snapshot) < start
+                        });
+                    }
+                    (!response.completions.is_empty()).then_some(response)
+                })
             } else {
                 None
             };

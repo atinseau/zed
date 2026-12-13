@@ -1018,7 +1018,7 @@ pub(super) fn start_touch_test(
     Ok(())
 }
 
-fn tap(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+pub(super) fn tap(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
     for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
         window.dispatch_event(
             gpui::PlatformInput::Touch(gpui::TouchEvent {
@@ -2742,7 +2742,7 @@ async fn wait_finder(
     anyhow::bail!("Picker did not finish")
 }
 
-async fn wait_responder(
+pub(super) async fn wait_responder(
     commands: &EditorCommands,
     target: gpui::EntityId,
     editor: bool,
@@ -3594,7 +3594,7 @@ pub(super) fn locate_diagnostic_filter(header: gpui::Div) -> gpui::Div {
     })
 }
 
-async fn completion_menu(
+pub(super) async fn completion_menu(
     view: &gpui::WeakEntity<Workspace>,
     editor: &Entity<Editor>,
     label: &str,
@@ -3704,6 +3704,13 @@ async fn remote_completions(
     let creation = cx
         .background_executor()
         .spawn(async move {
+            let cart = storage::perform(
+                &project,
+                "cart.py",
+                &Operation::Copy("class Cart:\n    def price(self): return 42\n".into()),
+                Some(pair.pin.clone()),
+            )?;
+            ensure!(matches!(cart, Reply::Created(_)));
             let catalogue = "export const panier = {montant:42, monnaie:'EUR', mois:5};";
             let created = storage::perform(
                 &project,
@@ -3777,7 +3784,24 @@ async fn remote_completions(
         "Completion undo"
     );
     view.update_in(cx, close_completion_file)??;
+    view.update_in(cx, |w, _, _| -> Result<()> {
+        w.snippets.install(
+            "qa-print".into(),
+            std::collections::BTreeMap::from([(
+                "python".to_owned(),
+                snippets::parse(r#"{"Counterexample":{"prefix":"print","body":"print($1)"}}"#)?,
+            )]),
+        );
+        ensure!(w.snippets.has_prefix("python", "pri"));
+        Ok(())
+    })??;
     for (path, draft, prefix, expected) in [
+        (
+            "checkout.py",
+            "\nfrom cart import Cart\nprint('🍎', Cart().pri)\n",
+            "Cart().pri",
+            "Cart().price",
+        ),
         (
             "pricing.py",
             "\nclass Cart:\n    def price(self): return 42\nprint('🍎', Cart().pri)\n",
@@ -3805,6 +3829,12 @@ async fn remote_completions(
             })
         })??;
         commands.send(Command::Completions)?;
+        if path == "checkout.py" {
+            ensure!(
+                !source.contains("price"),
+                "Word fallback would hide a missing LSP result"
+            );
+        }
         completion_menu(view, &editor, expected, cx).await?;
         commands.send(Command::Confirm)?;
         let result = editor.read_with(cx, |e, cx| e.text(cx));
@@ -3832,8 +3862,9 @@ async fn remote_completions(
         );
         view.update_in(cx, close_completion_file)??;
     }
+    view.update_in(cx, |w, _, _| w.snippets.uninstall("qa-print"))?;
     eprintln!(
-        "ZED_IOS_COMPLETION_OK vtsls · basedpyright · rust-analyzer · draft · import · native menu · UIKit · Escape · automatic · touch · snippet · undo"
+        "ZED_IOS_COMPLETION_OK vtsls · basedpyright · rust-analyzer · draft · import · native menu · UIKit · Escape · automatic · touch · snippet · undo · member precedence"
     );
     Ok(())
 }
@@ -4505,6 +4536,8 @@ async fn snippet_library(
     directory: &std::path::Path,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
+    // This test checks exact counts for user and project snippets independently of installed packs.
+    let previous = view.update(cx, |w, _| std::mem::take(&mut w.snippets))?;
     let path = "extraits.ts";
     let source = "// 🍎\n";
     std::fs::write(directory.join(path), source)?;
@@ -4724,7 +4757,7 @@ async fn snippet_library(
         );
         w.close_snippets(window, cx);
         close_completion_file(w, window, cx)?;
-        w.snippets = Default::default();
+        w.snippets = previous;
         Ok(())
     })??;
     for name in ["typescript.json", "snippets.json"] {

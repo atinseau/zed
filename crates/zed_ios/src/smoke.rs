@@ -398,8 +398,10 @@ async fn install(
             .with_context(|| format!("{id} absent du catalogue"))?
             .clone();
         ensure!(market::supported(&item));
-        if !workspace.market.installed.contains_key(id) {
-            workspace.install_extension(item, cx);
+        match workspace.market.installed.get(id) {
+            None => workspace.install_extension(item, cx),
+            Some(package) if !package.enabled => workspace.toggle_snippet_pack(id, cx)?,
+            _ => {}
         }
         Ok(())
     })??;
@@ -411,10 +413,11 @@ async fn install(
             .get(id)
             .context("Extension manquante")?;
         eprintln!(
-            "INSTALLED {} {} · {} variants",
+            "INSTALLED {} {} · {} variants · {} snippets",
             id,
             extension.version,
-            extension.variants.len()
+            extension.variants.len(),
+            extension.snippets.values().map(Vec::len).sum::<usize>()
         );
         Ok(())
     })?
@@ -452,10 +455,48 @@ async fn run_market_test(
                 );
                 check_html(workspace)
             })??;
+            verify_snippet_extensions(view, cx).await?;
             eprintln!("ZED_MARKET_RESTART_OK");
         }
+        "disable-test" | "enable-test" => {
+            let enable = stage == "enable-test";
+            view.update(cx, |w, cx| -> Result<()> {
+                ensure!(
+                    w.market
+                        .installed
+                        .get("python-snippets")
+                        .context("Python absent")?
+                        .enabled
+                        != enable
+                );
+                ensure!(w.snippets.entries("python").is_empty() == enable);
+                w.toggle_snippet_pack("python-snippets", cx)
+            })??;
+            wait_for_market(view, cx).await?;
+            view.read_with(cx, |w, _| -> Result<()> {
+                ensure!(w.market.installed["python-snippets"].enabled == enable);
+                ensure!(w.snippets.entries("python").is_empty() != enable);
+                ensure!(!w.snippets.entries("rust").is_empty());
+                Ok(())
+            })??;
+            if enable {
+                verify_snippet_extensions(view, cx).await?;
+                eprintln!("ZED_MARKET_ENABLE_OK");
+            } else {
+                eprintln!("ZED_MARKET_DISABLE_OK");
+            }
+        }
         "remove-test" => {
-            for id in ["html", "tokyo-night", "catppuccin"] {
+            view.update(cx, |w, cx| w.toggle_snippet_pack("rust-snippets", cx))??;
+            wait_for_market(view, cx).await?;
+            for id in [
+                "python-snippets",
+                "typescript-snippets",
+                "rust-snippets",
+                "html",
+                "tokyo-night",
+                "catppuccin",
+            ] {
                 let names = view.update(cx, |workspace, cx| -> Result<_> {
                     let names = workspace
                         .market
@@ -470,6 +511,18 @@ async fn run_market_test(
                 wait_for_market(view, cx).await?;
                 view.read_with(cx, |workspace, cx| -> Result<()> {
                     ensure!(!workspace.market.installed.contains_key(id));
+                    ensure!(
+                        !storage::data()
+                            .join("extensions")
+                            .join(format!("{id}.inactive"))
+                            .try_exists()?
+                    );
+                    if let Some(scope) = id.strip_suffix("-snippets") {
+                        ensure!(
+                            workspace.snippets.entries(scope).is_empty(),
+                            "Retained {scope}"
+                        );
+                    }
                     ensure!(
                         names
                             .iter()
@@ -494,12 +547,19 @@ async fn run_market_test(
         "install" | "html-only" => {
             if stage == "install" {
                 view.update_in(cx, |workspace, window, cx| {
+                    workspace.open_document("exemple.py".into(), String::new(), window, cx);
                     workspace.toggle(Panel::Extensions, window, cx)
                 })?;
                 wait_for_market(view, cx).await?;
                 let count = view.read_with(cx, |workspace, _| workspace.market.items.len())?;
                 eprintln!("ZED_MARKET_CATALOG_OK {count}");
+                if view.read_with(cx, |w, _| w.market.installed.is_empty())? {
+                    touch_install_snippets(view, cx).await?;
+                }
                 for id in ["catppuccin", "tokyo-night"] {
+                    install(view, id, cx).await?;
+                }
+                for id in ["python-snippets", "rust-snippets", "typescript-snippets"] {
                     install(view, id, cx).await?;
                 }
                 for name in ["Catppuccin Mocha", "Tokyo Night"] {
@@ -519,6 +579,9 @@ async fn run_market_test(
                 workspace.check_html_workspace(window, cx)
             })?;
             test.await?;
+            if stage == "install" {
+                verify_snippet_extensions(view, cx).await?;
+            }
             eprintln!("ZED_MARKET_INSTALL_OK");
         }
         "view" => view.update_in(cx, |workspace, window, cx| {
@@ -566,5 +629,199 @@ fn check_html(this: &Workspace) -> Result<()> {
             .is_empty()
     );
     eprintln!("HTML_SERVICE_OK tags · attributes · closing · UTF-16 · formatting · diagnostics");
+    Ok(())
+}
+
+async fn verify_snippet_extensions(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        for (scope, prefix) in [
+            ("python", "ifm"),
+            ("rust", "let-vec"),
+            ("typescript", "log"),
+        ] {
+            let entries = w.snippets.entries(scope);
+            ensure!(
+                entries
+                    .iter()
+                    .any(|entry| entry.prefix.iter().any(|p| p == prefix)),
+                "Missing {scope} {prefix}"
+            );
+            ensure!(
+                w.market.installed[&format!("{scope}-snippets")].snippets[scope].len()
+                    == entries.len()
+            );
+        }
+        ensure!(
+            w.snippets.entries("plaintext").is_empty(),
+            "Language scope leak"
+        );
+        if w.tabs.is_empty() {
+            w.open_document("exemple.py".into(), String::new(), window, cx);
+        }
+        ensure!(w.tabs.len() == 1 && w.tabs[0].path == "exemple.py" && w.project.is_none());
+        w.sidebar = false;
+        w.compact_panel = false;
+        w.focus(window, cx);
+        window.request_virtual_keyboard();
+        cx.notify();
+        Ok((
+            w.tabs[0].editor.clone(),
+            EditorCommands::for_window(window).context("UIKit")?,
+        ))
+    })??;
+    workspace_smoke::wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        for key in ["i", "f", "m"] {
+            w.edit(key, window, cx);
+        }
+        editor.update(cx, |e, cx| e.finalize_last_transaction(cx));
+    })?;
+    workspace_smoke::completion_menu(view, &editor, "ifm", cx).await?;
+    commands.send(Command::Confirm)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "from module import item" && editor.read(cx).in_snippet(),
+            "Python insertion {text:?}"
+        );
+        w.edit("pathlib", window, cx);
+        w.edit("⇥", window, cx);
+        w.edit("Path", window, cx);
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "from pathlib import Path",
+            "Python tabstops {text:?}"
+        );
+        w.show_snippets(window, cx);
+        let sheet = w.snippet_sheet.as_ref().context("Library")?;
+        sheet
+            .filter
+            .update(cx, |e, cx| e.set_text("import", window, cx));
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_PACK_CAPTURE").is_some()
+        && std::env::var("ZED_IOS_MARKET_CHECK").as_deref() == Ok("enable-test")
+    {
+        eprintln!("ZED_MARKET_PACK_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.close_snippets(window, cx);
+        for (path, query, after) in [
+            ("vecteur.rs", "let-vec", "let vec = vec![];"),
+            ("console.ts", "Console Log", "console.log()"),
+        ] {
+            w.open_document(path.into(), String::new(), window, cx);
+            w.show_snippets(window, cx);
+            let sheet = w.snippet_sheet.as_ref().context("Langage")?;
+            let item = w
+                .snippets
+                .filtered(&sheet.scope, query)
+                .into_iter()
+                .next()
+                .context("Missing template")?;
+            w.expand_snippet(&item, window, cx);
+            let text = w.tabs[w.active].editor.read(cx).text(cx);
+            ensure!(text == after, "Inserted {path} {text:?}");
+            w.edit("undo", window, cx);
+            ensure!(
+                w.tabs[w.active].editor.read(cx).text(cx).is_empty(),
+                "Undo {path}"
+            );
+        }
+        w.open_document("notes.txt".into(), String::new(), window, cx);
+        w.show_pack("typescript-snippets", "typescript", window, cx);
+        let sheet = w.snippet_sheet.as_ref().context("Explicit pack")?;
+        ensure!(
+            sheet.pack.is_some() && sheet.scope == "plaintext",
+            "Scope {}",
+            sheet.scope
+        );
+        let item = sheet
+            .choices(&w.snippets, "Console Log")
+            .into_iter()
+            .next()
+            .context("Explicit insertion")?;
+        w.expand_snippet(&item, window, cx);
+        ensure!(w.tabs[w.active].editor.read(cx).text(cx) == "console.log()");
+        w.edit("undo", window, cx);
+        ensure!(w.tabs[w.active].editor.read(cx).text(cx).is_empty());
+        Ok(())
+    })??;
+    eprintln!(
+        "ZED_MARKET_SNIPPETS_OK Python · Rust · TypeScript · native completion · explicit pack · tabstops · undo"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static MARKET_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static MARKET_INSTALL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn locate_market_control(row: gpui::Div, install: bool) -> gpui::Div {
+    row.on_children_prepainted(move |bounds, _, _| {
+        if let Some(button) = bounds.last() {
+            if install {
+                MARKET_INSTALL.set(Some(button.center()));
+            } else {
+                MARKET_POINT.set(Some(button.center()));
+            }
+        }
+    })
+}
+
+async fn touch_install_snippets(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for install in [false, true] {
+        let control = if install {
+            &MARKET_INSTALL
+        } else {
+            &MARKET_POINT
+        };
+        control.set(None);
+        view.update(cx, |_, cx| cx.notify())?;
+        for _ in 0..250 {
+            if control.get().is_some() {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        let point = control.get().context("Bouton de catalogue introuvable")?;
+        if install && std::env::var_os("ZED_IOS_PACK_CAPTURE").is_some() {
+            eprintln!("ZED_MARKET_FILTER_VISIBLE");
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+        }
+        let (sent, received) = futures::channel::oneshot::channel();
+        view.update_in(cx, |_, window, cx| {
+            window.on_next_frame(move |window, cx| {
+                workspace_smoke::tap(point, window, cx);
+                assert!(sent.send(()).is_ok());
+            });
+            cx.notify();
+        })?;
+        received.await?;
+        wait_for_market(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(w.market.snippets_only, "Filtre Extraits inactif {point:?}");
+            ensure!(
+                w.market.installed.contains_key("python-snippets") == install,
+                "Installation tactile absente {point:?}"
+            );
+            Ok(())
+        })??;
+    }
+    eprintln!("ZED_MARKET_TOUCH_OK filter · install · Python");
     Ok(())
 }

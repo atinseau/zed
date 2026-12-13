@@ -2511,6 +2511,63 @@ impl Workspace {
                             .child("HTML actif · WebAssembly · Service local"),
                     );
                 }
+                if !extension.snippets.is_empty() {
+                    let state = if extension.enabled {
+                        "actifs"
+                    } else {
+                        "suspendus"
+                    };
+                    let can_insert = extension.enabled
+                        && !market.pending
+                        && self
+                            .tabs
+                            .get(self.active)
+                            .is_some_and(|t| !t.editor.read(cx).read_only(cx));
+                    for (i, (scope, items)) in extension.snippets.iter().enumerate() {
+                        let language = if scope == "snippets" {
+                            "Tous langages"
+                        } else {
+                            scope.as_str()
+                        };
+                        let mut info = row().pl_3().pr_1().min_h(px(44.)).child(
+                            label(format!("{language} · {} extraits {state}", items.len()))
+                                .text_size(px(13.))
+                                .text_color(rgb(if extension.enabled { GREEN } else { MUTED })),
+                        );
+                        if can_insert {
+                            let name = id.clone();
+                            let scope = scope.clone();
+                            info = info.child(button(
+                                cx,
+                                ("browse-snippets", i),
+                                "",
+                                "Insérer…",
+                                BLUE,
+                                move |w, window, cx| w.show_pack(&name, &scope, window, cx),
+                            ));
+                        }
+                        list = list.child(info);
+                    }
+                    if !market.pending && extension.variants.is_empty() {
+                        let name = id.clone();
+                        list = list.child(button(
+                            cx,
+                            ("toggle-snippets", index),
+                            "code",
+                            if extension.enabled {
+                                "Désactiver"
+                            } else {
+                                "Activer"
+                            },
+                            BLUE,
+                            move |w, _, cx| {
+                                if let Err(error) = w.toggle_snippet_pack(&name, cx) {
+                                    w.message(error.to_string(), true, cx);
+                                }
+                            },
+                        ));
+                    }
+                }
                 if market.pending {
                     continue;
                 }
@@ -2539,19 +2596,63 @@ impl Workspace {
                 |workspace, _, cx| workspace.refresh_extensions(String::new(), cx),
             ));
         }
-        let title = if market.query.is_empty() {
+        let title = if market.query.is_empty() && market.snippets_only {
+            "Extraits de code"
+        } else if market.query.is_empty() {
             "Catalogue Zed"
         } else {
             market.query.as_str()
         };
-        list = list.child(heading(format!("{title} · {}", market.items.len())));
-        for (index, item) in market.items.iter().take(market.shown).enumerate() {
-            if market.installed.contains_key(item.id.as_ref()) {
-                continue;
-            }
+        let items: Vec<_> = market
+            .items
+            .iter()
+            .filter(|item| {
+                !market.installed.contains_key(item.id.as_ref())
+                    && (!market.snippets_only
+                        || (market::has_snippets(item) && market::supported(item)))
+            })
+            .collect();
+        let toggle = button(
+            cx,
+            "catalog-snippets",
+            "",
+            if market.snippets_only {
+                "Tout voir"
+            } else {
+                "Extraits"
+            },
+            BLUE,
+            |w, _, cx| {
+                w.market.snippets_only = !w.market.snippets_only;
+                w.market.shown = 16;
+                cx.notify();
+            },
+        );
+        let header = row()
+            .pl_3()
+            .pr_1()
+            .child(
+                label(format!("{title} · {}", items.len()))
+                    .text_color(rgb(MUTED))
+                    .text_size(px(12.)),
+            )
+            .child(toggle);
+        #[cfg(target_env = "sim")]
+        let header = smoke::locate_market_control(header, false);
+        list = list.child(header);
+        if market.snippets_only && items.is_empty() && !market.pending {
+            list = list.child(heading("Aucun autre extrait compatible".into()));
+        }
+        let count = items.len();
+        for (index, item) in items.into_iter().take(market.shown).enumerate() {
             let compatible = market::supported(item);
             let detail = if compatible && item.id.as_ref() == "html" {
                 "Langage · WebAssembly".to_owned()
+            } else if compatible && market::has_snippets(item) {
+                format!(
+                    "Extraits de code · v{} · {} téléchargements",
+                    item.manifest.version, item.download_count
+                )
             } else if compatible {
                 format!(
                     "v{}  ·  {} téléchargements",
@@ -2572,9 +2673,17 @@ impl Workspace {
                     move |workspace, _, cx| workspace.install_extension(item.clone(), cx),
                 ));
             }
+            #[cfg(target_env = "sim")]
+            let title =
+                if item.id.as_ref() == "python-snippets" && market.snippets_only && !market.pending
+                {
+                    smoke::locate_market_control(title, true)
+                } else {
+                    title
+                };
             list = list.child(catalogue_row(title, detail));
         }
-        if market.items.len() > market.shown {
+        if count > market.shown {
             list = list.child(button(
                 cx,
                 "more",

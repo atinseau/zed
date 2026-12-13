@@ -1298,13 +1298,7 @@ impl Workspace {
             if !text.read_only {
                 let paired = semantic::server_name(&path).is_some()
                     && matches!(&self.project, Some(Project::Server(remote)) if remote.is_paired());
-                semantic::completion::attach(
-                    &mut editor,
-                    owner,
-                    paired,
-                    self.snippets.clone(),
-                    scope,
-                );
+                semantic::completion::attach(&mut editor, owner, paired, self.snippets.clone());
             }
             editor
         });
@@ -1889,6 +1883,16 @@ pub fn run() -> Result<()> {
                         {
                             eprintln!("Smoke failed: {error:#}");
                         }
+                        return;
+                    }
+                    #[cfg(target_env = "sim")]
+                    if matches!(
+                        std::env::var("ZED_IOS_MARKET_CHECK").as_deref(),
+                        Ok("install" | "verify" | "disable-test" | "enable-test" | "remove-test")
+                    ) {
+                        // The marketplace acceptance test uses an in-memory document.
+                        // Do not reopen or checkpoint a project from a previous launch.
+                        smoke::market_test(window, cx);
                         return;
                     }
                     this.refresh_projects(cx);

@@ -216,6 +216,9 @@ impl Workspace {
             .html
             .as_ref()
             .map(|support| support.language.clone());
+        if let Err(error) = self.snippets.load(&snippets::scope(language.as_deref())) {
+            self.message(format!("Extraits · {error:#}"), true, cx);
+        }
         for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
             tab.buffer.update(cx, |buffer, cx| {
                 buffer.set_language_async(language.clone(), cx)

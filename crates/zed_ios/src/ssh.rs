@@ -197,12 +197,7 @@ async fn request(
         Operation::List | Operation::NewFile | Operation::NewFolder
     ) {
         let session = RawSftpSession::new(stream);
-        let result = timeout_at(
-            deadline,
-            directory_request(&session, server, relative_path, operation),
-        )
-        .await
-        .context("Délai SSH dépassé")?;
+        let result = directory_before(&session, server, relative_path, operation, deadline).await;
         if let Err(error) = session.close_session() {
             eprintln!("SFTP close: {error}");
         }
@@ -338,11 +333,42 @@ async fn transfer_before(
     }
 }
 
+async fn directory_before(
+    session: &RawSftpSession,
+    server: &Remote,
+    relative: &str,
+    operation: &Operation,
+    deadline: Instant,
+) -> Result<Reply> {
+    let mut pending = None;
+    let result = timeout_at(
+        deadline,
+        directory_request(session, server, relative, operation, &mut pending),
+    )
+    .await
+    .context("Délai SSH dépassé")
+    .and_then(|result| result);
+    let Some(path) = pending else {
+        return result;
+    };
+    // A name alone cannot prove ownership after a lost response. Refresh
+    // its status for the notice, but never remove or adopt the destination.
+    if timeout(Duration::from_secs(2), session.lstat(path))
+        .await
+        .is_ok_and(|status| status.is_ok())
+    {
+        result.context("Création incertaine. Une entrée existe à ce nom. Actualisez le dossier avant de réessayer.")
+    } else {
+        result.context("Création incertaine. Actualisez le dossier avant de réessayer.")
+    }
+}
+
 async fn directory_request(
     session: &RawSftpSession,
     server: &Remote,
     relative: &str,
     operation: &Operation,
+    pending: &mut Option<String>,
 ) -> Result<Reply> {
     session.init().await.context("Service SFTP indisponible")?;
     let path = resolve(server, relative, operation, async |path| {
@@ -364,24 +390,41 @@ async fn directory_request(
     list(session, if parent.is_empty() { "/" } else { parent })
         .await?
         .require_space()?;
-    match operation {
+    *pending = Some(path.clone());
+    // An exclusive OPEN publishes an empty file without any data writes.
+    // Once acknowledged, even a failed CLOSE can leave the entry in place.
+    let created = match operation {
         Operation::NewFile => {
             let mut attributes = FileAttributes::empty();
             attributes.permissions = Some(0o600);
-            let handle = session
+            session
                 .open(
                     path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                     attributes,
                 )
-                .await?;
-            session.close(handle.handle).await?;
+                .await
+                .map(Some)
         }
-        Operation::NewFolder => {
-            session.mkdir(path, FileAttributes::empty()).await?;
-        }
+        Operation::NewFolder => session
+            .mkdir(path, FileAttributes::empty())
+            .await
+            .map(|_| None),
         _ => bail!("Opération de dossier non valide"),
+    };
+    match created {
+        Ok(Some(file)) => {
+            session.close(file.handle).await?;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if matches!(error, SftpError::Status(_)) {
+                *pending = None;
+            }
+            return Err(error.into());
+        }
     }
+    *pending = None;
     Ok(Reply::Created)
 }
 

@@ -81,7 +81,25 @@ impl russh_sftp::server::Handler for Files {
             handle: path.as_bytes().into(),
         })
     }
-    async fn close(&mut self, _: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+    async fn mkdir(
+        &mut self,
+        _: u32,
+        path: SftpString,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        if self.files.contains_key(path.as_bytes()) {
+            return Err(StatusCode::Failure);
+        }
+        self.files.insert(path.as_bytes().to_vec(), Vec::new());
+        if path == "/project/slow-folder" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(StatusCode::Ok)
+    }
+    async fn close(&mut self, _: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
+        if handle.as_bytes() == b"/project/slow-close" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Err(StatusCode::Ok)
     }
     async fn write(
@@ -248,7 +266,8 @@ pub(crate) fn check() -> Result<()> {
             let (reader,writer)=tokio::io::duplex(65536);
             let listing_task=tokio::spawn(russh_sftp::server::run(writer,Files::default()));
             let listing = RawSftpSession::new(reader);
-            let error = timeout(Duration::from_secs(2),directory_request(&listing,&remote,"",&Operation::List)).await?.err().context("unbounded listing")?;
+            let deadline = || Instant::now() + Duration::from_secs(2);
+            let error = directory_before(&listing,&remote,"",&Operation::List,deadline()).await.err().context("unbounded listing")?;
             ensure!(error.to_string().contains("Dossier trop volumineux"));
             listing.close_session()?;
             listing_task.abort();
@@ -257,7 +276,7 @@ pub(crate) fn check() -> Result<()> {
                 let files = Files {remaining: Some(storage::MAX_ENTRIES), ..Default::default()};
                 let handler = tokio::spawn(russh_sftp::server::run(writer, files));
                 let listing = RawSftpSession::new(reader);
-                let result = directory_request(&listing, &remote, "nested", &operation).await;
+                let result = directory_before(&listing, &remote, "nested", &operation, deadline()).await;
                 if matches!(operation, Operation::List) {
                     ensure!(matches!(result?, Reply::Entries(entries) if entries.len() == storage::MAX_ENTRIES - 1));
                 } else {
@@ -286,6 +305,7 @@ pub(crate) fn check() -> Result<()> {
             ensure!(!session.try_exists("/project/code/cancel").await?);
             let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
             ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
+            check_delayed_creates().await?;
             check_short_reads().await?;
             check_descendants().await?;
             let mut alias = remote.clone();
@@ -357,6 +377,33 @@ async fn check_short_reads() -> Result<()> {
         ensure!(error.to_string().contains("Lecture SFTP incomplète"));
         ensure!(read(&session, "/project/source").await? == "abcdef");
         session.close().await?;
+        task.abort();
+    }
+    Ok(())
+}
+
+async fn check_delayed_creates() -> Result<()> {
+    let remote = Remote::parse("test@host")?;
+    for (name, operation) in [
+        ("slow-close", Operation::NewFile),
+        ("slow-folder", Operation::NewFolder),
+    ] {
+        let (client, server) = tokio::io::duplex(65536);
+        let files = Files {
+            remaining: Some(0),
+            ..Default::default()
+        };
+        let task = tokio::spawn(russh_sftp::server::run(server, files));
+        let session = RawSftpSession::new(client);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let error = directory_before(&session, &remote, name, &operation, deadline)
+            .await
+            .err()
+            .context("unexpected creation acknowledgement")?;
+        ensure!(error.to_string().contains("Une entrée existe"));
+        ensure!(error.to_string().contains("Actualisez"));
+        session.lstat(format!("/project/{name}")).await?;
+        session.close_session()?;
         task.abort();
     }
     Ok(())

@@ -210,10 +210,10 @@ impl Workspace {
             language.set_theme(cx.theme().syntax());
         }
         for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
-            if let Some(buffer) = tab.editor.read(cx).buffer().read(cx).as_singleton() {
-                buffer.update(cx, |buffer, cx| buffer.set_language(language.clone(), cx));
-                tab.language = language.clone();
-            }
+            tab.buffer.update(cx, |buffer, cx| {
+                buffer.set_language_async(language.clone(), cx)
+            });
+            tab.language = language.clone();
         }
         cx.notify();
     }
@@ -599,6 +599,14 @@ impl Workspace {
             "\u{feff}\u{a0}<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>";
         let fixture = cx.new(|cx| Workspace::new(window, cx));
         fixture.update(cx, |workspace, cx| {
+            for index in 0..9 {
+                workspace.open_document(
+                    format!("page-{index}.html"),
+                    "<p>Example</p>".repeat(100),
+                    window,
+                    cx,
+                );
+            }
             workspace.open_document("fixture.html".into(), "<section>".into(), window, cx);
         });
         let package = cx.background_spawn(async { market::installed_html() });
@@ -606,23 +614,19 @@ impl Workspace {
             let package = package.await?;
             cx.update(|window, cx| {
                 fixture.update(cx, |workspace, cx| -> Result<()> {
-                    ensure!(
-                        workspace
-                            .tabs
-                            .first()
-                            .is_some_and(|tab| tab.language.is_none())
-                    );
+                    ensure!(workspace.tabs.len() == 10);
+                    ensure!(workspace.tabs.iter().all(|tab| tab.language.is_none()));
                     workspace.check_market_failures(cx)?;
+                    let generation = workspace.html_generation;
                     workspace.activate_package(package, cx);
-                    let tab = workspace.tabs.first().context("missing tab")?;
-                    let buffer = tab
-                        .editor
-                        .read(cx)
-                        .buffer()
-                        .read(cx)
-                        .as_singleton()
-                        .context("missing buffer")?;
-                    ensure!(tab.language.is_some() && buffer.read(cx).language().is_some());
+                    ensure!(
+                        workspace.html_generation != generation && workspace.html_items.is_empty()
+                    );
+                    for tab in &workspace.tabs {
+                        let buffer = tab.buffer.read(cx);
+                        ensure!(tab.language.is_some() && buffer.language().is_some());
+                        ensure!(*buffer.parse_status().borrow() == language::ParseStatus::Parsing);
+                    }
                     check_selection(workspace, window, cx)?;
                     workspace.open_document("unicode.html".into(), "🦀<di".into(), window, cx);
                     let editor = workspace
@@ -662,26 +666,17 @@ impl Workspace {
                     .await;
                 let done = cx.update(|window, cx| {
                     fixture.update(cx, |workspace, cx| -> Result<bool> {
-                        let editor = workspace
-                            .tabs
-                            .last()
-                            .context("missing editor")?
-                            .editor
-                            .clone();
-                        let buffer = editor
-                            .read(cx)
-                            .buffer()
-                            .read(cx)
-                            .as_singleton()
-                            .context("missing buffer")?;
-                        if *buffer.read(cx).parse_status().borrow()
-                            == language::ParseStatus::Parsing
-                        {
-                            return Ok(false);
+                        ensure!(workspace.tabs.len() == 12);
+                        for tab in &workspace.tabs {
+                            let buffer = tab.buffer.read(cx);
+                            if *buffer.parse_status().borrow() == language::ParseStatus::Parsing {
+                                return Ok(false);
+                            }
+                            ensure!(buffer.snapshot().syntax_layers().next().is_some());
                         }
                         let tab = workspace.tabs.last().context("missing formatted tab")?;
                         ensure!(tab.contents(false, cx)?.as_bytes() == FORMATTED.as_bytes());
-                        editor.update(cx, |editor, cx| {
+                        tab.editor.update(cx, |editor, cx| {
                             ensure!(editor.text(cx) == FORMATTED);
                             editor.undo(&Undo, window, cx);
                             ensure!(editor.text(cx) == SOURCE);
@@ -691,8 +686,9 @@ impl Workspace {
                         })?;
                         ensure!(tab.contents(false, cx)? == FORMATTED);
                         workspace.unregister("html", &[], cx);
-                        ensure!(workspace.tabs.iter().all(|tab| tab.language.is_none()));
-                        ensure!(buffer.read(cx).language().is_none());
+                        ensure!(workspace.tabs.iter().all(|tab| {
+                            tab.language.is_none() && tab.buffer.read(cx).language().is_none()
+                        }));
                         Ok(true)
                     })
                 })??;

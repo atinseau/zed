@@ -142,6 +142,30 @@ fn check_documents(
         );
     }
     ensure!(storage::valid(".zed-notes"));
+    for form in [Form::Project, Form::File, Form::Folder, Form::Copy] {
+        workspace.present(form, window, cx);
+        for name in [
+            "\tdraft.txt",
+            "draft.txt\t",
+            "\u{85}draft.txt",
+            "draft.txt\u{b}",
+        ] {
+            workspace
+                .input
+                .update(cx, |field, cx| field.set_text(name, window, cx));
+            let error = workspace
+                .apply(window, cx)
+                .err()
+                .context("Accepted a control character")?;
+            ensure!(error.to_string() == "Nom non valide ou réservé");
+            ensure!(
+                !workspace.busy
+                    && workspace.form.is_some()
+                    && workspace.input.read(cx).text(cx) == name
+            );
+        }
+        workspace.dismiss(window, cx);
+    }
     for form in [Form::File, Form::Copy, Form::Folder] {
         workspace.present(form, window, cx);
         workspace

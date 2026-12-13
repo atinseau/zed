@@ -510,6 +510,13 @@ impl Workspace {
         };
         let input = self.input.read(cx).text(cx);
         ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
+        if matches!(form, Form::Project | Form::File | Form::Folder | Form::Copy) {
+            // Trimming would silently turn a pasted tab into a different name.
+            ensure!(
+                !input.chars().any(char::is_control),
+                "Nom non valide ou réservé"
+            );
+        }
         let text = input.trim().to_owned();
         if self.busy {
             return Ok(());

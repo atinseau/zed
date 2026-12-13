@@ -71,6 +71,9 @@ impl Editor {
 
         self.finalize_last_transaction(cx);
 
+        #[cfg(any(target_os = "ios", test))]
+        self.unfold_ios_selections(cx);
+
         let clipboard_text = Cow::Borrowed(text.as_str());
 
         self.transact(window, cx, |this, window, cx| {
@@ -363,6 +366,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ClipboardItem {
+        #[cfg(any(target_os = "ios", test))]
+        self.unfold_ios_selections(cx);
+
         let mut text = String::new();
         let buffer = self.buffer.read(cx).snapshot(cx);
         let mut selections = self.selections.all::<Point>(&self.display_snapshot(cx));
@@ -603,7 +609,10 @@ impl Editor {
         );
     }
 
-    fn do_copy(&self, strip_leading_indents: bool, cx: &mut Context<Self>) {
+    fn do_copy(&mut self, strip_leading_indents: bool, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "ios", test))]
+        self.unfold_ios_selections(cx);
+
         let selections = self.selections.all::<Point>(&self.display_snapshot(cx));
         let buffer = self.buffer.read(cx).read(cx);
         let mut text = String::new();

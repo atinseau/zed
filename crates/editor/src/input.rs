@@ -2909,11 +2909,19 @@ impl Editor {
         newest
     }
 
-    fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
         // Selection effects are deferred until the transaction ends. Reveal the
         // exact buffer ranges before editing resolves them through the display.
-        if self.display_snapshot(cx).has_collapsed_content() {
-            let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
+        if self.uses_ios_text_input() && self.display_snapshot(cx).has_collapsed_content() {
+            let ranges = self
+                .selections
+                .disjoint_anchor_ranges()
+                .chain(
+                    self.selections
+                        .pending_anchor()
+                        .map(|selection| selection.range()),
+                )
+                .collect::<Vec<_>>();
             self.unfold_ranges(&ranges, false, false, cx);
         }
     }
@@ -3402,9 +3410,7 @@ impl EntityInputHandler for Editor {
             }
 
             #[cfg(any(target_os = "ios", test))]
-            if this.uses_ios_text_input() {
-                this.unfold_ios_selections(cx);
-            }
+            this.unfold_ios_selections(cx);
 
             let marked_ranges = {
                 let snapshot = this.buffer.read(cx).read(cx);

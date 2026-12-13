@@ -769,6 +769,59 @@ fn test_ios_folded_replacement(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_ios_paste_inside_fold(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|editor, window, cx| {
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+    });
+
+    for (before, after) in [
+        ("a\n  secrˇet", "a\n  secr!ˇet"),
+        ("a\n  se«crˇ»et", "a\n  se!ˇet"),
+        ("a\n  seˇcrˇet", "a\n  se!ˇcr!ˇet"),
+    ] {
+        cx.set_state(before);
+        cx.dispatch_action(actions::FoldAll);
+        cx.update_editor(|editor, _, cx| assert_eq!(editor.display_snapshot(cx).fold_count(), 1));
+        cx.write_to_clipboard(ClipboardItem::new_string("!".into()));
+        cx.dispatch_action(Paste);
+        cx.assert_editor_state(after);
+        cx.dispatch_action(Undo);
+        cx.assert_editor_state(before);
+    }
+}
+
+#[gpui::test]
+async fn test_ios_copy_and_cut_inside_fold(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|editor, window, cx| {
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+    });
+
+    let before = "a\n  se«crˇ»et";
+    cx.set_state(before);
+    cx.dispatch_action(actions::FoldAll);
+    cx.dispatch_action(Copy);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("cr".to_string())
+    );
+    cx.assert_editor_state(before);
+
+    cx.dispatch_action(actions::FoldAll);
+    cx.dispatch_action(Cut);
+    cx.assert_editor_state("a\n  seˇet");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("cr".to_string())
+    );
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state(before);
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_composition(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

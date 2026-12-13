@@ -9,6 +9,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU16, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -60,6 +64,20 @@ impl Listing {
 
 pub const MAX: u64 = 2 * 1024 * 1024;
 
+#[derive(Debug)]
+struct PairedProject {
+    id: String,
+    port: AtomicU16,
+}
+
+// The Mac can renew its listener without changing the paired directory.
+impl PartialEq for PairedProject {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for PairedProject {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Remote {
     pub label: String,
@@ -68,9 +86,9 @@ pub struct Remote {
     pub port: u16,
     pub root: String,
     #[serde(skip)]
-    paired_project: Option<String>,
+    paired_project: Option<Arc<PairedProject>>,
     #[serde(skip)]
-    pub(super) canonical_root: std::sync::Arc<std::sync::OnceLock<String>>,
+    pub(super) canonical_root: Arc<OnceLock<String>>,
 }
 
 impl Remote {
@@ -121,7 +139,11 @@ impl Remote {
     }
 
     pub fn endpoint(&self) -> String {
-        endpoint(&self.host, self.port)
+        let port = self
+            .paired_project
+            .as_ref()
+            .map_or(self.port, |project| project.port.load(Ordering::Relaxed));
+        endpoint(&self.host, port)
     }
 }
 
@@ -139,7 +161,7 @@ fn endpoint(host: &str, port: u16) -> String {
 pub struct LocalProject {
     pub name: String,
     #[serde(skip)]
-    identity: std::sync::Arc<std::sync::OnceLock<(u64, u64)>>,
+    identity: Arc<OnceLock<(u64, u64)>>,
 }
 
 impl LocalProject {
@@ -166,7 +188,17 @@ impl Project {
     pub fn for_open(mut self) -> Self {
         match &mut self {
             Self::Local(project) => project.identity = Default::default(),
-            Self::Server(remote) => remote.canonical_root = Default::default(),
+            Self::Server(remote) => {
+                remote.canonical_root = Default::default();
+                // Request snapshots share renewals, but the profile row is
+                // a snapshot of the pairing file at the last refresh.
+                if let Some(project) = &remote.paired_project {
+                    remote.paired_project = Some(Arc::new(PairedProject {
+                        id: project.id.clone(),
+                        port: AtomicU16::new(remote.port),
+                    }));
+                }
+            }
         }
         self
     }
@@ -361,12 +393,13 @@ pub fn perform(
     }
     validate(relative_path)?;
     match project {
-        Project::Server(server) if server.paired_project.is_some() => {
-            let mut pair = current_pairing(server, paired(), pin.as_deref())?;
-            pair.server.canonical_root = server.canonical_root.clone();
-            ssh::perform(&pair.server, relative_path, operation, Some(pair.pin))
-        }
         Project::Server(server) => {
+            if let Some(project) = &server.paired_project {
+                let pair = current_pairing(server, paired(), pin.as_deref())?;
+                return project.request(server, pair, |remote, pin| {
+                    ssh::perform(remote, relative_path, operation, Some(pin))
+                });
+            }
             ensure!(
                 pin.as_deref() != Some(CONFLICTING_PINS),
                 "Empreintes SSH contradictoires. Vérifiez les réglages."
@@ -472,7 +505,10 @@ fn parse_pairing(bytes: &[u8], now: u64) -> Option<Pairing> {
     {
         return None;
     }
-    pair.server.paired_project = Some(pair.project_id.clone());
+    pair.server.paired_project = Some(Arc::new(PairedProject {
+        id: pair.project_id.clone(),
+        port: AtomicU16::new(pair.server.port),
+    }));
     Some(pair)
 }
 
@@ -487,7 +523,10 @@ pub fn paired() -> Option<Pairing> {
 fn current_pairing(server: &Remote, pair: Option<Pairing>, pin: Option<&str>) -> Result<Pairing> {
     let pair = pair.context("Session Ce Mac expirée. Relancez mac-ssh.sh puis réessayez.")?;
     ensure!(
-        server.paired_project.as_ref() == Some(&pair.project_id),
+        server
+            .paired_project
+            .as_ref()
+            .is_some_and(|project| project.id == pair.project_id),
         "Le dossier Ce Mac a changé. Relancez mac-ssh.sh avec le dossier d’origine."
     );
     ensure!(
@@ -495,6 +534,22 @@ fn current_pairing(server: &Remote, pair: Option<Pairing>, pin: Option<&str>) ->
         "Clé du serveur modifiée. Connexion refusée. Réessayez."
     );
     Ok(pair)
+}
+
+impl PairedProject {
+    fn request(
+        &self,
+        server: &Remote,
+        mut pair: Pairing,
+        perform: impl FnOnce(&Remote, String) -> Result<Reply>,
+    ) -> Result<Reply> {
+        pair.server.canonical_root = server.canonical_root.clone();
+        let reply = perform(&pair.server, pair.pin)?;
+        if !matches!(reply, Reply::Trust(_)) {
+            self.port.store(pair.server.port, Ordering::Relaxed);
+        }
+        Ok(reply)
+    }
 }
 
 // None starts first-use verification, so conflicting legacy pins must
@@ -568,8 +623,30 @@ fn check_pairing() -> Result<()> {
     profile["pin"] = new_pin.clone().into();
     ensure!(current_pairing(&old.server, parse(&profile, 100), None).is_err());
     ensure!(current_pairing(&old.server, parse(&profile, 100), Some(&pin)).is_err());
-    let retry = current_pairing(&old.server, parse(&profile, 100), Some(&new_pin))?;
-    ensure!(retry.server.port == 2345 && retry.server.paired_project == old.server.paired_project);
+    let Project::Server(active) = Project::Server(old.server.clone()).for_open() else {
+        anyhow::bail!("missing active server")
+    };
+    ensure!(active.canonical_root.set("/".into()).is_ok());
+    let snapshot = active.clone();
+    let project = snapshot
+        .paired_project
+        .as_ref()
+        .context("missing pairing")?;
+    let refreshed = parse(&profile, 100).context("renewed pairing")?.server;
+    let retry = || current_pairing(&snapshot, parse(&profile, 100), Some(&new_pin));
+    ensure!(
+        project
+            .request(&snapshot, retry()?, |_, _| anyhow::bail!("failed"))
+            .is_err()
+    );
+    ensure!(active.endpoint() == "[127.0.0.1]:1234" && !active.same_profile(&refreshed));
+    project.request(&snapshot, retry()?, |remote, pin| {
+        ensure!(remote.port == 2345 && pin == new_pin);
+        ensure!(Arc::ptr_eq(&remote.canonical_root, &active.canonical_root));
+        Ok(Reply::Saved)
+    })?;
+    ensure!(active.endpoint() == "[127.0.0.1]:2345" && active.same_profile(&refreshed));
+    ensure!(old.server.endpoint() == "[127.0.0.1]:1234");
     profile["project_id"] = "b".repeat(64).into();
     ensure!(current_pairing(&old.server, parse(&profile, 100), Some(&new_pin)).is_err());
     let saved = serde_json::to_value(&old.server)?;

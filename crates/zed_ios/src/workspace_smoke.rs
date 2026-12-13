@@ -1540,8 +1540,47 @@ fn palette_edits(
         workspace.command(indent, window, cx);
         Ok(editor)
     })??;
+    let folded = "a\n  keep foo\nb\n  keep foo";
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
         ensure!(editor.read(cx).text(cx) == "    🦀 text");
+        workspace.edit("undo", window, cx);
+        ensure!(editor.read(cx).text(cx) == "🦀 text");
+        editor.update(cx, |editor, cx| {
+            editor.set_text(folded, window, cx);
+            editor.finalize_last_transaction(cx);
+        });
+        Ok(())
+    })??;
+    for (name, expected) in [
+        ("Indent", "a\n    keep foo\nb\n  keep foo"),
+        ("SelectNext", "a\n  keep X\nb\n  keep X"),
+    ] {
+        view.update_in(cx, |workspace, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_text_range(9..12, window, cx);
+            });
+            workspace.command(view::PanelAction::Editor("FoldAll"), window, cx);
+        })?;
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            ensure!(
+                !editor
+                    .update(cx, |editor, cx| editor.display_text(cx))
+                    .contains("foo")
+            );
+            workspace.command(view::PanelAction::Editor(name), window, cx);
+            Ok(())
+        })??;
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            if name == "SelectNext" {
+                workspace.edit("X", window, cx);
+            }
+            ensure!(editor.read(cx).text(cx) == expected, "After {name}");
+            workspace.edit("undo", window, cx);
+            ensure!(editor.read(cx).text(cx) == folded);
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
         workspace.edit("undo", window, cx);
         ensure!(editor.read(cx).text(cx) == "🦀 text");
         editor.update(cx, |editor, cx| {

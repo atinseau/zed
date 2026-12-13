@@ -2938,7 +2938,7 @@ impl Editor {
         newest
     }
 
-    pub(super) fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
+    pub fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
         // Selection effects are deferred until the transaction ends. Reveal the
         // exact buffer ranges before editing resolves them through the display.
         if self.uses_ios_text_input() && self.display_snapshot(cx).has_collapsed_content() {

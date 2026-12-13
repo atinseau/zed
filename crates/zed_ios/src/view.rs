@@ -1008,6 +1008,15 @@ impl Workspace {
             PanelAction::Editor(name) => name,
             PanelAction::Heading => return,
         };
+        // Resolve editing commands against the same buffer anchors as UIKit and
+        // the clipboard. Display commands need the folds to stay in place.
+        if !matches!(
+            name,
+            "ToggleFold" | "FoldAll" | "UnfoldAll" | "ToggleSoftWrap" | "SelectAll"
+        ) {
+            tab.editor
+                .update(cx, |editor, cx| editor.unfold_ios_selections(cx));
+        }
         match editor_action(name, cx) {
             Ok(action) if hidden => self.pending_command = Some((tab.editor.clone(), action)),
             Ok(action) => window.dispatch_action(action, cx),
@@ -1021,7 +1030,10 @@ impl Workspace {
             tab.editor.update(cx, |editor, cx| match action {
                 "undo" => editor.undo(&Undo, window, cx),
                 "redo" => editor.redo(&Redo, window, cx),
-                "⇥" => editor.tab(&Tab, window, cx),
+                "⇥" => {
+                    editor.unfold_ios_selections(cx);
+                    editor.tab(&Tab, window, cx);
+                }
                 _ => editor.replace_text_in_range(None, action, window, cx),
             });
         }

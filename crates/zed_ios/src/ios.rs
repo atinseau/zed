@@ -1026,7 +1026,10 @@ impl Workspace {
         if index == self.active {
             self.invalidate_html();
         }
-        self.tabs.remove(index);
+        let closed = self.tabs.remove(index).editor.entity_id();
+        for tab in &mut self.tabs {
+            tab.thread.attachments.retain(|id| *id != closed);
+        }
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }

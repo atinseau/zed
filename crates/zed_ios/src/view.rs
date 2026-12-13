@@ -1334,12 +1334,23 @@ impl Workspace {
                 "Faire confiance"
             }
             Form::Prompt(_) => {
-                prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                    format!(
-                        "Fichier actif et conversation envoyés à {}",
-                        self.settings.endpoint()
-                    ),
-                ));
+                prompt = prompt.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "Envoi à {} · {} et les derniers échanges",
+                            self.settings.endpoint(),
+                            match self
+                                .tabs
+                                .get(self.active)
+                                .map_or(0, |t| t.thread.attachments.len())
+                            {
+                                0 => "le fichier actif".to_owned(),
+                                count => format!("{} fichiers", count + 1),
+                            }
+                        )),
+                );
                 "Envoyer"
             }
             Form::Commit => "Commit",

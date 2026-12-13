@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "ios", test))]
+mod agent_review;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]

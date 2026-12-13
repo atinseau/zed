@@ -1683,6 +1683,7 @@ async fn save_and_close_on_disk(
         editor_shortcuts(&view, &directory, cx).await?;
         native_palette(&view, cx).await?;
         git_block_buttons(&view, cx).await?;
+        agent_buttons(&view, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -2173,5 +2174,82 @@ async fn git_block_buttons(
     std::fs::remove_dir_all(directory)?;
     result?;
     eprintln!("ZED_IOS_GIT_TOUCH_OK stage · unstage · worktree unchanged");
+    Ok(())
+}
+
+thread_local! {
+    static AGENT_BUTTONS: std::cell::Cell<[Option<gpui::Point<gpui::Pixels>>;2]> = const { std::cell::Cell::new([None;2]) };
+}
+
+pub(super) fn locate_agent(controls: gpui::Div, apply: bool) -> gpui::Div {
+    controls.on_children_prepainted(move |bounds, _, _| {
+        if let Some(button) = bounds.last() {
+            assert!(button.size.height >= px(44.) && button.size.width >= px(44.));
+            let mut buttons = AGENT_BUTTONS.get();
+            buttons[usize::from(apply)] = Some(button.center());
+            AGENT_BUTTONS.set(buttons);
+        }
+    })
+}
+
+async fn agent_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    AGENT_BUTTONS.set([None; 2]);
+    view.update_in(cx, agent::preview_fixture)??;
+    for index in 0..2 {
+        for _ in 0..200 {
+            if AGENT_BUTTONS.get()[index].is_some() {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        let position = AGENT_BUTTONS.get()[index].context("Missing agent control")?;
+        if index == 1 {
+            view.read_with(cx, |workspace, _| -> Result<()> {
+                let change = workspace.tabs[1]
+                    .thread
+                    .proposal
+                    .as_ref()
+                    .context("Missing agent review")?;
+                ensure!(change.review.counts() == (1, 2));
+                Ok(())
+            })??;
+            if std::env::var_os("ZED_IOS_AGENT_CAPTURE").is_some() {
+                eprintln!("ZED_IOS_AGENT_VISIBLE");
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+            }
+        }
+        let (sent, received) = futures::channel::oneshot::channel();
+        view.update_in(cx, |_, window, cx| {
+            window.on_next_frame(move |window, cx| {
+                tap(position, window, cx);
+                assert!(sent.send(()).is_ok());
+            });
+            cx.notify();
+        })?;
+        received.await?;
+    }
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(workspace.tabs[1].thread.proposal.is_none());
+        ensure!(workspace.tabs[1].editor.read(cx).text(cx) == "const LIMIT: usize = 20;\n");
+        let theme = workspace.tabs[0].editor.clone();
+        ensure!(theme.read(cx).text(cx) == "const MODE: &str = \"dark\";\n");
+        theme.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+        ensure!(theme.read(cx).text(cx) == "const MODE: &str = \"light\";\n");
+        workspace.tabs.clear();
+        workspace.active = 0;
+        workspace.panel = Panel::Files;
+        workspace.compact_panel = false;
+        workspace.notice.clear();
+        cx.notify();
+        Ok(())
+    })??;
+    eprintln!("ZED_IOS_AGENT_TOUCH_OK");
     Ok(())
 }

@@ -272,7 +272,7 @@ async fn request(
         .context("Délai Git dépassé. Actualisez le dépôt.")?
     } else if matches!(
         operation,
-        Operation::List | Operation::NewFile | Operation::NewFolder
+        Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder
     ) {
         let session = RawSftpSession::new(stream);
         let result = directory_before(&session, server, relative_path, operation, deadline).await;
@@ -473,6 +473,21 @@ async fn directory_request(
             .context("Chemin distant absent")?;
         protocol_path(file.filename)
     };
+    if let Operation::Search(plan) = operation {
+        return plan
+            .run(
+                async |relative: &str| {
+                    let path = resolve(server, relative, &Operation::List, &canonicalize).await?;
+                    Ok(list(session, &path).await?.finish())
+                },
+                async |relative: &str| {
+                    let path = resolve(server, relative, &Operation::Read, &canonicalize).await?;
+                    search_text(session, &path).await
+                },
+            )
+            .await
+            .map(Reply::Matches);
+    }
     let path = resolve(server, relative, operation, &canonicalize).await?;
     if matches!(operation, Operation::List) {
         return Ok(Reply::Entries(list(session, &path).await?.finish()));
@@ -519,6 +534,47 @@ async fn directory_request(
     }
     *pending = None;
     Ok(Reply::Created(parent))
+}
+
+// Keep the directory and file reads on the same bounded SFTP channel.
+async fn search_text(session: &RawSftpSession, path: &str) -> Result<String> {
+    let attributes = session.lstat(path).await?.attrs;
+    let size = attributes.size.context("Taille distante inconnue")?;
+    ensure!(
+        attributes.is_regular() && size <= storage::MAX,
+        "Fichier non standard ou supérieur à 2 Mio"
+    );
+    let handle = session
+        .open(path, OpenFlags::READ, FileAttributes::empty())
+        .await?
+        .handle;
+    let result = async {
+        let mut bytes = Vec::with_capacity(size as usize);
+        loop {
+            let packet = match session
+                .read(handle.clone(), bytes.len() as u64, 32768)
+                .await
+            {
+                Ok(packet) => packet,
+                Err(SftpError::Status(status))
+                    if status.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                !packet.data.is_empty() && bytes.len() + packet.data.len() <= size as usize,
+                "Taille du fichier modifiée"
+            );
+            bytes.extend_from_slice(&packet.data);
+        }
+        ensure!(bytes.len() == size as usize, "Lecture SFTP incomplète");
+        storage::decode(bytes)
+    }
+    .await;
+    session.close(handle).await?;
+    result
 }
 
 async fn list(session: &RawSftpSession, path: &str) -> Result<storage::Listing> {
@@ -638,7 +694,7 @@ async fn transfer(
     let path = resolve(server, relative_path, operation, &canonicalize).await?;
     let (path, parent) = document_path(server, path, operation, canonicalize).await?;
     match operation {
-        Operation::List | Operation::NewFile | Operation::NewFolder => {
+        Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder => {
             bail!("Opération de dossier non valide")
         }
         Operation::Read => {

@@ -1,0 +1,373 @@
+use super::*;
+use crate::project_search::{Hit, Query, Report, hash};
+use editor::{MultiBufferOffset, SelectionEffects};
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(super) struct State {
+    pub query: Query,
+    pub result: Option<Report>,
+    pub pending: Option<Arc<AtomicBool>>,
+    pub error: String,
+    pub generation: usize,
+    sources: BTreeMap<String, gpui::EntityId>,
+    pub preparing: bool,
+}
+
+impl State {
+    pub fn cancel(&mut self) {
+        self.preparing = false;
+        if let Some(cancelled) = self.pending.take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Workspace {
+    pub(super) fn open_project_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.project.is_none() {
+            return;
+        }
+        self.panel = Panel::Search;
+        self.sidebar = true;
+        self.compact_panel = true;
+        self.present(Form::ProjectFind, window, cx);
+    }
+
+    pub(super) fn run_project_find(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let state = &mut self.project_find;
+        state.cancel();
+        state.generation = state.generation.wrapping_add(1);
+        state.error.clear();
+        state.result = None;
+        cx.notify();
+        if state.query.text.is_empty() {
+            return;
+        }
+        if matches!(project, Project::Server(_))
+            && let Err(error) = self
+                .settings
+                .require_readable()
+                .and_then(|_| self.profiles.require_key_ready())
+        {
+            state.error = error.to_string();
+            return;
+        }
+        let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
+        let query = state.query.clone();
+        state.sources = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.editor.entity_id()))
+            .collect();
+        let buffers = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.editor.read(cx).text(cx)))
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.pending = Some(cancelled.clone());
+        let token = cancelled.clone();
+        let job = cx.background_spawn(async move {
+            let mut plan = query.compile(buffers)?;
+            plan.cancelled = token;
+            let pin = match (&project, settings) {
+                (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
+                _ => None,
+            };
+            let Reply::Matches(report) =
+                storage::perform(&project, "", &Operation::Search(Arc::new(plan)), pin)?
+            else {
+                anyhow::bail!("Rouvrez le projet pour vérifier la connexion")
+            };
+            anyhow::Ok(report)
+        });
+        cx.spawn(async move |view, cx| {
+            let answer = job.await;
+            if let Err(error) = view.update(cx, |workspace, cx| {
+                let state = &mut workspace.project_find;
+                if !state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &cancelled))
+                {
+                    return;
+                }
+                state.pending = None;
+                match answer {
+                    Ok(report) => state.result = Some(report),
+                    Err(error) => state.error = error.to_string(),
+                }
+                cx.notify();
+            }) {
+                eprintln!("Project search: {error}");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_hit(
+        &mut self,
+        generation: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || generation != self.project_find.generation {
+            return;
+        }
+        let Some(hit) = self
+            .project_find
+            .result
+            .as_ref()
+            .and_then(|report| report.hits.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(index) = self.tabs.iter().position(|tab| tab.path == hit.path) {
+            self.activate(index, window, cx);
+            self.reveal_hit(&hit, window, cx);
+        } else if let Some(project) = self.project.clone() {
+            self.start(
+                project,
+                hit.path.clone(),
+                Operation::Read,
+                Some(Completion::Reveal(hit)),
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn reveal_hit(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.path != hit.path || hash(&tab.editor.read(cx).text(cx)) != hit.hash {
+            self.message("Résultat périmé · Relancez la recherche", true, cx);
+            return;
+        }
+        let range = MultiBufferOffset(hit.range.start)..MultiBufferOffset(hit.range.end);
+        tab.editor.update(cx, |editor, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center())
+                    .from_search(true)
+                    .unfold(),
+                window,
+                cx,
+                |selections| selections.select_ranges([range]),
+            );
+        });
+        self.notice.clear();
+        self.error = false;
+        cx.notify();
+    }
+}
+
+struct Target {
+    path: String,
+    original: Option<gpui::EntityId>,
+    edits: Vec<Hit>,
+    prepared: Option<PreparedText>,
+}
+
+impl Workspace {
+    pub(super) fn replace_selected(
+        &mut self,
+        generation: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let project = self.project.clone().context("Projet fermé")?;
+        let state = &mut self.project_find;
+        ensure!(
+            !self.busy && state.pending.is_none() && generation == state.generation,
+            "Recherche en cours ou périmée"
+        );
+        let result = state.result.as_ref().context("Relancez la recherche")?;
+        let mut files = BTreeMap::<String, Vec<Hit>>::new();
+        for hit in &result.hits {
+            if hit.edit.as_ref().is_some_and(|edit| edit.selected) {
+                files.entry(hit.path.clone()).or_default().push(hit.clone());
+            }
+        }
+        ensure!(!files.is_empty(), "Sélectionnez une occurrence");
+        ensure!(
+            files.len() <= MAX_RESTORED_TABS,
+            "Sélectionnez au plus {MAX_RESTORED_TABS} fichiers par opération"
+        );
+        let mut targets = Vec::new();
+        for (path, edits) in files {
+            let original = self
+                .tabs
+                .iter()
+                .find(|t| t.path == path)
+                .map(|t| t.editor.entity_id());
+            ensure!(
+                state
+                    .sources
+                    .get(&path)
+                    .is_none_or(|id| Some(*id) == original),
+                "{path} a été fermé. Relancez la recherche."
+            );
+            targets.push(Target {
+                path,
+                edits,
+                original,
+                prepared: None,
+            });
+        }
+        let settings = if matches!(project, Project::Server(_)) {
+            self.settings.require_readable()?;
+            self.profiles.require_key_ready()?;
+            Some(self.settings.snapshot())
+        } else {
+            None
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.pending = Some(cancelled.clone());
+        state.preparing = true;
+        state.error.clear();
+        let token = cancelled.clone();
+        let job = cx.background_spawn(async move {
+            let pin = match (&project, settings) {
+                (Project::Server(server), Some(settings)) => storage::pin(server, &settings),
+                _ => None,
+            };
+            for target in &mut targets {
+                ensure!(!token.load(Ordering::Relaxed), "Annulé");
+                if target.original.is_some() {
+                    continue;
+                }
+                let Reply::Document(text, parent, read_only) =
+                    storage::perform(&project, &target.path, &Operation::Read, pin.clone())
+                        .with_context(|| format!("Lecture impossible · {}", target.path))?
+                else {
+                    anyhow::bail!("Connexion non vérifiée");
+                };
+                ensure!(!read_only, "{} en lecture seule", target.path);
+                prepare_document(&target.path, &Operation::Read);
+                target.prepared = Some(PreparedText::from_file(text, parent, read_only));
+            }
+            anyhow::Ok(targets)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let targets = job.await;
+            if let Err(error) = view.update_in(cx, |workspace, window, cx| {
+                let state = &mut workspace.project_find;
+                if !state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &cancelled))
+                {
+                    return;
+                }
+                state.pending = None;
+                state.preparing = false;
+                if let Err(error) =
+                    targets.and_then(|targets| workspace.apply_replacements(targets, window, cx))
+                {
+                    workspace.message(error.to_string(), true, cx);
+                }
+                cx.notify();
+            }) {
+                eprintln!("Project replace: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn apply_replacements(
+        &mut self,
+        targets: Vec<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            !self.busy && self.form.is_none() && !self.html_format_pending(),
+            "Opération en cours · Réessayez"
+        );
+        let mut fresh = Vec::new();
+        let mut plan = Vec::new();
+        // Keep new editors private until all open and unopened targets pass.
+        for target in targets {
+            let path = target.path;
+            let existing = self.tabs.iter().find(|tab| tab.path == path);
+            let buffer = match (target.original, existing, target.prepared) {
+                (Some(id), Some(tab), None) if tab.editor.entity_id() == id => tab.editor.clone(),
+                (None, None, Some(text)) => {
+                    let tab = self.create_document(path.clone(), text, false, window, cx);
+                    let buffer = tab.editor.clone();
+                    fresh.push(tab);
+                    buffer
+                }
+                _ => anyhow::bail!("{path} a été fermé ou rouvert. Relancez la recherche."),
+            };
+            buffer.update(cx, |editor, cx| {
+                ensure!(
+                    !editor.read_only(cx) && editor.marked_text_range(window, cx).is_none(),
+                    "{path} protégé ou saisie en cours"
+                );
+                let text = editor.text(cx);
+                let digest = hash(&text);
+                let mut len = text.len();
+                for hit in &target.edits {
+                    let edit = hit.edit.as_ref().context("Aperçu absent")?;
+                    ensure!(
+                        digest == hit.hash
+                            && text.get(hit.range.clone()) == Some(edit.before.as_str()),
+                        "{path} a changé. Relancez la recherche."
+                    );
+                    len = len - hit.range.len() + edit.after.len();
+                }
+                ensure!(len as u64 <= storage::MAX, "{path} dépasserait 2 Mio");
+                anyhow::Ok(())
+            })?;
+            plan.push((buffer, target.edits));
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+        }
+        self.tabs.extend(fresh);
+        let count = plan.len();
+        for (buffer, hits) in plan {
+            let edits = hits.into_iter().filter_map(|hit| {
+                Some((
+                    MultiBufferOffset(hit.range.start)..MultiBufferOffset(hit.range.end),
+                    hit.edit?.after,
+                ))
+            });
+            buffer.update(cx, |editor, cx| {
+                editor.finalize_last_transaction(cx);
+                editor.transact(window, cx, |editor, _, cx| editor.edit(edits, cx));
+                editor.finalize_last_transaction(cx);
+            });
+        }
+        self.project_find.result = None;
+        self.project_find.query.replacement = None;
+        self.remember(cx);
+        self.run_project_find(cx);
+        self.message(
+            format!("Brouillons modifiés · {count} · Annuler par fichier"),
+            false,
+            cx,
+        );
+        Ok(())
+    }
+}

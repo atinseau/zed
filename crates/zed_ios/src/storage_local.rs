@@ -365,6 +365,26 @@ impl Directory {
             project.identity.get_or_init(|| identity) == &identity,
             "Le dossier local a changé. Rouvrez explicitement le projet."
         );
+        if let Operation::Search(plan) = operation {
+            return futures::executor::block_on(plan.run(
+                async |path: &str| {
+                    let Reply::Entries(entries) = self.perform(project, path, &Operation::List)?
+                    else {
+                        anyhow::bail!("Dossier inaccessible")
+                    };
+                    Ok(entries)
+                },
+                async |path: &str| {
+                    let Reply::Document(text, ..) =
+                        self.perform(project, path, &Operation::Read)?
+                    else {
+                        anyhow::bail!("Fichier inaccessible")
+                    };
+                    Ok(text)
+                },
+            ))
+            .map(Reply::Matches);
+        }
         if path.is_empty() {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
             return Ok(Reply::Entries(directory.list()?.finish()));
@@ -379,6 +399,7 @@ impl Directory {
         let name = CString::new(leaf(path))?;
         let current = DocumentParent::Local(parent_identity);
         match operation {
+            Operation::Search(_) => anyhow::bail!("Recherche hors projet"),
             Operation::List => Ok(Reply::Entries(
                 directory.directory(leaf(path))?.list()?.finish(),
             )),

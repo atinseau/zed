@@ -11,6 +11,7 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedNext = 6,
     ZedConfirm = 7,
     ZedDismiss = 8,
+    ZedFindProject = 9,
 };
 
 @class ZedEditorController;
@@ -80,7 +81,7 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
     if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:) ||
-        action == @selector(zedPalette:)) {
+        action == @selector(zedPalette:) || action == @selector(zedFindProject:)) {
         return [self zedCanEdit];
     }
     if (action == @selector(zedSelectResult:)) return [self zedCanNavigate];
@@ -97,6 +98,10 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedRedo:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
+}
+
+- (void)zedFindProject:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedFindProject, self.editorHistory.editorID);
 }
 
 - (void)zedPalette:(id)sender {
@@ -154,6 +159,7 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Enregistrer", @selector(zedSave:), @"s", UIKeyModifierCommand),
         editorCommand(@"Annuler", @selector(zedUndo:), @"z", UIKeyModifierCommand),
         editorCommand(@"Rétablir", @selector(zedRedo:), @"z", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Chercher dans le projet", @selector(zedFindProject:), @"f", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
     ];
 
@@ -208,7 +214,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 4) return false;
+    if (controller.editorCommands.count != 5) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -238,12 +244,12 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     BOOL palette = command >= ZedPrevious && command <= ZedDismiss;
     if (!zed_check_editor_commands(view, !palette)) return false;
     if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
-    SEL action = palette ? @selector(zedSelectResult:) : command == ZedPalette ? @selector(zedPalette:) :
+    SEL action = command == ZedFindProject ? @selector(zedFindProject:) : palette ? @selector(zedSelectResult:) : command == ZedPalette ? @selector(zedPalette:) :
         command == ZedSave ? @selector(zedSave:) : command == ZedUndo ? @selector(zedUndo:) : @selector(zedRedo:);
     NSString *input = palette ? @[UIKeyInputUpArrow, UIKeyInputDownArrow, @"\r", UIKeyInputEscape][command - ZedPrevious] :
-        command == ZedPalette ? @"p" : command == ZedSave ? @"s" : @"z";
+        command == ZedFindProject ? @"f" : command == ZedPalette ? @"p" : command == ZedSave ? @"s" : @"z";
     UIKeyModifierFlags flags = palette ? 0 : UIKeyModifierCommand;
-    if (command == ZedRedo || command == ZedPalette) flags |= UIKeyModifierShift;
+    if (command == ZedRedo || command == ZedPalette || command == ZedFindProject) flags |= UIKeyModifierShift;
     for (UIKeyCommand *key in controller.keyCommands) {
         if ([key.input isEqualToString:input] && key.modifierFlags == flags &&
             key.action == action && key.wantsPriorityOverSystemBehavior) {

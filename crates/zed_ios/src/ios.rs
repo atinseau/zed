@@ -34,6 +34,8 @@ mod html_wasm;
 mod market;
 #[path = "palette.rs"]
 mod palette;
+#[path = "project_find.rs"]
+mod project_find;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "search.rs"]
@@ -49,9 +51,20 @@ mod workspace_smoke;
 
 actions!(
     zed_mobile,
-    [FindText, NewFile, ShowProjects, ShowServers, ShowActions]
+    [
+        FindText,
+        FindProject,
+        NewFile,
+        ShowProjects,
+        ShowServers,
+        ShowActions
+    ]
 );
 
+enum Completion {
+    Save(PendingSave),
+    Reveal(crate::project_search::Hit),
+}
 struct PendingSave {
     editor: Entity<Editor>,
     snapshot: language::TextBufferSnapshot,
@@ -134,6 +147,7 @@ impl Document {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Search,
     Git,
     Agent,
     Extensions,
@@ -145,6 +159,9 @@ enum Panel {
 
 #[derive(Clone)]
 enum Form {
+    ProjectFind,
+    ProjectReplace,
+    ProjectFilter,
     Commit,
     Branch,
     Prompt(bool),
@@ -316,6 +333,7 @@ struct Workspace {
     form: Option<Form>,
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
+    project_find: project_find::State,
     search: Option<search::Search>,
 }
 
@@ -367,6 +385,7 @@ impl Workspace {
             form: None,
             input,
             input_events: None,
+            project_find: Default::default(),
             search: None,
         }
     }
@@ -417,6 +436,9 @@ impl Workspace {
         }
         self.notice.clear();
         let prefill = match form {
+            Form::ProjectReplace => self.project_find.query.replacement.as_deref(),
+            Form::ProjectFind => Some(self.project_find.query.text.as_str()),
+            Form::ProjectFilter => Some(self.project_find.query.filters.as_str()),
             Form::Provider => Some(self.settings.endpoint()),
             Form::Model => Some(self.settings.model()),
             _ => None,
@@ -432,6 +454,9 @@ impl Workspace {
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
             Form::Extensions => "Nom ou identifiant de l’extension",
+            Form::ProjectReplace => "Vide pour supprimer",
+            Form::ProjectFind => "Rechercher dans le projet",
+            Form::ProjectFilter => "*.rs, src/**, !tests/",
             Form::Find => "Rechercher dans le fichier",
             Form::Project => "Nom du projet",
             Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
@@ -659,6 +684,21 @@ impl Workspace {
             }
             // Return reveals more results. Only a tap should run an action.
             Form::ActionFilter => window.dismiss_virtual_keyboard(),
+            Form::ProjectReplace => {
+                self.project_find.query.replacement = Some(input);
+                self.dismiss(window, cx);
+                self.run_project_find(cx);
+            }
+            Form::ProjectFind | Form::ProjectFilter => {
+                if matches!(form, Form::ProjectFind) {
+                    ensure!(!input.is_empty(), "Saisissez un motif");
+                    self.project_find.query.text = input;
+                } else {
+                    self.project_find.query.filters = text;
+                }
+                self.dismiss(window, cx);
+                self.run_project_find(cx);
+            }
             Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
                 self.settings.require_readable()?;
@@ -778,7 +818,7 @@ impl Workspace {
         project: Project,
         path: String,
         operation: Operation,
-        saving: Option<PendingSave>,
+        completion: Option<Completion>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -848,6 +888,7 @@ impl Workspace {
                             this.tabs.clear();
                             this.skipped.clear();
                             this.active = 0;
+                            this.project_find = Default::default();
                             this.project = Some(project);
                             this.git_report = None;
                             this.git_error.clear();
@@ -862,12 +903,17 @@ impl Workspace {
                         }
                         this.remember(cx);
                     }
-                    Ok(Reply::Document(text, parent, read_only)) => this.open_file(
-                        path,
-                        PreparedText::from_file(text, parent, read_only),
-                        window,
-                        cx,
-                    ),
+                    Ok(Reply::Document(text, parent, read_only)) => {
+                        this.open_file(
+                            path,
+                            PreparedText::from_file(text, parent, read_only),
+                            window,
+                            cx,
+                        );
+                        if let Some(Completion::Reveal(hit)) = completion {
+                            this.reveal_hit(&hit, window, cx);
+                        }
+                    }
                     Ok(Reply::Created(parent)) => {
                         let warning = match listing {
                             Some(Ok(entries)) => {
@@ -886,10 +932,12 @@ impl Workspace {
                             );
                         }
                     }
-                    Ok(Reply::Git(_)) => this.message("Réponse inattendue", true, cx),
+                    Ok(Reply::Git(_) | Reply::Matches(_)) => {
+                        this.message("Réponse inattendue", true, cx)
+                    }
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
-                            && let Some(saving) = saving
+                            && let Some(Completion::Save(saving)) = completion
                         {
                             this.saved(saving, text, window, cx);
                         }
@@ -1261,7 +1309,7 @@ impl Workspace {
                     text,
                     parent: tab.parent.clone(),
                 },
-                Some(saving),
+                Some(Completion::Save(saving)),
                 window,
                 cx,
             );
@@ -1452,6 +1500,7 @@ impl Workspace {
         if !self.error {
             self.notice.clear();
         }
+        self.project_find = Default::default();
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
@@ -1531,6 +1580,7 @@ async fn install_editor_commands(
                             Command::Undo => workspace.edit("undo", window, cx),
                             Command::Redo => workspace.edit("redo", window, cx),
                             Command::Palette => workspace.open_palette(window, cx),
+                            Command::FindProject => workspace.open_project_find(window, cx),
                             _ => {}
                         }
                     }
@@ -1573,6 +1623,7 @@ pub fn run() -> Result<()> {
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
                     KeyBinding::new("cmd-f", FindText, None),
+                    KeyBinding::new("cmd-shift-f", FindProject, None),
                     KeyBinding::new("cmd-n", NewFile, None),
                     KeyBinding::new("cmd-shift-o", ShowProjects, None),
                     KeyBinding::new("cmd-shift-r", ShowServers, None),

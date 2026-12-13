@@ -165,6 +165,9 @@ impl Workspace {
                 Form::File => "Nouveau fichier".into(),
                 Form::Folder => "Nouveau dossier".into(),
                 Form::Copy => "Enregistrer sous…".into(),
+                Form::ProjectReplace => "Remplacer par…".into(),
+                Form::ProjectFind => "Recherche globale".into(),
+                Form::ProjectFilter => "Inclure ou exclure des chemins".into(),
                 Form::Find => "Chercher".into(),
                 Form::Close(..) => self
                     .tabs
@@ -238,13 +241,15 @@ impl Workspace {
         .detach();
     }
     fn panel_width(&self) -> gpui::Pixels {
-        px(if matches!(self.panel, Panel::Git | Panel::Agent) {
-            300.
-        } else if self.panel == Panel::Extensions {
-            270.
-        } else {
-            214.
-        })
+        px(
+            if matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search) {
+                300.
+            } else if self.panel == Panel::Extensions {
+                270.
+            } else {
+                214.
+            },
+        )
     }
 
     pub(super) fn action_rows(&self, cx: &App) -> Vec<(&'static str, PanelAction)> {
@@ -310,6 +315,10 @@ impl Workspace {
             push("Projets", PanelAction::Navigate(Panel::Projects));
             if self.project.is_some() {
                 push("Fichiers", PanelAction::Navigate(Panel::Files));
+                push(
+                    "Chercher dans le projet",
+                    PanelAction::Navigate(Panel::Search),
+                );
                 push("Git", PanelAction::Navigate(Panel::Git));
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
@@ -394,6 +403,7 @@ impl Workspace {
             .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
         match self.panel {
+            Panel::Search => return self.project_find_panel(panel, header, cx),
             Panel::Git => return self.git_panel(panel, header, cx),
             Panel::Agent => return self.agent_panel(panel, header, cx),
             Panel::Extensions => {
@@ -658,6 +668,14 @@ impl Workspace {
                     ))
                     .child(button(
                         cx,
+                        "project-find",
+                        "folder_search",
+                        "",
+                        BLUE,
+                        |this, window, cx| this.open_project_find(window, cx),
+                    ))
+                    .child(button(
+                        cx,
                         "file",
                         "plus",
                         "",
@@ -735,7 +753,7 @@ impl Workspace {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
-                        Panel::Actions | Panel::Git | Panel::Agent => {}
+                        Panel::Actions | Panel::Git | Panel::Agent | Panel::Search => {}
                     }
                     cx.notify();
                 },
@@ -1148,6 +1166,7 @@ impl Workspace {
         let name = match action {
             PanelAction::File(name) => return self.run_file_command(name, window, cx),
             PanelAction::Editor(name) => name,
+            PanelAction::Navigate(Panel::Search) => return self.open_project_find(window, cx),
             PanelAction::Navigate(panel) => return self.toggle(panel, window, cx),
             PanelAction::Heading | PanelAction::Section(_) => return,
         };
@@ -1334,11 +1353,8 @@ impl Workspace {
                 "Faire confiance"
             }
             Form::Prompt(_) => {
-                prompt = prompt.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(format!(
+                prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                    format!(
                             "Envoi à {} · {} et les derniers échanges",
                             self.settings.endpoint(),
                             match self
@@ -1349,8 +1365,8 @@ impl Workspace {
                                 0 => "le fichier actif".to_owned(),
                                 count => format!("{} fichiers", count + 1),
                             }
-                        )),
-                );
+                        ),
+                ));
                 "Envoyer"
             }
             Form::Commit => "Commit",
@@ -1389,7 +1405,23 @@ impl Workspace {
                 }
                 return prompt.py_1().child(bar);
             }
-            Form::Extensions => "Chercher",
+            Form::ProjectReplace => {
+                if self.project_find.query.regex {
+                    prompt = prompt.child(
+                        div()
+                            .px_2()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("Groupes capturés · $1, $2 ou ${nom}. $$ insère un dollar."),
+                    );
+                }
+                "Aperçu"
+            }
+            Form::ProjectFilter => {
+                prompt=prompt.child(div().px_2().text_size(px(11.)).text_color(rgb(MUTED)).child("Séparez par des virgules. ! exclut un chemin. Videz pour tout inclure."));
+                "Valider"
+            }
+            Form::Extensions | Form::ProjectFind => "Chercher",
             Form::Copy
                 if self.tabs.get(self.active).is_some_and(|tab| {
                     tab.dirty && matches!(tab.line_endings, LineEndings::Mixed)
@@ -1474,7 +1506,8 @@ impl Workspace {
             {
                 continue;
             }
-            let selected = visible && self.panel == page;
+            let selected = visible
+                && (self.panel == page || self.panel == Panel::Search && page == Panel::Files);
             strip = strip.child(
                 div()
                     .id(id)
@@ -1757,6 +1790,9 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .on_action(cx.listener(|workspace, _: &FindProject, window, cx| {
+                workspace.open_project_find(window, cx)
+            }))
             .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
                 workspace.present(Form::Find, window, cx)
             }))
@@ -1924,6 +1960,7 @@ impl PanelAction {
             Self::File("copy-as") => "workspace::SaveAs".into(),
             Self::File(command) => format!("workspace::{command}"),
             Self::Navigate(Panel::Git) => "git_panel::ToggleFocus source control".into(),
+            Self::Navigate(Panel::Search) => "pane::DeploySearch project_search::Deploy".into(),
             Self::Navigate(Panel::Files) => "project_panel::ToggleFocus".into(),
             Self::Navigate(Panel::Agent) => "agent::ToggleFocus".into(),
             Self::Navigate(Panel::Servers) => "zed_mobile::ShowServers remote".into(),
@@ -1935,6 +1972,7 @@ impl PanelAction {
 
     fn shortcut(self) -> Option<&'static str> {
         match self {
+            Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("undo") => Some("⌘Z"),
             Self::File("redo") => Some("⇧⌘Z"),
             Self::File("save") => Some("⌘S"),

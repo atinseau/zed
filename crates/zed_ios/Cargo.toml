@@ -12,6 +12,8 @@ sha2.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 similar.workspace = true
+regex = {workspace=true, features=["unicode"]}
+ignore.workspace=true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 wasmi = {version = "=0.46.0",default-features = false,features=["std"]}

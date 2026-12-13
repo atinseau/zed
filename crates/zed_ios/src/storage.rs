@@ -403,6 +403,7 @@ pub enum DocumentParent {
 
 #[derive(Clone)]
 pub enum Operation {
+    Search(Arc<crate::project_search::Plan>),
     List,
     Read,
     NewFile,
@@ -417,6 +418,7 @@ pub enum Operation {
 pub const READ_ONLY: &str = "Fichier en lecture seule. Utilisez Enregistrer sous…";
 
 pub enum Reply {
+    Matches(crate::project_search::Report),
     Entries(Vec<Entry>),
     Document(String, DocumentParent, bool),
     Created(DocumentParent),

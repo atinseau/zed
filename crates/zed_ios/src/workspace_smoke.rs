@@ -1684,6 +1684,7 @@ async fn save_and_close_on_disk(
         native_palette(&view, cx).await?;
         git_block_buttons(&view, cx).await?;
         agent_buttons(&view, cx).await?;
+        project_results(&view, &directory, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -2251,5 +2252,293 @@ async fn agent_buttons(
         Ok(())
     })??;
     eprintln!("ZED_IOS_AGENT_TOUCH_OK");
+    Ok(())
+}
+
+thread_local! {
+    static SEARCH_HIT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_hit(controls: gpui::Div) -> gpui::Div {
+    controls.on_children_prepainted(|bounds, _, _| {
+        if let Some(button) = bounds.first() {
+            assert!(button.size.height >= px(44.));
+            SEARCH_HIT.set(Some(button.center()));
+        }
+    })
+}
+
+async fn project_results(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let source = directory.join("sources");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join(".gitignore"), "generated.rs\n")?;
+    std::fs::write(source.join("generated.rs"), "// café\n")?;
+    std::fs::write(source.join("app.rs"), "// 🦀\r\nfn café() {}\r\n")?;
+    std::fs::write(source.join("menu.rs"), "// carte\n")?;
+    std::fs::write(source.join("notes.txt"), "café")?;
+    let (editor, commands) = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        ensure!(workspace.tabs.is_empty());
+        workspace.open_document("sources/menu.rs".into(), "// carte\n".into(), window, cx);
+        let editor = workspace.tabs[0].editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(0..0, window, cx);
+            editor.replace_text_in_range(None, "// CAFÉ du jour\n", window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok((editor, EditorCommands::for_window(window).context("UIKit")?))
+    })??;
+    for _ in 0..200 {
+        if commands.responder_ready(editor.entity_id()) && commands.check_enabled(true).is_ok() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    SEARCH_HIT.set(None);
+    commands.send(Command::FindProject)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(matches!(workspace.form, Some(Form::ProjectFind)));
+        workspace.project_find.query.filters = "sources/*.rs".into();
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text("café", window, cx));
+        workspace.apply(window, cx)?;
+        ensure!(workspace.project_find.pending.is_some());
+        // Supersede a running search before its callback can paint.
+        workspace.project_find.query.word = true;
+        workspace.run_project_find(cx);
+        Ok(())
+    })??;
+    for _ in 0..250 {
+        if SEARCH_HIT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.read_with(cx, |workspace, _| -> Result<()> {
+        let state = &workspace.project_find;
+        let result = state
+            .result
+            .as_ref()
+            .with_context(|| format!("Recherche absente {}", state.error))?;
+        ensure!(
+            result.hits.len() == 2
+                && result.hits[0].path == "sources/app.rs"
+                && result.hits[1].preview.contains("CAFÉ"),
+            "Résultats incohérents {} / {}",
+            result.hits.len(),
+            result.scanned
+        );
+        Ok(())
+    })??;
+    let position = SEARCH_HIT.get().context("Missing project result")?;
+    if std::env::var_os("ZED_IOS_SEARCH_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_SEARCH_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let current = workspace
+            .tabs
+            .get(workspace.active)
+            .context("Onglet absent")?;
+        ensure!(current.path == "sources/app.rs" && !workspace.compact_panel);
+        let selection = current.editor.update(cx, |editor, cx| {
+            editor.selected_text_range(false, window, cx)
+        });
+        ensure!(
+            selection.map(|s| s.range) == Some(9..13),
+            "Unexpected UTF-16 selection"
+        );
+        let generation = workspace.project_find.generation;
+        workspace.open_hit(generation, 1, window, cx);
+        ensure!(workspace.active == 0 && !workspace.error);
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "thé", window, cx)
+        });
+        workspace.open_hit(generation, 1, window, cx);
+        ensure!(workspace.error && workspace.notice.contains("périmé"));
+        ensure!(editor.read(cx).text(cx).contains("thé du jour"));
+        workspace.project_find = Default::default();
+        workspace.tabs.clear();
+        workspace.active = 0;
+        workspace.panel = Panel::Files;
+        workspace.error = false;
+        workspace.notice.clear();
+        window.dismiss_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    replace_three(view, &source, cx).await?;
+    std::fs::remove_dir_all(source)?;
+    eprintln!("ZED_IOS_PROJECT_TOUCH_OK UIKit · UTF-16 · CRLF · draft · ignore · stale");
+    Ok(())
+}
+
+thread_local! {
+    static REPLACE_BUTTON:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_replacement(controls: gpui::Div) -> gpui::Div {
+    controls.on_children_prepainted(|bounds, _, _| {
+        if let Some(button) = bounds.get(1) {
+            assert!(button.size.height >= px(44.));
+            REPLACE_BUTTON.set(Some(button.center()));
+        }
+    })
+}
+
+async fn wait_project_search(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..300 {
+        if view.read_with(cx, |w, _| w.project_find.pending.is_none())? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Délai de recherche dépassé")
+}
+
+async fn replace_three(
+    view: &gpui::WeakEntity<Workspace>,
+    source: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let last = source.join("price.rs");
+    std::fs::write(&last, "// café\n")?;
+    let draft = "// Café et café\n";
+    REPLACE_BUTTON.set(None);
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        workspace.open_document("sources/menu.rs".into(), draft.into(), window, cx);
+        workspace.panel = Panel::Search;
+        workspace.compact_panel = true;
+        workspace.project_find.query = crate::project_search::Query {
+            text: "café".into(),
+            filters: "sources/*.rs".into(),
+            ..Default::default()
+        };
+        workspace.present(Form::ProjectReplace, window, cx);
+        workspace
+            .input
+            .update(cx, |edit, cx| edit.set_text("thé", window, cx));
+        workspace.apply(window, cx)
+    })??;
+    wait_project_search(view, cx).await?;
+    std::fs::write(&last, "// concurrent\n")?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let state = &mut workspace.project_find;
+        let result = state
+            .result
+            .as_mut()
+            .context("Missing replacement preview")?;
+        ensure!(result.hits.len() == 4);
+        result.hits[2]
+            .edit
+            .as_mut()
+            .context("Missing edit")?
+            .selected = false;
+        let generation = state.generation;
+        workspace.replace_selected(generation, window, cx)
+    })??;
+    wait_project_search(view, cx).await?;
+    view.read_with(cx, |workspace, cx| -> Result<()> {
+        ensure!(
+            workspace.error && workspace.notice.contains("price.rs"),
+            "{}",
+            workspace.notice
+        );
+        ensure!(workspace.tabs.len() == 1 && workspace.tabs[0].editor.read(cx).text(cx) == draft);
+        Ok(())
+    })??;
+    std::fs::write(&last, "// café\n")?;
+    REPLACE_BUTTON.set(None);
+    view.update(cx, |workspace, cx| {
+        workspace.notice.clear();
+        workspace.error = false;
+        cx.notify();
+    })?;
+    for _ in 0..200 {
+        if REPLACE_BUTTON.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let position = REPLACE_BUTTON.get().context("Missing replace button")?;
+    if std::env::var_os("ZED_IOS_REPLACE_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_REPLACE_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_project_search(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            workspace.tabs.len() == 3 && !workspace.error,
+            "{}",
+            workspace.notice
+        );
+        for tab in &workspace.tabs {
+            let (before, after) = match tab.path.as_str() {
+                "sources/menu.rs" => (draft, "// thé et café\n"),
+                "sources/price.rs" => ("// café\n", "// thé\n"),
+                "sources/app.rs" => ("// 🦀\nfn café() {}\n", "// 🦀\nfn thé() {}\n"),
+                _ => anyhow::bail!("Unexpected target"),
+            };
+            ensure!(
+                tab.editor.read(cx).text(cx) == after && tab.dirty,
+                "{}",
+                tab.path
+            );
+            tab.editor
+                .update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            ensure!(tab.editor.read(cx).text(cx) == before);
+        }
+        workspace.tabs.clear();
+        workspace.active = 0;
+        workspace.project_find = Default::default();
+        workspace.panel = Panel::Files;
+        workspace.compact_panel = false;
+        workspace.notice.clear();
+        window.dismiss_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    ensure!(std::fs::read_to_string(last)? == "// café\n");
+    ensure!(std::fs::read_to_string(source.join("app.rs"))? == "// 🦀\r\nfn café() {}\r\n");
+    ensure!(std::fs::read_to_string(source.join("menu.rs"))? == "// carte\n");
+    eprintln!(
+        "ZED_IOS_PROJECT_REPLACE_OK three files · conflict · selection · undo · disk unchanged"
+    );
     Ok(())
 }

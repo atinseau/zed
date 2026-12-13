@@ -185,6 +185,35 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     ensure!(
         matches!(run(&directory, Operation::List)?, Reply::Entries(entries) if entries.len() == 2)
     );
+    let query = crate::project_search::Query {
+        text: r"fn\s+main".into(),
+        regex: true,
+        word: true,
+        filters: format!("{directory}/*.rs"),
+        ..Default::default()
+    };
+    let plan = query.compile(Default::default())?;
+    let Reply::Matches(report) = run("", Operation::Search(std::sync::Arc::new(plan)))? else {
+        anyhow::bail!("Recherche indisponible")
+    };
+    ensure!(
+        report.hits.len() == 2 && report.scanned == 2 && report.skipped == 0,
+        "Search count {} scanned {} skipped {}",
+        report.hits.len(),
+        report.scanned,
+        report.skipped
+    );
+    for hit in report.hits {
+        ensure!(
+            (hit.path == path || hit.path == copy)
+                && hit.line == 14
+                && &source[hit.range] == "fn main"
+        );
+    }
+    eprintln!(
+        "ZED_IOS_PROJECT_SEARCH_OK {}",
+        if pin.is_some() { "SSH" } else { "local" }
+    );
     ensure!(run("../outside", Operation::Read).is_err());
     Ok(())
 }

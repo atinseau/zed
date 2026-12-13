@@ -4,6 +4,8 @@ mod agent_review;
 mod ios;
 #[cfg(target_os = "ios")]
 mod languages;
+#[cfg(any(target_os = "ios", test))]
+mod project_search;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod source_control;
 #[cfg(target_os = "ios")]

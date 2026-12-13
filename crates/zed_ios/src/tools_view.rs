@@ -607,3 +607,369 @@ impl Workspace {
         panel.child(list)
     }
 }
+
+impl Workspace {
+    pub(super) fn project_find_panel(
+        &self,
+        panel: gpui::Div,
+        header: gpui::Div,
+        cx: &Cx,
+    ) -> gpui::Div {
+        let state = &self.project_find;
+        let query = &state.query;
+        let busy = state.pending.is_some();
+        let mut panel = panel.child(
+            header
+                .child(button(
+                    cx,
+                    "search-back",
+                    "arrow_left",
+                    "",
+                    MUTED,
+                    |this, window, cx| this.toggle(Panel::Files, window, cx),
+                ))
+                .child(label("Recherche globale"))
+                .child(button(
+                    cx,
+                    "search-refresh",
+                    if busy { "close" } else { "refresh_title" },
+                    "",
+                    BLUE,
+                    move |this, _, cx| {
+                        if busy {
+                            this.project_find.cancel();
+                            this.project_find.error = "Recherche annulée".into();
+                            cx.notify();
+                        } else {
+                            this.run_project_find(cx);
+                        }
+                    },
+                )),
+        );
+        let replacing = query.replacement.is_some();
+        let generation = state.generation;
+        if replacing && !busy {
+            let selected = state.result.as_ref().map_or(0, |r| {
+                r.hits
+                    .iter()
+                    .filter(|h| h.edit.as_ref().is_some_and(|e| e.selected))
+                    .count()
+            });
+            let buttons = row()
+                .flex_none()
+                .justify_around()
+                .child(
+                    button(
+                        cx,
+                        "replace-back",
+                        "close",
+                        "Annuler",
+                        MUTED,
+                        |this, _, cx| {
+                            this.project_find.query.replacement = None;
+                            this.run_project_find(cx);
+                        },
+                    )
+                    .h(px(44.)),
+                )
+                .child(
+                    button(
+                        cx,
+                        "replace-apply",
+                        "check",
+                        "Appliquer",
+                        if selected > 0 { GREEN } else { MUTED },
+                        move |this, window, cx| {
+                            if let Err(error) = this.replace_selected(generation, window, cx) {
+                                this.message(error.to_string(), true, cx);
+                            }
+                        },
+                    )
+                    .h(px(44.)),
+                )
+                .child(div().pr_2().text_color(rgb(BLUE)).child(format!(
+                    "{selected}/{}",
+                    state.result.as_ref().map_or(0, |r| r.hits.len())
+                )));
+            #[cfg(target_env = "sim")]
+            let buttons = if self.touch_test {
+                workspace_smoke::locate_replacement(buttons)
+            } else {
+                buttons
+            };
+            panel = panel.child(buttons);
+        }
+        let mut list = div()
+            .id(("project-results", state.generation))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        list = list.child(
+            row()
+                .id("edit-search")
+                .mx_2()
+                .mt_2()
+                .px_2()
+                .h(px(44.))
+                .flex_none()
+                .gap_2()
+                .rounded_md()
+                .bg(rgb(LINE))
+                .child(icon("magnifying_glass", BLUE))
+                .child(label(if query.text.is_empty() {
+                    "Saisir une recherche".to_owned()
+                } else {
+                    query.text.clone()
+                }))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.present(Form::ProjectFind, window, cx)),
+                ),
+        );
+        let mut options = row().flex_none().justify_around();
+        for (index, (glyph, active)) in [
+            ("case_sensitive", query.case),
+            ("whole_word", query.word),
+            ("regex", query.regex),
+            ("filter", !query.filters.is_empty()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            options = options.child(
+                button(
+                    cx,
+                    ("search-option", index),
+                    glyph,
+                    "",
+                    if active { BLUE } else { MUTED },
+                    move |this, window, cx| {
+                        let query = &mut this.project_find.query;
+                        match index {
+                            0 => query.case = !query.case,
+                            1 => query.word = !query.word,
+                            2 => query.regex = !query.regex,
+                            _ => return this.present(Form::ProjectFilter, window, cx),
+                        }
+                        this.run_project_find(cx);
+                    },
+                )
+                .size(px(44.))
+                .when(active, |element| element.bg(rgb(SELECT))),
+            );
+        }
+        list = list.child(options);
+        if !query.text.is_empty() && !busy {
+            list = list.child(
+                row()
+                    .flex_none()
+                    .px_2()
+                    .child(
+                        button(
+                            cx,
+                            "replace-start",
+                            "pencil",
+                            if replacing {
+                                "Modifier…"
+                            } else {
+                                "Remplacer…"
+                            },
+                            BLUE,
+                            |this, window, cx| this.present(Form::ProjectReplace, window, cx),
+                        )
+                        .h(px(44.)),
+                    )
+                    .child(label(query.replacement.clone().unwrap_or_default())),
+            );
+        }
+        if !query.filters.is_empty() {
+            list = list.child(note(query.filters.clone(), BLUE));
+        }
+        if busy {
+            list = list.child(note(
+                if state.preparing {
+                    "Vérification des fichiers…"
+                } else {
+                    "Recherche en cours…"
+                },
+                BLUE,
+            ));
+        } else if !state.error.is_empty() {
+            list = list.child(note(state.error.clone(), ORANGE));
+        } else if let Some(report) = &state.result {
+            let summary = format!(
+                "{} résultat{} · {} fichier{} lu{}",
+                report.hits.len(),
+                if report.hits.len() > 1 { "s" } else { "" },
+                report.scanned,
+                if report.scanned > 1 { "s" } else { "" },
+                if report.scanned > 1 { "s" } else { "" }
+            );
+            if replacing && !report.hits.is_empty() {
+                let all = report
+                    .hits
+                    .iter()
+                    .all(|hit| hit.edit.as_ref().is_some_and(|e| e.selected));
+                list = list.child(
+                    row()
+                        .pl_3()
+                        .pr_1()
+                        .child(label(format!("{} modifications", report.hits.len())))
+                        .child(
+                            button(
+                                cx,
+                                "replace-select",
+                                "",
+                                if all { "Tout retirer" } else { "Tout choisir" },
+                                BLUE,
+                                move |this, _, cx| {
+                                    let state = &mut this.project_find;
+                                    if state.generation == generation
+                                        && state.pending.is_none()
+                                        && let Some(result) = &mut state.result
+                                    {
+                                        for edit in result
+                                            .hits
+                                            .iter_mut()
+                                            .filter_map(|hit| hit.edit.as_mut())
+                                        {
+                                            edit.selected = !all;
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            )
+                            .h(px(44.)),
+                        ),
+                );
+            } else {
+                list = list.child(note(summary, MUTED));
+            }
+            if report.truncated {
+                list = list.child(note("Résultats partiels · Précisez les filtres", ORANGE));
+            }
+            if report.skipped > 0 {
+                list = list.child(note(
+                    format!("Éléments non lus · {}", report.skipped),
+                    ORANGE,
+                ));
+            }
+            let mut last = None;
+
+            for (index, hit) in report.hits.iter().enumerate() {
+                if last != Some(&hit.path) {
+                    list = list.child(note(hit.path.clone(), BLUE));
+                    last = Some(&hit.path);
+                }
+                if let Some(edit) = &hit.edit {
+                    let preview = |text: &str| {
+                        if text.is_empty() {
+                            "∅".to_string()
+                        } else {
+                            text.replace('\n', "↵")
+                        }
+                    };
+                    list = list.child(
+                        row()
+                            .id(("replacement", index))
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .min_h(px(44.))
+                            .bg(rgb(LINE))
+                            .child(icon(
+                                if edit.selected { "check" } else { "circle" },
+                                if edit.selected { GREEN } else { MUTED },
+                            ))
+                            .child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(11.))
+                                    .child(format!("{}:{}", hit.line, hit.column)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .font_family(".ZedMono")
+                                    .text_size(px(12.))
+                                    .whitespace_normal()
+                                    .child(div().text_color(rgb(0xffb3ae)).child(format!(
+                                        "− {}{}{}",
+                                        edit.prefix,
+                                        preview(&edit.before),
+                                        edit.suffix
+                                    )))
+                                    .child(div().text_color(rgb(GREEN)).child(format!(
+                                        "+ {}{}{}",
+                                        edit.prefix,
+                                        preview(&edit.after),
+                                        edit.suffix
+                                    ))),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let state = &mut this.project_find;
+                                if generation == state.generation
+                                    && state.pending.is_none()
+                                    && let Some(edit) = state
+                                        .result
+                                        .as_mut()
+                                        .and_then(|r| r.hits.get_mut(index))
+                                        .and_then(|hit| hit.edit.as_mut())
+                                {
+                                    edit.selected = !edit.selected;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                    continue;
+                }
+                let result = row()
+                    .id(("project-hit", index))
+                    .px_3()
+                    .gap_2()
+                    .min_h(px(44.))
+                    .bg(rgb(LINE))
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .text_size(px(11.))
+                            .child(format!("{}:{}", hit.line, hit.column)),
+                    )
+                    .child(
+                        label(hit.preview.clone())
+                            .font_family(".ZedMono")
+                            .text_size(px(12.)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_hit(generation, index, window, cx)
+                    }));
+                let controls = row().child(result.w_full());
+                #[cfg(target_env = "sim")]
+                let controls = if self.touch_test && index == 0 {
+                    workspace_smoke::locate_hit(controls)
+                } else {
+                    controls
+                };
+                list = list.child(controls);
+            }
+        } else {
+            list=list.child(note("Cherchez dans les fichiers et les brouillons du projet. Les options activent la casse, les mots entiers, les expressions régulières et les filtres de chemins.",MUTED));
+        }
+        panel.child(
+            list.child(
+                button(
+                    cx,
+                    "search-ignore",
+                    if query.ignored { "check" } else { "circle" },
+                    "Inclure les fichiers ignorés",
+                    if query.ignored { BLUE } else { MUTED },
+                    |this, _, cx| {
+                        this.project_find.query.ignored = !this.project_find.query.ignored;
+                        this.run_project_find(cx);
+                    },
+                )
+                .h(px(44.)),
+            ),
+        )
+    }
+}

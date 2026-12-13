@@ -903,7 +903,7 @@ impl Workspace {
                 },
                 "",
                 TEXT,
-                |workspace, _, _, cx| {
+                |workspace, _, cx| {
                     workspace.notice_expanded = !workspace.notice_expanded;
                     cx.notify();
                 },
@@ -914,7 +914,7 @@ impl Workspace {
                 "close",
                 "",
                 TEXT,
-                |workspace, _, _, cx| {
+                |workspace, _, cx| {
                     workspace.notice.clear();
                     workspace.clear_notice = None;
                     workspace.error = false;

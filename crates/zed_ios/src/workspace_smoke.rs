@@ -7523,6 +7523,14 @@ async fn picker_keystroke(
     key: &'static str,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
+    ensure!(dispatch_key(view, key, cx).await?, "Unbound {key}");
+    Ok(())
+}
+async fn dispatch_key(
+    view: &gpui::WeakEntity<Workspace>,
+    key: &'static str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<bool> {
     let (tx, rx) = futures::channel::oneshot::channel();
     view.update_in(cx, |_, window, cx| {
         window.on_next_frame(move |window, cx| {
@@ -7530,8 +7538,7 @@ async fn picker_keystroke(
         });
         cx.notify();
     })?;
-    ensure!(rx.await?, "Unbound {key}");
-    Ok(())
+    Ok(rx.await?)
 }
 async fn recent_stage(
     view: &gpui::WeakEntity<Workspace>,
@@ -7789,13 +7796,17 @@ async fn recent_stage(
 
 thread_local! {
     static TREE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static DUPLICATE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
     static RENAME_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
 }
 pub(super) fn locate_entry(row: gpui::Div) -> gpui::Div {
     row.on_children_prepainted(|b, _, _| TREE_POINT.set(b.get(1).map(|p| p.center())))
 }
 pub(super) fn locate_rename(row: gpui::Div) -> gpui::Div {
-    row.on_children_prepainted(|b, _, _| RENAME_POINT.set(b.first().map(|p| p.center())))
+    row.on_children_prepainted(|b, _, _| {
+        RENAME_POINT.set(b.first().map(|p| p.center()));
+        DUPLICATE_POINT.set(b.get(1).map(|p| p.center()));
+    })
 }
 async fn tree_stage(
     view: &gpui::WeakEntity<Workspace>,
@@ -8049,7 +8060,9 @@ async fn tree_stage(
     view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))??;
     move_stage(view, id, local, cx).await?;
     copy_stage(view, id, local, cx).await?;
-    trash_stage(view, id, stage, cx).await
+    trash_stage(view, id, stage, cx).await?;
+    duplicate_stage(view, id, stage, cx).await?;
+    directory_search_stage(view, id, stage, cx).await
 }
 
 thread_local! {
@@ -8489,6 +8502,12 @@ async fn trash_stage(
     }
     view.read_with(cx, |w, _| prompt(w, "src.next copy"))??;
     tap_control(view, &TRASH_CANCEL, cx).await?;
+    for key in ["backspace", "delete"] {
+        picker_keystroke(view, key, cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, _| prompt(w, "src.next copy"))??;
+        picker_keystroke(view, "escape", cx).await?;
+    }
     view.read_with(cx, |w, _| -> Result<()> {
         ensure!(w.form.is_none(), "Cancel");
         Ok(())
@@ -8635,6 +8654,327 @@ async fn trash_stage(
             );
             Ok(())
         })??;
+    }
+    Ok(())
+}
+
+async fn duplicate_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    stage: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    let local = stage == "tree-local";
+    let select = |w: &mut Workspace,
+                  name: &str,
+                  menu: bool,
+                  window: &mut Window,
+                  cx: &mut Context<Workspace>|
+     -> Result<()> {
+        w.panel = Panel::Files;
+        w.sidebar = true;
+        w.compact_panel = true;
+        let i = w
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| format!("Missing {name} {}", w.notice))?;
+        w.select_entry(i, menu, window, cx);
+        Ok(())
+    };
+    let clip = |cx: &App| cx.read_from_clipboard().and_then(|item| item.text());
+    let prefix = if local {
+        format!("{}/QA-{id}", storage::projects().display())
+    } else {
+        String::new()
+    };
+    let selected = "src.v1-other/pending.txt";
+    let editor_path = "src.v1-other/archive/selection.txt";
+    view.update_in(cx, |w, window, cx| {
+        w.choose(editor_path.into(), false, window, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 6 && w.tabs[w.active].path == editor_path,
+            "Selection doc {}",
+            w.notice
+        );
+        w.tabs[w.active]
+            .editor
+            .update(cx, |e, cx| e.set_selected_text_range(0..3, window, cx));
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-d", cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            w.tabs[w.active].editor.read(cx).selections.count() == 2 && !w.busy,
+            "Editor Cmd-D"
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-k", cx).await?;
+    picker_keystroke(view, "cmd-d", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let editor = &w.tabs[w.active].editor;
+        let selection = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .map(|r| r.range);
+        ensure!(
+            editor.read(cx).selections.count() == 2 && selection == Some(12..15),
+            "Skip selection {selection:?}"
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-k", cx).await?;
+    picker_keystroke(view, "p", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            clip(cx) == Some(format!("{prefix}/{editor_path}")),
+            "Editor path {}",
+            w.notice
+        );
+        w.close(w.active, window, cx);
+        w.choose("src.v1-other".into(), true, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        select(w, "pending.txt", false, window, cx)
+    })??;
+    picker_keystroke(view, "cmd-alt-c", cx).await?;
+    ensure!(
+        view.read_with(cx, |_, cx| clip(cx))? == Some(format!("{prefix}/{selected}")),
+        "Absolute path"
+    );
+    picker_keystroke(view, "alt-cmd-shift-c", cx).await?;
+    ensure!(
+        view.read_with(cx, |_, cx| clip(cx))?.as_deref() == Some(selected),
+        "Relative path"
+    );
+    picker_keystroke(view, "cmd-x", cx).await?;
+    wait_for_storage(view, cx).await?;
+    let preserved = |w: &Workspace, cx: &App| -> Result<()> {
+        ensure!(
+            w.entry_history.cut().is_some_and(|s| s.path == selected),
+            "Lost cut {}",
+            w.notice
+        );
+        ensure!(clip(cx).as_deref() == Some(selected), "Pasteboard replaced");
+        Ok(())
+    };
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        preserved(w, cx)?;
+        select(
+            w,
+            if local { "unsupported" } else { "interrupted" },
+            false,
+            window,
+            cx,
+        )
+    })??;
+    picker_keystroke(view, "cmd-d", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.error && w.form.is_none(), "Unexpected duplicate success");
+        preserved(w, cx)?;
+        w.notice.clear();
+        DUPLICATE_POINT.set(None);
+        select(w, "src.next", true, window, cx)
+    })??;
+    if local {
+        storage::atomic(
+            &storage::data().join(format!("qa-tree-duplicate-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1850))
+            .await;
+    }
+    tap_control(view, &DUPLICATE_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    let check = |w: &Workspace, name: &str, cx: &App| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::RenameEntry(_)))
+                && w.input.read(cx).text(cx) == name
+                && w.entries.iter().any(|e| e.name == name),
+            "Duplicate {name} · {}",
+            w.notice
+        );
+        ensure!(w.tabs.len() == 5, "Unexpected auto-open");
+        preserved(w, cx)
+    };
+    view.read_with(cx, |w, cx| check(w, "src.next copy 1", cx))??;
+    picker_keystroke(view, "escape", cx).await?;
+    for n in 3..=4 {
+        view.update_in(cx, |w, window, cx| select(w, "name.py", false, window, cx))??;
+        picker_keystroke(view, "cmd-d", cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.read_with(cx, |w, cx| check(w, &format!("name copy {n}.py"), cx))??;
+        picker_keystroke(view, "escape", cx).await?;
+    }
+    if stage != "tree-sftp" {
+        picker_keystroke(view, "cmd-z", cx).await?;
+        view.update_in(cx,|w,window,cx|->Result<()>{
+            ensure!(matches!(&w.form,Some(Form::Trash(storage::TrashRequest::Put(i),_)) if i.path=="src.v1-other/name copy 4.py"),"Undo duplicate");
+            w.apply(window,cx)
+        })??;
+        wait_for_storage(view, cx).await?;
+        picker_keystroke(view, "cmd-shift-z", cx).await?;
+        wait_for_storage(view, cx).await?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        preserved(w, cx)?;
+        select(w, "archive", false, window, cx)
+    })??;
+    picker_keystroke(view, "cmd-v", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            !w.error
+                && w.entry_history.cut().is_none()
+                && !w.entries.iter().any(|e| e.name == "pending.txt")
+                && clip(cx).as_deref() == Some(selected),
+            "Paste after duplication {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    // The active editor is outside this directory. No row should be implicitly targeted.
+    view.update_in(cx, |w, window, cx| {
+        w.choose("src.v1-other/src.next/assets".into(), true, window, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        w.tree_selection = None;
+        window.focus(&w.tree_focus, cx);
+    })?;
+    picker_keystroke(view, "cmd-d", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.form.is_none() && !w.entries.iter().any(|e| e.name.contains(" copy")),
+            "Unexpected fallback to first row"
+        );
+        Ok(())
+    })??;
+    Ok(())
+}
+
+thread_local! {
+    static DIR_SEARCH_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+    static DIR_SCOPE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
+}
+pub(super) fn locate_directory_search(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| DIR_SEARCH_POINT.set(b.first().map(|p| p.center())))
+}
+pub(super) fn locate_directory_scope(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| DIR_SCOPE_POINT.set(b.last().map(|p| p.center())))
+}
+async fn directory_search_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    stage: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    const ZONE: &str = "zone [a], !b";
+    for (dir, name, scope, touch) in [
+        ("", ZONE, ZONE, true),
+        (ZONE, "source.txt", ZONE, false),
+        ("", "outside.txt", "", false),
+    ] {
+        view.update_in(cx, |w, window, cx| w.choose(dir.into(), true, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            DIR_SEARCH_POINT.set(None);
+            DIR_SCOPE_POINT.set(None);
+            let i = w
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .context("Directory selection")?;
+            w.select_entry(i, touch, window, cx);
+            Ok(())
+        })??;
+        if touch {
+            tap_control(view, &DIR_SEARCH_POINT, cx).await?;
+        } else {
+            picker_keystroke(view, "cmd-alt-shift-f", cx).await?;
+        }
+        // A single-line filter must not dispatch the tree's duplicate action.
+        let _ = dispatch_key(view, "cmd-d", cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(
+                !w.busy
+                    && matches!(w.form, Some(Form::ProjectFind(_)))
+                    && w.project_find.query.directory == scope,
+                "Directory form {name} {}",
+                w.notice
+            );
+            w.input
+                .update(cx, |e, cx| e.set_text("duo-needle", window, cx));
+            w.apply(window, cx)
+        })??;
+        wait_project_search(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            let report = w
+                .project_find
+                .result
+                .as_ref()
+                .with_context(|| w.project_find.error.clone())?;
+            ensure!(
+                report.hits.len() == if scope.is_empty() { 4 } else { 2 }
+                    && report
+                        .hits
+                        .iter()
+                        .all(|h| scope.is_empty() || h.path.starts_with("zone [a], !b/")),
+                "Wrong directory result {name} {}",
+                report.hits.len()
+            );
+            Ok(())
+        })??;
+        if touch {
+            if stage == "tree-local" {
+                storage::atomic(
+                    &storage::data().join(format!("qa-tree-scope-{id}.ok")),
+                    b"ready",
+                )?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(1850))
+                    .await;
+            }
+            view.update_in(cx, |w, _, cx| {
+                w.project_find.query.replacement = Some("update".to_string());
+                w.run_project_find(cx);
+            })?;
+            wait_project_search(view, cx).await?;
+            view.read_with(cx, |w, _| -> Result<()> {
+                ensure!(
+                    w.project_find.result.as_ref().is_some_and(
+                        |r| r.hits.len() == 2 && r.hits.iter().all(|h| h.edit.is_some())
+                    ),
+                    "Preview outside directory"
+                );
+                DIR_SCOPE_POINT.set(None);
+                Ok(())
+            })??;
+            view.update_in(cx, |_, _, cx| cx.notify())?;
+            tap_control(view, &DIR_SCOPE_POINT, cx).await?;
+            wait_project_search(view, cx).await?;
+            view.read_with(cx, |w, _| -> Result<()> {
+                ensure!(
+                    w.project_find.query.directory.is_empty()
+                        && w.project_find.query.replacement.is_none()
+                        && w.project_find.result.as_ref().is_some_and(
+                            |r| r.hits.len() == 4 && r.hits.iter().all(|h| h.edit.is_none())
+                        ),
+                    "Expanded replacement"
+                );
+                Ok(())
+            })??;
+        }
     }
     Ok(())
 }

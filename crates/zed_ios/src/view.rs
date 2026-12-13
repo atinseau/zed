@@ -213,6 +213,9 @@ impl Workspace {
                 Form::ProjectFind(action) if action.replace_enabled => {
                     "Chercher et remplacer".into()
                 }
+                Form::ProjectFind(_) if !self.project_find.query.directory.is_empty() => {
+                    format!("Chercher dans {}", self.project_find.query.directory)
+                }
                 Form::ProjectFind(_) => "Recherche globale".into(),
                 Form::ProjectFilter => "Inclure ou exclure des chemins".into(),
                 Form::Find => "Chercher".into(),
@@ -905,6 +908,24 @@ impl Workspace {
                             w.step_directory(true, window, cx)
                         },
                     ))
+                    .on_action(cx.listener(
+                        |w, _: &entry_rename::NewSearchInDirectory, window, cx| {
+                            w.search_selected_directory(window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(|w, _: &entry_rename::Duplicate, window, cx| {
+                        w.inspect_entry(entry_rename::Intent::Duplicate, window, cx)
+                    }))
+                    .on_action(cx.listener(
+                        |w, _: &zed_actions::workspace::CopyPath, window, cx| {
+                            w.copy_project_path(true, false, window, cx)
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |w, _: &zed_actions::workspace::CopyRelativePath, window, cx| {
+                            w.copy_project_path(true, true, window, cx)
+                        },
+                    ))
                     .on_action(cx.listener(|w, _: &entry_rename::Copy, window, cx| {
                         w.inspect_entry(entry_rename::Intent::Copy, window, cx)
                     }))
@@ -1071,7 +1092,6 @@ impl Workspace {
                         |p| p == &path,
                     );
                     let dirty = self.tabs.iter().any(|t| t.dirty && t.path == path);
-                    let copy = path.clone();
                     let active = selected && self.tree_menu;
                     let origin = path.clone();
                     let moving = self.entry_history.cut().is_some_and(|s| s.path == path);
@@ -1125,6 +1145,7 @@ impl Workspace {
                     let mut line = div().child(controls);
                     if active {
                         let menu = row()
+                            .flex_wrap()
                             .pl_2()
                             .pr_1()
                             .bg(rgb(TITLE))
@@ -1143,17 +1164,28 @@ impl Workspace {
                                 .h(px(44.)),
                             )
                             .child(
-                                button(cx, "tree-path", "link", "", MUTED, move |w, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    w.tree_menu = false;
-                                    w.message("Chemin relatif copié", false, cx);
-                                })
-                                .size(px(44.)),
+                                button(
+                                    cx,
+                                    "tree-duplicate",
+                                    "file_multiple",
+                                    "Dupliquer",
+                                    TEXT,
+                                    |w, window, cx| {
+                                        w.inspect_entry(
+                                            entry_rename::Intent::Duplicate,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .h(px(44.)),
                             );
                         #[cfg(target_env = "sim")]
                         let menu = workspace_smoke::locate_rename(menu);
                         line = line.child(menu);
                         let cut = row()
+                            .flex_wrap()
+                            .justify_between()
                             .bg(rgb(TITLE))
                             .px_2()
                             .child(
@@ -1177,7 +1209,51 @@ impl Workspace {
                             );
                         #[cfg(target_env = "sim")]
                         let cut = workspace_smoke::locate_cut(cut);
-                        line = line.child(cut);
+                        let paths = row()
+                            .flex_wrap()
+                            .bg(rgb(TITLE))
+                            .px_2()
+                            .justify_between()
+                            .child(
+                                button(
+                                    cx,
+                                    "tree-path",
+                                    "link",
+                                    "Chemin relatif",
+                                    MUTED,
+                                    |w, window, cx| w.copy_project_path(true, true, window, cx),
+                                )
+                                .h(px(44.)),
+                            )
+                            .child(
+                                button(
+                                    cx,
+                                    "tree-full-path",
+                                    "",
+                                    if matches!(self.project, Some(Project::Server(_))) {
+                                        "Chemin SFTP"
+                                    } else {
+                                        "Absolu"
+                                    },
+                                    MUTED,
+                                    |w, window, cx| w.copy_project_path(true, false, window, cx),
+                                )
+                                .h(px(44.)),
+                            );
+                        let search = row().bg(rgb(TITLE)).px_2().child(
+                            button(
+                                cx,
+                                "tree-search",
+                                "magnifying_glass",
+                                "Chercher ici",
+                                TEXT,
+                                |w, window, cx| w.search_selected_directory(window, cx),
+                            )
+                            .h(px(44.)),
+                        );
+                        #[cfg(target_env = "sim")]
+                        let search = workspace_smoke::locate_directory_search(search);
+                        line = line.child(cut).child(paths).child(search);
                         if folder && !moving && self.entry_history.clipboard().is_some() {
                             line = line.child(
                                 row().bg(rgb(TITLE)).px_2().child(
@@ -3402,6 +3478,16 @@ impl Render for Workspace {
             .capture_action(cx.listener(|w, _: &editor::actions::Hover, window, cx| {
                 w.capture_navigation(Method::Hover, window, cx)
             }))
+            .on_action(
+                cx.listener(|w, _: &zed_actions::workspace::CopyPath, window, cx| {
+                    w.copy_project_path(false, false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |w, _: &zed_actions::workspace::CopyRelativePath, window, cx| {
+                    w.copy_project_path(false, true, window, cx)
+                },
+            ))
             .on_action(cx.listener(|w, action: &workspace::SaveAll, window, cx| {
                 if w.form.is_some() {
                     return;
@@ -3439,6 +3525,11 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(
+                |w, a: &zed_actions::search::NewSearchInDirectory, window, cx| {
+                    w.search_directory(a.directory.clone(), window, cx)
+                },
+            ))
             .on_action(
                 cx.listener(|workspace, action: &workspace::DeploySearch, window, cx| {
                     workspace.deploy_search(action.clone(), window, cx)

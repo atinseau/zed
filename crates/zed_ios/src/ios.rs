@@ -2705,6 +2705,43 @@ pub fn run() -> Result<()> {
                         entry_rename::SelectPrevDirectory,
                         Some("ProjectPanel"),
                     ),
+                    KeyBinding::new(
+                        "cmd-d",
+                        editor::actions::SelectNext {
+                            replace_newest: false,
+                        },
+                        Some("Editor && mode == full"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k cmd-d",
+                        editor::actions::SelectNext {
+                            replace_newest: true,
+                        },
+                        Some("Editor && mode == full"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k p",
+                        zed_actions::workspace::CopyPath,
+                        Some("Editor && mode == full"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-alt-shift-f",
+                        entry_rename::NewSearchInDirectory,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("cmd-d", entry_rename::Duplicate, Some("ProjectPanel")),
+                    KeyBinding::new(
+                        "cmd-alt-c",
+                        zed_actions::workspace::CopyPath,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new(
+                        "alt-cmd-shift-c",
+                        zed_actions::workspace::CopyRelativePath,
+                        Some("ProjectPanel"),
+                    ),
+                    KeyBinding::new("backspace", entry_rename::Trash, Some("ProjectPanel")),
+                    KeyBinding::new("delete", entry_rename::Trash, Some("ProjectPanel")),
                     KeyBinding::new("cmd-c", entry_rename::Copy, Some("ProjectPanel")),
                     KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
                     KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),

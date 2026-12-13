@@ -9,6 +9,8 @@ actions!(
     project_panel,
     [
         Rename,
+        Duplicate,
+        NewSearchInDirectory,
         Trash,
         Cut,
         Copy,
@@ -30,6 +32,7 @@ actions!(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intent {
     Rename,
+    Duplicate,
     Trash,
     Cut,
     Copy,
@@ -207,7 +210,7 @@ impl<'a> Change<'a> {
 }
 
 impl Workspace {
-    pub(super) fn tree_index(&self) -> Option<usize> {
+    fn selected_entry_index(&self) -> Option<usize> {
         let selected = self
             .tree_selection
             .as_deref()
@@ -215,7 +218,84 @@ impl Workspace {
         self.entries
             .iter()
             .position(|e| selected == Some(join(&self.directory, &e.name).as_str()))
+    }
+    pub(super) fn tree_index(&self) -> Option<usize> {
+        self.selected_entry_index()
             .or_else(|| (!self.entries.is_empty()).then_some(0))
+    }
+    pub(super) fn search_selected_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.form.is_some() || self.panel != Panel::Files {
+            return;
+        }
+        let Some(i) = self.selected_entry_index() else {
+            return;
+        };
+        let entry = &self.entries[i];
+        let directory = if entry.folder {
+            join(&self.directory, &entry.name)
+        } else {
+            self.directory.clone()
+        };
+        self.tree_menu = false;
+        window.dispatch_action(
+            Box::new(zed_actions::search::NewSearchInDirectory { directory }),
+            cx,
+        );
+    }
+    pub(super) fn copy_project_path(
+        &mut self,
+        tree: bool,
+        relative: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_some() {
+            return;
+        }
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let path = if tree && self.panel == Panel::Files {
+            let Some(i) = self.selected_entry_index() else {
+                return;
+            };
+            join(&self.directory, &self.entries[i].name)
+        } else if !tree && self.accepts_editor_commands(window, cx) {
+            self.tabs[self.active].path.clone()
+        } else {
+            return;
+        };
+        let (text, notice) = if relative {
+            (path, "Chemin relatif copié")
+        } else {
+            match project {
+                Project::Local(local) => {
+                    let full = storage::projects().join(&local.name).join(path);
+                    let Some(text) = full.to_str() else {
+                        return self.message("Chemin non UTF-8", true, cx);
+                    };
+                    (text.to_owned(), "Chemin absolu copié")
+                }
+                Project::Server(server) => {
+                    // A paired root is a virtual SFTP namespace. Never infer the Mac's host path.
+                    let Some(root) = server.canonical_root.get().filter(|r| r.starts_with('/'))
+                    else {
+                        return self.message("Racine SSH indisponible", true, cx);
+                    };
+                    (
+                        format!("{}/{path}", root.trim_end_matches('/')),
+                        "Chemin SFTP copié",
+                    )
+                }
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.tree_menu = false;
+        self.message(notice, false, cx);
     }
     pub(super) fn select_entry(
         &mut self,
@@ -358,7 +438,9 @@ impl Workspace {
         if let Err(e) = self.can_rename_entry() {
             return self.message(e.to_string(), true, cx);
         }
-        let Some(i) = self.tree_index() else { return };
+        let Some(i) = self.selected_entry_index() else {
+            return;
+        };
         let entry = &self.entries[i];
         let path = join(&self.directory, &entry.name);
         let folder = entry.folder;
@@ -393,6 +475,10 @@ impl Workspace {
             && tab.parent != source.parent
         {
             return self.message(storage::STALE_RENAME, true, cx);
+        }
+        if intent == Intent::Duplicate {
+            // Duplicate never reads or replaces either clipboard, even during a cut.
+            return self.transfer_into(source, true, self.directory.clone(), window, cx);
         }
         if intent == Intent::Trash {
             match storage::TrashItem::from_source(&source) {
@@ -488,9 +574,6 @@ impl Workspace {
         let Some((intent, source)) = self.entry_history.clipboard.clone() else {
             return;
         };
-        if let Err(e) = self.can_rename_entry() {
-            return self.message(e.to_string(), true, cx);
-        }
         let mut dir = self.directory.clone();
         if selected
             && let Some(path) = &self.tree_selection
@@ -501,6 +584,19 @@ impl Workspace {
                 .any(|e| e.folder && join(&dir, &e.name) == *path)
         {
             dir = path.clone();
+        }
+        self.transfer_into(source, intent == Intent::Copy, dir, window, cx)
+    }
+    fn transfer_into(
+        &mut self,
+        source: Arc<RenameSource>,
+        duplicate: bool,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.can_rename_entry() {
+            return self.message(e.to_string(), true, cx);
         }
         let prefix = if dir.is_empty() {
             String::new()
@@ -519,7 +615,7 @@ impl Workspace {
             })
             .collect();
         let target = EntryTarget {
-            duplicate: intent == Intent::Copy,
+            duplicate,
             path: join(&dir, leaf(&source.path)),
             expected: None,
             paste: Some(reserved),

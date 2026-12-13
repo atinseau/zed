@@ -16,6 +16,8 @@ pub struct Query {
     pub text: String,
     pub replacement: Option<String>,
     pub filters: String,
+    // Project panel scope is literal. Commas and glob syntax belong to filenames.
+    pub directory: String,
     pub regex: bool,
     pub case: bool,
     pub word: bool,
@@ -166,6 +168,14 @@ impl Plan {
     }
 
     fn accepts(&self, path: &str, folder: bool) -> bool {
+        let root = &self.query.directory;
+        if !root.is_empty() {
+            let below =
+                |p: &str, dir: &str| p.strip_prefix(dir).is_some_and(|s| s.starts_with('/'));
+            if !below(path, root) && !(folder && (path == root || below(root, path))) {
+                return false;
+            }
+        }
         if let Some(filter) = &self.agent_filter {
             return crate::agent_tools::permitted(path) && (folder || filter.matches(path));
         }
@@ -403,6 +413,26 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_is_a_literal_subtree() -> Result<()> {
+        let q = Query {
+            text: "needle".into(),
+            directory: "src/[a], !b".into(),
+            filters: "*.rs, !generated/".into(),
+            ..Default::default()
+        };
+        let plan = q.compile(Default::default())?;
+        assert!(plan.accepts("src", true));
+        assert!(plan.accepts("src/[a], !b", true));
+        assert!(plan.accepts("src/[a], !b/lib/main.rs", false));
+        assert!(!plan.accepts("src/[a], !b.md", false));
+        assert!(!plan.accepts("src/[a], !b/generated/main.rs", false));
+        assert!(!plan.accepts("src/[a], !b/lib/main.py", false));
+        assert!(!plan.accepts("src/[a], !b2", true));
+        assert!(!plan.accepts("src/a", true));
+        assert!(!plan.accepts("other/src/[a], !b/other.rs", false));
+        Ok(())
+    }
     #[test]
     fn unicode_ranges_and_filters() -> Result<()> {
         let text = "🦀 caféine\nCAFÉ et café\n";

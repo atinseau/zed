@@ -78,6 +78,40 @@ impl Drop for State {
 }
 
 impl Workspace {
+    pub(super) fn search_directory(
+        &mut self,
+        directory: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.project.is_none() || self.form.is_some() {
+            return;
+        }
+        if let Err(e) = storage::validate(&directory) {
+            return self.message(e.to_string(), true, cx);
+        }
+        self.reset_search_scope(directory);
+        self.panel = Panel::Search;
+        self.deploy_search(Default::default(), window, cx);
+    }
+    fn reset_search_scope(&mut self, directory: String) {
+        let state = &mut self.project_find;
+        state.cancel();
+        state.generation = state.generation.wrapping_add(1);
+        state.error.clear();
+        state.result = None;
+        state.sources.clear();
+        state.query.replacement = None;
+        state.query.filters.clear();
+        state.query.directory = directory;
+    }
+    pub(super) fn clear_search_directory(&mut self, cx: &mut Context<Self>) {
+        let query = &mut self.project_find.query;
+        query.directory.clear();
+        // Broadening a search must not implicitly broaden an active replacement preview.
+        query.replacement = None;
+        self.run_project_find(cx);
+    }
     pub(super) fn open_project_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.deploy_search(Default::default(), window, cx);
     }
@@ -90,6 +124,13 @@ impl Workspace {
     ) {
         if self.busy || self.project.is_none() || self.form.is_some() {
             return;
+        }
+        if !self.project_find.query.directory.is_empty()
+            && (self.panel != Panel::Search
+                || options.included_files.is_some()
+                || options.excluded_files.is_some())
+        {
+            self.reset_search_scope(String::new());
         }
         self.panel = Panel::Search;
         self.sidebar = true;

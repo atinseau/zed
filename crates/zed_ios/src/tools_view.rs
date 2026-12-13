@@ -1216,7 +1216,11 @@ impl Workspace {
                     MUTED,
                     |this, window, cx| this.toggle(Panel::Files, window, cx),
                 ))
-                .child(label("Recherche globale"))
+                .child(label(if query.directory.is_empty() {
+                    "Recherche globale"
+                } else {
+                    "Recherche ciblée"
+                }))
                 .child(button(
                     cx,
                     "search-refresh",
@@ -1342,6 +1346,35 @@ impl Workspace {
                 .size(px(44.))
                 .when(active, |element| element.bg(rgb(SELECT))),
             );
+        }
+        if !query.directory.is_empty() {
+            let scope = row()
+                .pl_3()
+                .pr_1()
+                .gap_1()
+                .child(icon("folder", BLUE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(rgb(BLUE))
+                        .child(query.directory.clone()),
+                )
+                .child(
+                    button(
+                        cx,
+                        "remove-search-directory",
+                        "close",
+                        "",
+                        MUTED,
+                        |w, _, cx| w.clear_search_directory(cx),
+                    )
+                    .size(px(44.)),
+                );
+            #[cfg(target_env = "sim")]
+            let scope = workspace_smoke::locate_directory_scope(scope);
+            list = list.child(scope);
         }
         list = list.child(options);
         if !query.text.is_empty() && !busy {

@@ -19,14 +19,14 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     ensure!(matches!(run(&path, save.clone())?, Reply::Saved));
     ensure!(run(&path, save).is_err());
     ensure!(
-        matches!(run(&path, Operation::Read)?, Reply::Document(text, opened) if text == source && opened == parent)
+        matches!(run(&path, Operation::Read)?, Reply::Document(text, opened, false) if text == source && opened == parent)
     );
     let copy = join(&directory, "copie.rs");
     ensure!(
         matches!(run(&copy, Operation::Copy(source.clone()))?, Reply::Created(created) if created == parent)
     );
     ensure!(
-        matches!(run(&copy, Operation::Read)?, Reply::Document(text, opened) if text == source && opened == parent)
+        matches!(run(&copy, Operation::Read)?, Reply::Document(text, opened, false) if text == source && opened == parent)
     );
     ensure!(
         matches!(run(&directory, Operation::List)?, Reply::Entries(entries) if entries.len() == 2)
@@ -42,7 +42,11 @@ fn with_local_project(name: &str, check: impl FnOnce() -> Result<()>) -> Result<
     result
 }
 
-pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
+pub(super) fn check(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
     for (_, name) in view::COMMANDS {
         if !name.is_empty() {
             view::editor_action(name, cx)?;
@@ -88,6 +92,21 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
     with_local_project(&name, || {
         ensure!(storage::new_project(&name).is_err());
         ensure!(storage::local_projects()?.contains(&name));
+        let path = storage::projects().join(&name).join("locked.txt");
+        std::fs::write(&path, "original")?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
+        let mut session = Session::read(name.clone(), "locked.txt".into(), Vec::new())?;
+        let (path, text) = session
+            .documents
+            .pop_front()
+            .context("missing read-only tab")?;
+        let tab = workspace.create_document(path, text, true, window, cx);
+        ensure!(tab.editor.read(cx).read_only(cx));
+        tab.editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "edit", window, cx);
+        });
+        ensure!(tab.contents(false, cx).is_err());
+        ensure!(tab.contents(true, cx)? == "original");
         round_trip(&Project::local(name.clone()), None)
     })?;
     ensure!(storage::decode(vec![0]).is_err());

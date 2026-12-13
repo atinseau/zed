@@ -116,10 +116,12 @@ impl Directory {
         Ok(file)
     }
 
-    fn read(&self, name: &CStr) -> Result<String> {
+    fn read(&self, name: &CStr) -> Result<(String, bool)> {
         let mut bytes = Vec::new();
-        self.document(name)?.take(MAX + 1).read_to_end(&mut bytes)?;
-        decode(bytes)
+        let file = self.document(name)?;
+        let read_only = file.metadata()?.mode() & 0o200 == 0;
+        file.take(MAX + 1).read_to_end(&mut bytes)?;
+        Ok((decode(bytes)?, read_only))
     }
 
     fn create(&self, name: &CStr) -> Result<File> {
@@ -177,8 +179,10 @@ impl Directory {
         staged: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if let Some(base) = base {
+            let (contents, read_only) = self.read(name)?;
+            ensure!(!read_only, super::READ_ONLY);
             ensure!(
-                self.read(name)? == base,
+                contents == base,
                 "Conflit de versions. Enregistrez une copie."
             );
         }
@@ -189,7 +193,7 @@ impl Directory {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             staged()?;
-            ensure!(self.read(&temporary)? == text, "Écriture incomplète");
+            ensure!(self.read(&temporary)?.0 == text, "Écriture incomplète");
             let Some(base) = base else {
                 const RENAME_EXCL: u32 = 4;
                 ensure!(
@@ -210,6 +214,7 @@ impl Directory {
             super::coordinator::replace(&self.0, name, || {
                 let current = self.document(name)?;
                 let metadata = current.metadata()?;
+                ensure!(metadata.mode() & 0o200 != 0, super::READ_ONLY);
                 let mut bytes = Vec::new();
                 current.take(MAX + 1).read_to_end(&mut bytes)?;
                 ensure!(
@@ -270,7 +275,10 @@ impl Directory {
             Operation::List => Ok(Reply::Entries(
                 directory.directory(leaf(path))?.list()?.finish(),
             )),
-            Operation::Read => Ok(Reply::Document(directory.read(&name)?, current)),
+            Operation::Read => {
+                let (text, read_only) = directory.read(&name)?;
+                Ok(Reply::Document(text, current, read_only))
+            }
             Operation::NewFile => {
                 directory.directory(".")?.list()?.require_space()?;
                 directory.create(&name)?;
@@ -409,6 +417,24 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     ensure!(saved.uid() == original.uid() && saved.gid() == original.gid());
     ensure!(saved.mode() & 0o777 == 0o640);
     ensure!(fs::read_to_string(&file)? == "edit");
+    let error = project
+        .publish(c"document", Some("edit"), "lost", || {
+            fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
+            Ok(())
+        })
+        .err()
+        .context("read-only document replaced")?;
+    ensure!(error.to_string() == super::READ_ONLY);
+    ensure!(
+        matches!(documents.perform(&session, "document", &Operation::Read)?,
+        Reply::Document(text, _, true) if text == "edit")
+    );
+    ensure!(
+        project
+            .publish(c"document", Some("edit"), "lost", || Ok(()))
+            .is_err()
+    );
+    ensure!(fs::read_to_string(&file)? == "edit" && file.metadata()?.permissions().readonly());
     let copy = root.join("project/copy");
     ensure!(
         project
@@ -446,7 +472,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     );
     let open = |path, operation| -> Result<DocumentParent> {
         match documents.perform(&session, path, &operation)? {
-            Reply::Document(_, parent) | Reply::Created(parent) => Ok(parent),
+            Reply::Document(_, parent, _) | Reply::Created(parent) => Ok(parent),
             _ => anyhow::bail!("missing document parent"),
         }
     };
@@ -529,7 +555,7 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     documents.perform(&reopened, "", &Operation::List)?;
     ensure!(reopened != snapshot);
     ensure!(
-        matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text, _) if text == "edit")
+        matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text, _, false) if text == "edit")
     );
     Ok(())
 }

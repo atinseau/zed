@@ -11,6 +11,7 @@ struct Files {
     remaining: Option<usize>,
     short_read_on: Option<usize>,
     source_opens: usize,
+    read_only: bool,
     staging_open: Option<StageOpen>,
     source_owner: Option<(u32, u32)>,
     staged_owner: Option<(u32, u32)>,
@@ -192,7 +193,10 @@ impl russh_sftp::server::Handler for Files {
             .ok_or(StatusCode::NoSuchFile)?;
         let mut attrs = FileAttributes::empty();
         let (owner, mode) = if path == "/project/source" {
-            (self.source_owner, 0o640)
+            (
+                self.source_owner,
+                if self.read_only { 0o444 } else { 0o640 },
+            )
         } else {
             (
                 self.staged_owner,
@@ -462,6 +466,30 @@ async fn check_save_access() -> Result<()> {
         base: "original".into(),
         text: "edited".into(),
     };
+    let files = Files {
+        interrupted: true,
+        read_only: true,
+        ..Files::with_source("original")
+    };
+    let staged = files.staged_path.clone();
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, files));
+    let session = SftpSession::new(client).await?;
+    ensure!(
+        matches!(transfer(&session, &remote, "source", &Operation::Read).await?,
+        Reply::Document(text, _, true) if text == "original")
+    );
+    let error = transfer(&session, &remote, "source", &save)
+        .await
+        .err()
+        .context("read-only save")?;
+    ensure!(error.to_string() == storage::READ_ONLY && staged.get().is_none());
+    transfer(&session, &remote, "copy", &Operation::Copy("edited".into())).await?;
+    ensure!(read(&session, "/project/copy").await? == "edited");
+    ensure!(read(&session, "/project/source").await? == "original");
+    session.close().await?;
+    task.abort();
+
     let owner = Some((501, 20));
     for (source_owner, staged_owner) in [
         (owner, Some((501, 80))),

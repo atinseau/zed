@@ -411,9 +411,11 @@ pub enum Operation {
         parent: DocumentParent,
     },
 }
+pub const READ_ONLY: &str = "Fichier en lecture seule. Utilisez Enregistrer sous…";
+
 pub enum Reply {
     Entries(Vec<Entry>),
-    Document(String, DocumentParent),
+    Document(String, DocumentParent, bool),
     Created(DocumentParent),
     Saved,
     Trust(String),

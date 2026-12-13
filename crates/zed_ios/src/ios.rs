@@ -105,7 +105,9 @@ impl Document {
     }
 
     fn contents(&self, copy: bool, cx: &App) -> Result<String> {
-        let text = self.editor.read(cx).text(cx);
+        let editor = self.editor.read(cx);
+        ensure!(copy || !editor.read_only(cx), storage::READ_ONLY);
+        let text = editor.text(cx);
         if self.unchanged(&text) {
             return Ok(self.base.clone());
         }
@@ -168,6 +170,7 @@ fn list_directory(project: &Project, path: &str, pin: Option<String>) -> Result<
 }
 
 struct PreparedText {
+    read_only: bool,
     parent: DocumentParent,
     base: String,
     line_endings: LineEndings,
@@ -177,11 +180,16 @@ struct PreparedText {
 
 impl PreparedText {
     fn new(base: String, parent: DocumentParent) -> Self {
+        Self::from_file(base, parent, false)
+    }
+
+    fn from_file(base: String, parent: DocumentParent, read_only: bool) -> Self {
         let mut text = base.clone();
         let buffer_ending = language::LineEnding::detect(&text);
         language::LineEnding::normalize(&mut text);
         Self {
             parent,
+            read_only,
             line_endings: LineEndings::detect(&base),
             base,
             normalized: language::Rope::from(text.as_str()),
@@ -229,9 +237,9 @@ impl Session {
             .take(MAX_RESTORED_TABS)
         {
             match storage::perform(&project, &path, &Operation::Read, None) {
-                Ok(Reply::Document(text, parent)) => {
+                Ok(Reply::Document(text, parent, read_only)) => {
                     prepare_document(&path, &Operation::Read);
-                    documents.push_back((path, PreparedText::new(text, parent)));
+                    documents.push_back((path, PreparedText::from_file(text, parent, read_only)));
                 }
                 _ => skipped.push(path),
             }
@@ -777,9 +785,12 @@ impl Workspace {
                         this.compact_panel = true;
                         this.remember(cx);
                     }
-                    Ok(Reply::Document(text, parent)) => {
-                        this.open_file(path, text, parent, window, cx)
-                    }
+                    Ok(Reply::Document(text, parent, read_only)) => this.open_file(
+                        path,
+                        PreparedText::from_file(text, parent, read_only),
+                        window,
+                        cx,
+                    ),
                     Ok(Reply::Created(parent)) => {
                         let warning = match listing {
                             Some(Ok(entries)) => {
@@ -846,7 +857,7 @@ impl Workspace {
             } else {
                 String::new()
             };
-            self.open_file(path, text, parent, window, cx);
+            self.open_file(path, PreparedText::new(text, parent), window, cx);
         }
         if new_entry && full {
             self.message(
@@ -910,6 +921,9 @@ impl Workspace {
         if !self.busy && !self.error {
             self.notice.clear();
         }
+        if self.tabs[index].editor.read(cx).read_only(cx) && self.notice.is_empty() {
+            self.message(storage::READ_ONLY, false, cx);
+        }
         self.remember(cx);
         cx.notify();
     }
@@ -972,14 +986,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(path, text, DocumentParent::Untracked, window, cx);
+        self.open_file(
+            path,
+            PreparedText::new(text, DocumentParent::Untracked),
+            window,
+            cx,
+        );
     }
 
     fn open_file(
         &mut self,
         path: String,
-        text: String,
-        parent: DocumentParent,
+        text: PreparedText,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -988,8 +1006,7 @@ impl Workspace {
             return;
         }
         self.skipped.retain(|skipped| skipped != &path);
-        let document =
-            self.create_document(path, PreparedText::new(text, parent), false, window, cx);
+        let document = self.create_document(path, text, false, window, cx);
         self.tabs.push(document);
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -1025,6 +1042,9 @@ impl Workspace {
         };
         let buffer = cx.new(|cx| {
             let mut buffer = Buffer::local_normalized(text.normalized, text.buffer_ending, cx);
+            if text.read_only {
+                buffer.set_capability(language::Capability::Read, cx);
+            }
             if let Some(language) = language.clone() {
                 buffer.set_language_async(Some(language), cx);
             }
@@ -1387,7 +1407,7 @@ pub fn run() -> Result<()> {
                     }
                     #[cfg(target_env = "sim")]
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {
-                        if let Err(error) = smoke::check(window, cx)
+                        if let Err(error) = smoke::check(this, window, cx)
                             .and_then(|()| workspace_smoke::check(window, cx))
                             .and_then(|()| workspace_smoke::start_touch_test(this, window, cx))
                         {

@@ -151,9 +151,11 @@ struct FileAccess {
 impl FileAccess {
     fn from_attributes(attributes: &FileAttributes) -> Result<Self> {
         ensure!(attributes.is_regular(), ACCESS_ERROR);
+        let mode = attributes.permissions.context(ACCESS_ERROR)? & 0o777;
+        ensure!(mode & 0o200 != 0, storage::READ_ONLY);
         Ok(Self {
             owner: attributes.uid.zip(attributes.gid).context(ACCESS_ERROR)?,
-            mode: attributes.permissions.context(ACCESS_ERROR)? & 0o777,
+            mode,
         })
     }
 
@@ -601,7 +603,11 @@ async fn transfer(
         Operation::List | Operation::NewFile | Operation::NewFolder => {
             bail!("Opération de dossier non valide")
         }
-        Operation::Read => Ok(Reply::Document(read(session, &path).await?, parent)),
+        Operation::Read => {
+            let (text, attributes) = read_with_attributes(session, &path).await?;
+            let read_only = attributes.permissions.context(ACCESS_ERROR)? & 0o200 == 0;
+            Ok(Reply::Document(text, parent, read_only))
+        }
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let original = if let Operation::Save { base, .. } = operation {
                 let (contents, attributes) = read_with_attributes(session, &path).await?;

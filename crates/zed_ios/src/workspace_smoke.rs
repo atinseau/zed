@@ -3216,65 +3216,17 @@ async fn semantic_navigation(
             Reply::Created(_)
         ));
     }
-    view.update_in(cx, |w, window, cx| w.choose(main.into(), false, window, cx))?;
-    wait_for_storage(view, cx).await?;
-    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
-        let editor = w.tabs.first().context("Python tab")?.editor.clone();
-        ensure!(
-            w.navigation_server() == Some("basedpyright"),
-            "No LSP {}",
-            w.notice
-        );
-        editor.update(cx, |editor, cx| {
-            let end = editor.text(cx).encode_utf16().count();
-            editor.set_selected_text_range(end..end, window, cx);
-            editor.replace_text_in_range(None, draft, window, cx);
-            editor.set_selected_text_range(offset..offset, window, cx);
-        });
-        window.request_virtual_keyboard();
-        Ok((editor, EditorCommands::for_window(window).context("UIKit")?))
-    })??;
-    wait_responder(&commands, editor.entity_id(), true, cx).await?;
-    commands.send(Command::Definition)?;
-    for _ in 0..2100 {
-        if view.read_with(cx, |w, _| {
-            !w.busy && w.symbols.as_ref().is_none_or(|s| !s.pending)
-        })? {
-            break;
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(10))
-            .await;
-    }
-    view.update_in(cx, |w, window, cx| -> Result<()> {
-        let tab = w.tabs.get(w.active).context("Definition")?;
-        ensure!(
-            tab.path == "pricing.py" && w.tabs.len() == 2,
-            "Definition {} {} {:?}",
-            tab.path,
-            w.notice,
-            w.symbols.as_ref().map(|s| (&s.message, s.rows.len()))
-        );
-        let pos = tab
-            .editor
-            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
-            .context("Definition cursor")?
-            .range;
-        let target = "# Prix TTC\ndef ".encode_utf16().count();
-        ensure!(pos == (target..target), "Definition cursor {pos:?}");
-        w.navigate_history(true, window, cx);
-        ensure!(w.tabs[w.active].path == main && w.tabs[w.active].dirty);
-        let back = editor
-            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
-            .context("History cursor")?
-            .range;
-        ensure!(back == (offset..offset), "LSP back {back:?}");
-        window.request_virtual_keyboard();
-        Ok(())
-    })??;
-    wait_responder(&commands, editor.entity_id(), true, cx).await?;
-    commands.send(Command::References)?;
-    wait_symbols(view, cx, "").await?;
+    let (editor, commands) = check_definition(
+        view,
+        cx,
+        "basedpyright",
+        main,
+        draft,
+        offset,
+        "pricing.py",
+        "# Prix TTC\ndef ",
+    )
+    .await?;
     view.read_with(cx, |w, _| -> Result<()> {
         let state = w.symbols.as_ref().context("LSP references")?;
         ensure!(
@@ -3546,8 +3498,207 @@ async fn semantic_navigation(
     );
     eprintln!("ZED_IOS_SAVE_ALL_SSH_OK UIKit · 3 files · CRLF · homonym unchanged");
     typescript_navigation(view, cx).await?;
+    rust_navigation(view, cx).await?;
     eprintln!(
         "ZED_IOS_LSP_OK basedpyright · UIKit F12 · back · references · homonym · UTF-16 · CRLF · draft unchanged"
+    );
+    Ok(())
+}
+
+async fn check_definition(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+    server: &str,
+    main: &str,
+    draft: &str,
+    offset: usize,
+    module: &str,
+    prefix: &str,
+) -> Result<(Entity<Editor>, EditorCommands)> {
+    view.update_in(cx, |w, window, cx| w.choose(main.into(), false, window, cx))?;
+    wait_for_storage(view, cx).await?;
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let editor = w.tabs.first().context("LSP tab")?.editor.clone();
+        ensure!(w.navigation_server() == Some(server), "No LSP {}", w.notice);
+        editor.update(cx, |editor, cx| {
+            let end = editor.text(cx).encode_utf16().count();
+            editor.set_selected_text_range(end..end, window, cx);
+            editor.replace_text_in_range(None, draft, window, cx);
+            editor.set_selected_text_range(offset..offset, window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok((editor, EditorCommands::for_window(window).context("UIKit")?))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    let text = editor.read_with(cx, |e, cx| e.text(cx));
+    ensure!(
+        text.ends_with(draft),
+        "Indentation changed before F12 {server} {text:?}"
+    );
+    commands.send(Command::Definition)?;
+    for _ in 0..2100 {
+        if view.read_with(cx, |w, _| {
+            !w.busy && w.symbols.as_ref().is_none_or(|s| !s.pending)
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let tab = w.tabs.get(w.active).context("Definition")?;
+        ensure!(
+            tab.path == module && w.tabs.len() == 2,
+            "Definition {} {} {:?}",
+            tab.path,
+            w.notice,
+            w.symbols.as_ref().map(|s| (&s.message, s.rows.len()))
+        );
+        let pos = tab
+            .editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Definition cursor")?
+            .range;
+        let target = prefix.encode_utf16().count();
+        ensure!(pos == (target..target), "Definition cursor {pos:?}");
+        w.navigate_history(true, window, cx);
+        ensure!(w.tabs[w.active].path == main && w.tabs[w.active].dirty);
+        let back = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("History cursor")?
+            .range;
+        ensure!(back == (offset..offset), "LSP back {back:?}");
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::References)?;
+    wait_symbols(view, cx, "").await?;
+    Ok((editor, commands))
+}
+
+async fn rust_navigation(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let pair = storage::paired().context("Mac Rust")?;
+    let project = Project::Server(pair.server);
+    let main = "boutique/lib.rs";
+    let module = "boutique/prix.rs";
+    let source = "mod prix;\r\nfn total() -> i32 { 0 }\r\n";
+    let definition = "/// Prix TTC\r\npub fn total(q: i32) -> i32 { q * 15 }\r\n";
+    let draft = "pub fn panier() -> i32 {\n    let _ = \"🍎\"; prix::total(3) + total()\n}\n";
+    for (path, operation) in [
+        ("boutique", Operation::NewFolder),
+        (main, Operation::Copy(source.into())),
+        (module, Operation::Copy(definition.into())),
+    ] {
+        let project = project.clone();
+        let pin = pair.pin.clone();
+        let reply = cx
+            .background_executor()
+            .spawn(async move { storage::perform(&project, path, &operation, Some(pin)) })
+            .await?;
+        ensure!(matches!(reply, Reply::Created(_)), "Create {path}");
+    }
+    let before = source.replace("\r\n", "\n") + draft;
+    let (prefix, _) = before.split_once("total(3)").context("Rust call")?;
+    let offset = prefix.encode_utf16().count() + 2;
+    let (editor, commands) = check_definition(
+        view,
+        cx,
+        "rust-analyzer",
+        main,
+        draft,
+        offset,
+        module,
+        "/// Prix TTC\npub fn ",
+    )
+    .await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.symbols.as_ref().context("Rust references")?;
+        ensure!(
+            state.rows.len() == 2
+                && state
+                    .rows
+                    .iter()
+                    .any(|r| r.path.as_ref() == main && r.line == 4)
+                && state
+                    .rows
+                    .iter()
+                    .any(|r| r.path.as_ref() == module && r.line == 2),
+            "Rust references {} {}",
+            state.message,
+            state.rows.len()
+        );
+        w.dismiss(window, cx);
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Rename)?;
+    wait_rename(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Rust rename")?;
+        ensure!(
+            state.old == "total",
+            "Rust symbol {} {}",
+            state.old,
+            state.error
+        );
+        w.input
+            .update(cx, |field, cx| field.set_text("montant", window, cx));
+        w.apply(window, cx)
+    })??;
+    wait_rename(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        let state = w.rename.as_ref().context("Rust preview")?;
+        let preview = state
+            .preview
+            .as_ref()
+            .with_context(|| format!("Rust {}", state.error))?;
+        ensure!(preview.files.len() == 2 && preview.files.values().all(|hits| hits.len() == 1));
+        ensure!(editor.read(cx).text(cx) == before);
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_RUST_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_RUST_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| w.apply(window, cx))??;
+    wait_rename(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.form.is_none() && w.tabs.len() == 2,
+            "Rust apply {}",
+            w.notice
+        );
+        ensure!(editor.read(cx).text(cx) == before.replace("prix::total", "prix::montant"));
+        let tab = w
+            .tabs
+            .iter()
+            .find(|t| t.path == module)
+            .context("Rust module")?;
+        ensure!(
+            tab.editor.read(cx).text(cx)
+                == definition.replace("\r\n", "\n").replace("total", "montant")
+        );
+        ensure!(w.tabs.iter().all(|t| t.dirty));
+        for index in (0..2).rev() {
+            w.close(index, window, cx);
+            if matches!(w.form, Some(Form::Close(..))) {
+                w.discard(window, cx);
+            }
+        }
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    eprintln!(
+        "ZED_IOS_RUST_OK rust-analyzer · F12 · references · F2 · 2 modules · homonym · UTF-16 · CRLF"
     );
     Ok(())
 }

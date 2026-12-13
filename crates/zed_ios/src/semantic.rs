@@ -140,6 +140,7 @@ impl Lookup {
 fn server_name(path: &str) -> Option<&'static str> {
     match languages::name(path) {
         "TypeScript" | "JavaScript" | "TSX" => Some("vtsls"),
+        "Rust" => Some("rust-analyzer"),
         "Python" if !path.ends_with(".mpy") => Some("basedpyright"),
         _ => None,
     }
@@ -188,7 +189,7 @@ impl Workspace {
         }
         let Some(name) = self.navigation_server() else {
             self.message(
-                "Ouvrez un fichier Python, JavaScript ou TypeScript sur Ce Mac",
+                "Ouvrez un fichier Rust, Python, JavaScript ou TypeScript sur Ce Mac",
                 false,
                 cx,
             );

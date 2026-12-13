@@ -1118,6 +1118,8 @@ impl Workspace {
             };
             if report.partial {
                 panel = panel.child(note("Résultats partiels · Périmètre du projet", ORANGE))
+            } else if report.server == "rust-analyzer" {
+                panel = panel.child(note("Modules locaux uniquement", MUTED))
             }
             if lookup.method == Method::Hover {
                 return panel.child(note(report.server.clone(), BLUE)).child(
@@ -1318,6 +1320,12 @@ impl Workspace {
             ),
             MUTED,
         ));
+        if self.navigation_server() == Some("rust-analyzer") {
+            list = list.child(note(
+                "rust-analyzer · Modules locaux uniquement. Vérifiez les usages dans les autres crates.",
+                ORANGE,
+            ));
+        }
         let mut index = 0usize;
         for (path, hits) in &preview.files {
             list = list.child(

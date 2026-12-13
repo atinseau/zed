@@ -54,8 +54,25 @@ pub fn load(file: &str, cx: &gpui::App) -> Result<Option<Arc<Language>>> {
 }
 
 pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
+    macro_rules! query {
+        ($directory:literal, $name:literal) => {
+            Some(
+                include_str!(concat!(
+                    "../../grammars/src/",
+                    $directory,
+                    "/",
+                    $name,
+                    ".scm"
+                ))
+                .into(),
+            )
+        };
+    }
     macro_rules! grammar {
-        ($directory:literal,$grammar:expr) => {{
+        ($directory:literal, $grammar:expr) => {
+            grammar!($directory, $grammar, query!($directory, "indents"))
+        };
+        ($directory:literal, $grammar:expr, $indents:expr) => {{
             static LANGUAGE: std::sync::LazyLock<Result<Arc<Language>>> =
                 std::sync::LazyLock::new(|| {
                     let config = toml::from_str(include_str!(concat!(
@@ -65,38 +82,12 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
                     )))?;
                     Language::new(config, Some($grammar.into()))
                         .with_queries(LanguageQueries {
-                            outline: Some(
-                                include_str!(concat!(
-                                    "../../grammars/src/",
-                                    $directory,
-                                    "/outline.scm"
-                                ))
-                                .into(),
-                            ),
-                            highlights: Some(
-                                include_str!(concat!(
-                                    "../../grammars/src/",
-                                    $directory,
-                                    "/highlights.scm"
-                                ))
-                                .into(),
-                            ),
-                            brackets: Some(
-                                include_str!(concat!(
-                                    "../../grammars/src/",
-                                    $directory,
-                                    "/brackets.scm"
-                                ))
-                                .into(),
-                            ),
-                            overrides: Some(
-                                include_str!(concat!(
-                                    "../../grammars/src/",
-                                    $directory,
-                                    "/overrides.scm"
-                                ))
-                                .into(),
-                            ),
+                            outline: query!($directory, "outline"),
+                            highlights: query!($directory, "highlights"),
+                            brackets: query!($directory, "brackets"),
+                            overrides: query!($directory, "overrides"),
+                            text_objects: query!($directory, "textobjects"),
+                            indents: $indents,
                             ..Default::default()
                         })
                         .map(Arc::new)
@@ -117,7 +108,7 @@ pub fn prepare(file: &str) -> Result<Option<Arc<Language>>> {
         "C" => grammar!("c", tree_sitter_c::LANGUAGE),
         "JSON" => grammar!("json", tree_sitter_json::LANGUAGE),
         "CSS" => grammar!("css", tree_sitter_css::LANGUAGE),
-        "YAML" => grammar!("yaml", tree_sitter_yaml::LANGUAGE),
+        "YAML" => grammar!("yaml", tree_sitter_yaml::LANGUAGE, None),
         _ => return Ok(None),
     };
     Ok(Some(language))

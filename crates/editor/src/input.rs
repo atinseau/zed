@@ -69,6 +69,22 @@ impl Editor {
         self.handle_input(text, window, cx);
     }
 
+    fn handle_composition_input(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A composed bracket must replace the mark, even when auto-surround is enabled.
+        let use_autoclose = self.use_autoclose;
+        let use_auto_surround = self.use_auto_surround;
+        self.set_use_autoclose(false);
+        self.set_use_auto_surround(false);
+        self.handle_input(text, window, cx);
+        self.set_use_autoclose(use_autoclose);
+        self.set_use_auto_surround(use_auto_surround);
+    }
+
     pub fn handle_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text: Arc<str> = text.into();
 
@@ -3219,11 +3235,12 @@ impl EntityInputHandler for Editor {
 
         #[cfg(any(target_os = "ios", test))]
         if self.uses_ios_text_input()
-            && let Some(range) = range_utf16
+            && let Some(range) = &range_utf16
+            && self.marked_text_range(window, cx).as_ref() != Some(range)
         {
-            // Both deleteBackward and replaceRange supply absolute document offsets,
-            // including during composition and for insertions at an empty range.
-            self.replace_ios_text_in_range(range, text, window, cx);
+            // Only a replacement of the entire primary mark commits all marks.
+            // Other UIKit ranges are absolute, even during composition.
+            self.replace_ios_text_in_range(range.clone(), text, window, cx);
             return;
         }
 
@@ -3296,6 +3313,11 @@ impl EntityInputHandler for Editor {
             #[cfg(any(target_os = "ios", test))]
             if this.uses_ios_text_input() {
                 this.unfold_ios_selections(cx);
+                if should_backspace {
+                    // Deleting adjacent marks first would merge their carets.
+                    this.handle_composition_input(text, window, cx);
+                    return;
+                }
             }
             if should_backspace {
                 this.backspace(&Default::default(), window, cx);
@@ -3421,14 +3443,7 @@ impl EntityInputHandler for Editor {
                 );
             }
 
-            // Disable auto-closing when composing text (i.e. typing a `"` on a Brazilian keyboard)
-            let use_autoclose = this.use_autoclose;
-            let use_auto_surround = this.use_auto_surround;
-            this.set_use_autoclose(false);
-            this.set_use_auto_surround(false);
-            this.handle_input(text, window, cx);
-            this.set_use_autoclose(use_autoclose);
-            this.set_use_auto_surround(use_auto_surround);
+            this.handle_composition_input(text, window, cx);
 
             if let Some(new_selected_range) = new_selected_range_utf16 {
                 let snapshot = this.buffer.read(cx).read(cx);

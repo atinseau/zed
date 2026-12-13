@@ -39,6 +39,46 @@ for (const [source, expected] of [
     })
 }
 
+test("close only the enclosing literal element at a matching end tag prefix", () => {
+    for (const [source, expected] of [
+        ["<textarea>hello</tex|", "<textarea>hello</textarea>|"],
+        ["<title>Page</ti|", "<title>Page</title>|"],
+        ["<TITLE>🦀<br/>\n   </tI|>", "<TITLE>🦀<br/>\n   </TITLE|>"],
+        ["<textarea>\n    </te|x  >", "<textarea>\n    </textarea|  >"],
+        ["<template><title>Page</|", "<template><title>Page</title>|"],
+        ["<title>Page</ti|tle>", "<title>Page</title|>"],
+        ["<script>if (a < b) f()</sc|", "<script>if (a < b) f()</script>|"],
+        ["<style>form\n:disabled{opacity:.5}</st|yle", "<style>form\n:disabled{opacity:.5}</style>|"],
+        ["<iframe><div></|", "<iframe><div></iframe>|"],
+    ]) {
+        const text = source.replace("|", "")
+        for (const op of ["auto", "complete"]) {
+            const {items} = request(op, text, source.indexOf("|"))
+            assert.equal(items.length, 1, source)
+            const [{start, end, insert, caret}] = items
+            assert.equal(text.slice(0, start) + insert + text.slice(end), expected.replace("|", ""), source)
+            assert.equal(start + caret, expected.indexOf("|"), source)
+        }
+    }
+})
+
+test("keep unrelated literal markup masked during completion", () => {
+    for (const source of [
+        "<title>Page <di|",
+        "<section><textarea>hello</sec|",
+        "<title>Page</ti|me>",
+        "<textarea>hello</te| xtarea>",
+        "<title>Page</ti| more</title>",
+        "<title>Page</ti|</title>",
+        "<plaintext>hello</pl|",
+        "<script><!--<script>hello</scr|",
+    ]) {
+        for (const op of ["auto", "complete"]) {
+            assert.deepEqual(request(op, source.replace("|", ""), source.indexOf("|")).items, [], source)
+        }
+    }
+})
+
 test("skip both automatic closing edits when the opening tag already has a match", () => {
     for (const source of [
         "<section>|</section>",

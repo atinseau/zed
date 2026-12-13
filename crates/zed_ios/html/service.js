@@ -150,11 +150,36 @@ const literalTags = new Set([
 // such as a removed descendant combinator in a CSS selector.
 const protectedTags = new Set(["pre", ...literalTags])
 
+// Until the delimiter is typed, parse5 treats a partial closing tag as
+// literal text. Complete it directly so indentation remains part of the body.
+function literalClosingTag(text, cursor, tag, {startTag, endTag}) {
+    if (tag === "plaintext") return
+    const opening = text.lastIndexOf("<", cursor - 1)
+    if (opening < startTag.endOffset || text[opening + 1] !== "/" || cursor < opening + 2) return
+    if (endTag && opening !== endTag.startOffset) return
+    const name = text.slice(opening + 2).match(/^[a-zA-Z]*/)[0]
+    const end = opening + 2 + name.length
+    if (cursor > end || !tag.startsWith(name.toLowerCase())) return
+    const next = afterWhitespace(text, end)
+    if (next && next !== ">" && next !== "<") return
+
+    // Inside double-escaped script data even a complete </script> can be text.
+    if (tag === "script" && !endTag) {
+        const body = text.slice(startTag.endOffset, opening)
+        if (body.includes("<!--")) {
+            const probe = parseFragment("<script>" + body + "</script>", {sourceCodeLocationInfo: true})
+            if (!probe.childNodes[0].sourceCodeLocation.endTag) return
+        }
+    }
+    const label = "/" + text.slice(startTag.startOffset + 1, startTag.startOffset + 1 + tag.length)
+    return completion(label, opening + 1, end, next === ">" ? label : label + ">")
+}
+
 // Literal tags can also close an ancestor or hide later markup from the
 // language service. Mask them before its parse, keeping UTF-16 offsets intact.
-function maskLiteralContent(text, onParseError) {
+function maskLiteralContent(text, {cursor, onParseError}) {
     const nodes = [parseFragment(text, {sourceCodeLocationInfo: true, onParseError})]
-    let masked
+    let masked, closing
     while (nodes.length) {
         const node = nodes.pop()
         const tag = node.tagName
@@ -162,6 +187,9 @@ function maskLiteralContent(text, onParseError) {
             const location = node.sourceCodeLocation
             const start = location.startTag.endOffset
             const end = location.endTag?.startOffset ?? text.length
+            if (cursor >= start && cursor <= (location.endTag?.endOffset ?? end)) {
+                closing = literalClosingTag(text, cursor, tag, location)
+            }
             if (text.slice(start, end).includes("<")) {
                 masked ??= text.split("")
                 for (let index = start; index < end; index++) {
@@ -172,7 +200,7 @@ function maskLiteralContent(text, onParseError) {
             for (const child of node.content?.childNodes ?? node.childNodes ?? []) nodes.push(child)
         }
     }
-    return masked ? masked.join("") : text
+    return {masked: masked ? masked.join("") : text, closing}
 }
 
 // Compare tokens before tree construction can merge or discard tags. For
@@ -268,12 +296,15 @@ function run({op,text,cursor}){
         const line = doc.positionAt(offset).line + 1
         issues.push({start:offset,end:offset,code,label:"L"+line+" · "+label})
     }
-    const masked = maskLiteralContent(text, op === "check" ? error => {
-        report(error.startOffset, diagnostic(error.code), error.code)
-    } : undefined)
+    const {masked, closing} = maskLiteralContent(text, op === "check" ? {
+        onParseError(error) {
+            report(error.startOffset, diagnostic(error.code), error.code)
+        },
+    } : {cursor})
     if (masked !== text && !withinStructureBudget(masked)) {
         return {error: "Document trop complexe à analyser"}
     }
+    if (closing) return {items: [closing]}
     const markup = masked === text ? doc : TextDocument.create(doc.uri, doc.languageId, doc.version, masked)
     const html = service.parseHTMLDocument(markup)
     if(op==="check"){

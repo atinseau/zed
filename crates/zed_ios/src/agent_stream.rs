@@ -1,6 +1,11 @@
 //! Incremental OpenAI-compatible Chat Completions decoding.
 //! Keep transport EOF distinct from a successful model stop and the SSE terminator.
 use crate::agent_review::MAX_BYTES;
+use crate::agent_tools::{Call, Fragments};
+pub struct Answer {
+    pub text: String,
+    pub call: Option<Call>,
+}
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
@@ -15,6 +20,8 @@ pub struct Stream {
     received: usize,
     after_cr: bool,
     stopped: bool,
+    tool_end: bool,
+    fragments: Fragments,
     pub done: bool,
 }
 
@@ -31,7 +38,7 @@ fn check_choice(choice: &Value) -> Result<()> {
     );
     if !choice["finish_reason"].is_null() {
         ensure!(
-            choice["finish_reason"] == "stop",
+            (choice["finish_reason"] == "stop" || choice["finish_reason"] == "tool_calls"),
             "Réponse interrompue ou format non pris en charge"
         );
     }
@@ -40,10 +47,7 @@ fn check_choice(choice: &Value) -> Result<()> {
 
 fn text_content(message: &Value) -> Result<Option<&str>> {
     ensure!(
-        message.is_object()
-            && message["tool_calls"].is_null()
-            && message["function_call"].is_null()
-            && message["refusal"].is_null(),
+        message.is_object() && message["function_call"].is_null() && message["refusal"].is_null(),
         "Réponse non textuelle"
     );
     if message["content"].is_null() {
@@ -63,7 +67,7 @@ fn validate(text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn complete(bytes: &[u8]) -> Result<String> {
+pub fn complete(bytes: &[u8]) -> Result<Answer> {
     ensure!(
         bytes.len() <= MAX_EVENT,
         "Réponse de l’agent trop volumineuse"
@@ -77,10 +81,22 @@ pub fn complete(bytes: &[u8]) -> Result<String> {
     );
     let choice = &value["choices"][0];
     check_choice(choice)?;
-    ensure!(choice["finish_reason"] == "stop", "Réponse incomplète");
-    let answer = text_content(&choice["message"])?.context("Réponse IA sans texte")?;
-    validate(answer)?;
-    Ok(answer.to_owned())
+    ensure!(!choice["finish_reason"].is_null(), "Réponse incomplète");
+    let message = &choice["message"];
+    let mut fragments = Fragments::default();
+    if !message["tool_calls"].is_null() {
+        fragments.push(&message["tool_calls"], false)?;
+    }
+    let call = fragments.finish(choice["finish_reason"] == "tool_calls")?;
+    let answer = text_content(message)?.unwrap_or_default();
+    if call.is_none() {
+        validate(answer)?;
+    }
+    ensure!(answer.len() <= MAX_BYTES, "Réponse trop longue");
+    Ok(Answer {
+        text: answer.to_owned(),
+        call,
+    })
 }
 
 impl Stream {
@@ -165,14 +181,25 @@ impl Stream {
             );
             self.text.push_str(part);
         }
-        self.stopped = choice["finish_reason"] == "stop";
+        let tools = &choice["delta"]["tool_calls"];
+        if !tools.is_null() {
+            self.fragments.push(tools, true)?;
+        }
+        self.tool_end = choice["finish_reason"] == "tool_calls";
+        self.stopped = self.tool_end || choice["finish_reason"] == "stop";
         Ok(())
     }
 
-    pub fn finish(self) -> Result<String> {
+    pub fn finish(self) -> Result<Answer> {
         ensure!(self.done, "Flux interrompu avant confirmation");
-        validate(&self.text)?;
-        Ok(self.text)
+        let call = self.fragments.finish(self.tool_end)?;
+        if call.is_none() {
+            validate(&self.text)?;
+        }
+        Ok(Answer {
+            text: self.text,
+            call,
+        })
     }
 }
 
@@ -195,7 +222,7 @@ mod tests {
                 for chunk in bytes.as_bytes().chunks(size) {
                     visible.push_str(stream.push(chunk)?);
                 }
-                assert_eq!(stream.finish()?, visible);
+                assert_eq!(stream.finish()?.text, visible);
                 assert_eq!(visible, "🦀 café🦀 café");
             }
         }
@@ -208,7 +235,7 @@ mod tests {
         assert!(!stream.done);
         stream
             .push(b"data: {\"choices\":[],\"usage\":{\"total_tokens\":10}}\n\ndata: [DONE]\n\n")?;
-        assert_eq!(stream.finish()?, "hey");
+        assert_eq!(stream.finish()?.text, "hey");
         Ok(())
     }
     #[test]
@@ -247,13 +274,70 @@ mod tests {
         let big = PART.replace("🦀 café", &"t".repeat(MAX_BYTES + 1));
         assert!(Stream::default().push(big.as_bytes()).is_err());
         assert_eq!(
-            complete(br#"{"choices":[{"finish_reason":"stop","message":{"content":"yes"}}]}"#)?,
+            complete(br#"{"choices":[{"finish_reason":"stop","message":{"content":"yes"}}]}"#)?
+                .text,
             "yes"
         );
         assert!(
             complete(br#"{"choices":[{"finish_reason":"length","message":{"content":"no"}}]}"#)
                 .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn fragmented_tool_call() -> Result<()> {
+        let mut wire = String::new();
+        for piece in [
+            json!({"index":0,"type":"function","id":"call_1","function":{"name":"read_","arguments":""}}),
+            json!({"index":0,"function":{"name":"file","arguments":"{\"path\":\""}}),
+            json!({"index":0,"function":{"arguments":"été.rs\"}"}}),
+        ] {
+            wire.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[piece]}}]})
+            ));
+        }
+        wire.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+        let mut stream = Stream::default();
+        for b in wire.bytes() {
+            assert!(stream.push(&[b])?.is_empty());
+        }
+        let call = stream.finish()?.call.unwrap();
+        assert_eq!(call.query.path(), "été.rs");
+        assert_eq!(
+            call.assistant("")["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        for bad in [
+            wire.replace("read_", "edit_"),
+            wire.replace("tool_calls\"}]", "stop\"}]"),
+            wire.replace("[DONE]", ""),
+            wire.replace("\"index\":0", "\"index\":1"),
+        ] {
+            let mut s = Stream::default();
+            assert!(s.push(bad.as_bytes()).is_err() || s.finish().is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn validate_complete_call() -> Result<()> {
+        let entry = json!({"id":"one","type":"function","function":{"name":"list_directory","arguments":"{\"path\":\".\"}"}});
+        let answer = |entries: Value, reason: &str| {
+            complete(json!({"choices":[{"finish_reason":reason,"message":{"tool_calls":entries,"content":null}}]}).to_string().as_bytes())
+        };
+        assert_eq!(
+            answer(json!([entry]), "tool_calls")?.call.unwrap().id,
+            "one"
+        );
+        assert!(answer(json!([entry, entry]), "tool_calls").is_err());
+        assert!(answer(json!([entry]), "stop").is_err());
+        assert!(answer(json!([]), "tool_calls").is_err());
         Ok(())
     }
 }

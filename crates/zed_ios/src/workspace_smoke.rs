@@ -1695,6 +1695,7 @@ async fn save_and_close_on_disk(
         thread_buttons(&view, &directory, cx).await?;
         if let Ok(port) = std::env::var("ZED_DUO_TEST_AGENT") {
             stream_buttons(&view, &directory, port.parse()?, cx).await?;
+            tool_buttons(&view, &directory, port.parse()?, cx).await?;
         }
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
@@ -6188,6 +6189,310 @@ async fn stream_buttons(
     std::fs::remove_file(file)?;
     eprintln!(
         "ZED_IOS_STREAM_OK SSE · live preview · stop · disconnect · retry tap · incomplete edit · pre-header cancel · Escape={escape} · JSON"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static EXPLORE_TOOL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_explore(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| EXPLORE_TOOL.set(bounds.first().map(|b| b.center())))
+}
+thread_local! {
+    static PREVIEW_TOOL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_preview(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| PREVIEW_TOOL.set(bounds.first().map(|b| b.center())))
+}
+thread_local! {
+    static SHARE_TOOL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_share(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| SHARE_TOOL.set(bounds.first().map(|b| b.center())))
+}
+thread_local! {
+    static REJECT_TOOL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_reject(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| REJECT_TOOL.set(bounds.first().map(|b| b.center())))
+}
+
+async fn wait_access(
+    view: &gpui::WeakEntity<Workspace>,
+    ready: bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<(uuid::Uuid, String, String)> {
+    for _ in 0..900 {
+        if let Some(result) = view.read_with(cx, |w, _| -> Result<_> {
+            let t = &w.tabs[0].thread;
+            let p = t.pending.as_ref().with_context(|| {
+                format!("Tool ended: {} · {} turns", t.error, t.record.turns.len())
+            })?;
+            if let Some(a) = &p.permission {
+                use agent_access::State;
+                let output = match &a.state {
+                    State::Failed(reason) => anyhow::bail!("Tool: {reason}"),
+                    State::Waiting if !ready => String::new(),
+                    State::Ready { content, .. } if ready => content.clone(),
+                    _ => return Ok(None),
+                };
+                return Ok(Some((a.id, a.query.path().to_owned(), output)));
+            }
+            Ok(None)
+        })?? {
+            return Ok(result);
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Tool authorization timeout")
+}
+
+async fn permission_key(
+    view: &gpui::WeakEntity<Workspace>,
+    key: &'static str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let _ =
+                    tx.send(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+            });
+            window.refresh();
+        });
+        cx.notify();
+    })?;
+    ensure!(rx.await?, "Permission key unavailable {key}");
+    Ok(())
+}
+
+async fn tool_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    port: u16,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let lib = directory.join("lib");
+    std::fs::create_dir(&lib)?;
+    std::fs::write(lib.join("a.py"), "SECRET\nvaleur = 42\nSECRET\n")?;
+    std::fs::write(lib.join("private.py"), "SECRET\n")?;
+    std::fs::write(lib.join(".env"), "SECRET\n")?;
+    std::fs::write(directory.join("start.py"), "x = 2")?;
+    std::fs::write(directory.join("demo.py"), "x = 7\n")?;
+    open_completion_file(view, "start.py", cx).await?;
+    EXPLORE_TOOL.set(None);
+    PREVIEW_TOOL.set(None);
+    let old = view.update_in(cx, |w, window, cx| {
+        let old = (
+            w.settings
+                .agent_endpoint
+                .replace(format!("http://127.0.0.1:{port}/v1/chat/completions")),
+            w.settings.agent_model.take(),
+            w.settings.agent_buffered,
+        );
+        w.settings.agent_buffered = false;
+        w.toggle(Panel::Agent, window, cx);
+        window.dismiss_virtual_keyboard();
+        w.tabs[0].thread.options = true;
+        cx.notify();
+        old
+    })?;
+    tap_control(view, &EXPLORE_TOOL, cx).await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        ensure!(w.tabs[0].thread.explore && !w.tabs[0].thread.options);
+        w.ask_agent("Explore lib".into(), false, cx)
+    })??;
+    let (first, path, _) = wait_access(view, false, cx).await?;
+    ensure!(path == "lib");
+    view.update(cx, |w, cx| w.decide_tool(first, true, cx))?;
+    ensure!(wait_access(view, false, cx).await?.0 == first);
+    SHARE_TOOL.set(None);
+    tap_control(view, &PREVIEW_TOOL, cx).await?;
+    ensure!(wait_access(view, true, cx).await?.2 == "a.py\nprivate.py\n");
+    PREVIEW_TOOL.set(None);
+    tap_control(view, &SHARE_TOOL, cx).await?;
+    let (second, path, _) = wait_access(view, false, cx).await?;
+    ensure!(path == "lib/a.py" && first != second);
+    view.update(cx, |w, cx| w.decide_tool(first, false, cx))?;
+    ensure!(wait_access(view, false, cx).await?.0 == second);
+    tap_control(view, &PREVIEW_TOOL, cx).await?;
+    ensure!(wait_access(view, true, cx).await?.2 == "     2\tvaleur = 42\n");
+    std::fs::write(lib.join("a.py"), "MODIFIED\nMODIFIED\n")?;
+    if std::env::var_os("ZED_IOS_TOOLS_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_TOOLS_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    permission_key(view, "cmd-y", cx).await?;
+    ensure!(wait_access(view, false, cx).await?.1 == "lib/private.py");
+    ACTIVITY_TOOL.set(None);
+    permission_key(view, "cmd-alt-z", cx).await?;
+    wait_thread(view, cx).await?;
+    tap_control(view, &ACTIVITY_TOOL, cx).await?;
+    view.update(cx, |w, _| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(t.show_activity && t.activity.len() == 3 && t.activity[2].contains("Refusé"));
+        ensure!(
+            t.record.turns == vec![("Explore lib".to_owned(), "Le résultat est 42.".to_owned())]
+        );
+        let store =
+            crate::thread_store::Store::open(&thread_history::database(), w.agent_scope()?)?;
+        ensure!(store.get(&t.record.id)?.turns == t.record.turns);
+        Ok(())
+    })??;
+    eprintln!(
+        "ZED_IOS_TOOLS_OK scope · preview · tap · stale · snapshot · AllowOnce · RejectOnce · SQLite"
+    );
+    if std::env::var_os("ZED_IOS_MODEL_PORT").is_some() {
+        PREVIEW_TOOL.set(None);
+        SHARE_TOOL.set(None);
+        view.update(cx, |w, cx| -> Result<()> {
+            w.settings.agent_endpoint = None;
+            w.tabs[0].thread = Default::default();
+            ensure!(!w.tabs[0].thread.explore);
+            w.toggle_exploration(cx);
+            w.ask_agent("Read demo.py".into(), false, cx)
+        })??;
+        ensure!(wait_access(view, false, cx).await?.1 == "demo.py");
+        tap_control(view, &PREVIEW_TOOL, cx).await?;
+        ensure!(wait_access(view, true, cx).await?.2 == "     1\tx = 7\n");
+        tap_control(view, &SHARE_TOOL, cx).await?;
+        wait_thread(view, cx).await?;
+        ensure!(view.read_with(cx, |w, _| {
+            w.tabs[0]
+                .thread
+                .record
+                .turns
+                .last()
+                .is_some_and(|t| t.1.contains('7'))
+        })?);
+        eprintln!("ZED_IOS_TOOLS_MODEL_OK Qwen · read_file · preview · tap · answer");
+    }
+    test_tool_edit(view, directory, port, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        (
+            w.settings.agent_endpoint,
+            w.settings.agent_model,
+            w.settings.agent_buffered,
+        ) = old;
+        close_completion_file(w, window, cx)?;
+        w.panel = Panel::Files;
+        w.sidebar = false;
+        w.compact_panel = false;
+        cx.notify();
+        Ok(())
+    })??;
+    for name in [
+        "lib/a.py",
+        "lib/private.py",
+        "lib/.env",
+        "start.py",
+        "demo.py",
+    ] {
+        std::fs::remove_file(directory.join(name))?;
+    }
+    std::fs::remove_dir(lib)?;
+    Ok(())
+}
+
+thread_local! {
+    static ACTIVITY_TOOL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_activity(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| ACTIVITY_TOOL.set(bounds.first().map(|b| b.center())))
+}
+
+async fn test_tool_edit(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    port: u16,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update(cx, |w, cx| -> Result<()> {
+        w.settings.agent_endpoint = Some(format!("http://127.0.0.1:{port}/v1/chat/completions"));
+        w.settings.agent_buffered = true;
+        w.tabs[0].thread = Default::default();
+        w.ask_agent("Sans outils".into(), false, cx)
+    })??;
+    for _ in 0..400 {
+        if view.read_with(cx, |w, _| w.tabs[0].thread.pending.is_none())? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    PREVIEW_TOOL.set(None);
+    SHARE_TOOL.set(None);
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            t.error.contains("désactivés") && t.pending.is_none() && t.record.turns.is_empty(),
+            "Unrequested tool"
+        );
+        w.open_document("draft.py".into(), "factor = 6\n".to_owned(), window, cx);
+        w.activate(0, window, cx);
+        ensure!(w.tabs[0].path == "start.py");
+        w.panel = Panel::Agent;
+        w.compact_panel = true;
+        w.sidebar = true;
+        window.dismiss_virtual_keyboard();
+        w.toggle_exploration(cx);
+        w.ask_agent("Modifier avec draft.py".into(), true, cx)
+    })??;
+    ensure!(wait_access(view, false, cx).await?.1 == "draft.py");
+    tap_control(view, &PREVIEW_TOOL, cx).await?;
+    ensure!(wait_access(view, true, cx).await?.2 == "     1\tfactor = 6\n");
+    tap_control(view, &SHARE_TOOL, cx).await?;
+    let (reject_id, path, _) = wait_access(view, false, cx).await?;
+    ensure!(path == "lib/private.py");
+    // Discard the previous sheet's coordinates. The next response can
+    // arrive before the first frame with the new event handlers.
+    REJECT_TOOL.set(None);
+    view.update(cx, |_, cx| cx.notify())?;
+    tap_control(view, &REJECT_TOOL, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            !t.pending
+                .as_ref()
+                .and_then(|p| p.permission.as_ref())
+                .is_some_and(|a| a.id == reject_id),
+            "Reject tap missed current tool"
+        );
+        ensure!(t.activity.len() == 2 && t.activity[1].starts_with("Refusé"));
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        let id = t.proposal.as_ref().context("Tool edit missing")?.id;
+        let editor = w.tabs[0].editor.clone();
+        ensure!(editor.read(cx).text(cx) == "x = 2");
+        w.apply_proposal(id, window, cx)?;
+        ensure!(editor.read(cx).text(cx).trim() == "x = 12");
+        ensure!(w.tabs[1].editor.read(cx).text(cx) == "factor = 6\n");
+        editor.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        ensure!(editor.read(cx).text(cx) == "x = 2");
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.close(1, window, cx);
+        ensure!(w.tabs.len() == 1 && w.tabs[0].path == "start.py");
+        Ok(())
+    })??;
+    ensure!(
+        std::fs::read_to_string(directory.join("start.py"))? == "x = 2"
+            && !directory.join("draft.py").exists()
+    );
+    eprintln!(
+        "ZED_IOS_TOOLS_EDIT_OK JSON · disabled refused · open buffer · deny tap · proposal · apply · undo · disk unchanged"
     );
     Ok(())
 }

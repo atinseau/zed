@@ -2335,8 +2335,32 @@ impl Render for Workspace {
         }
         if show_panel {
             let panel = self.panel_view(wide, cx);
-            center =
-                center.child(panel.when(streaming_panel, |p| p.track_focus(&self.agent_focus)));
+            let decision = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
+            center = center.child(panel.when(streaming_panel, |p| {
+                p.track_focus(&self.agent_focus)
+                    .when_some(decision, |d, a| {
+                        let id = a.id;
+                        let ready = matches!(a.state, agent_access::State::Ready { .. });
+                        d.key_context(if ready {
+                            "AgentPreview"
+                        } else {
+                            "AgentRequest"
+                        })
+                        .on_action(cx.listener(move |w, _: &agent_access::RejectOnce, _, cx| {
+                            w.decide_tool(id, false, cx)
+                        }))
+                        .when(ready, |d| {
+                            d.on_action(cx.listener(
+                                move |w, _: &agent_access::AllowOnce, _, cx| {
+                                    w.decide_tool(id, true, cx)
+                                },
+                            ))
+                        })
+                    })
+            }));
         }
         if wide || !show_panel {
             center = center.child(self.editor_view(

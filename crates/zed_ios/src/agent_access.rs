@@ -1,0 +1,203 @@
+//! One-shot read previews for an agent request. The model cannot invoke the
+//! storage layer directly. Approval sends the displayed snapshot without rereading.
+use super::*;
+use crate::agent_tools::{self, Query};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+actions!(agent, [AllowOnce, RejectOnce]);
+
+pub(super) struct Permission {
+    pub id: Uuid,
+    pub query: Query,
+    pub state: State,
+    reply: oneshot::Sender<Option<String>>,
+}
+pub(super) enum State {
+    Waiting,
+    Loading,
+    Ready {
+        content: String,
+        source: &'static str,
+    },
+    Failed(String),
+}
+impl Permission {
+    pub fn new(query: Query, reply: oneshot::Sender<Option<String>>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            query,
+            state: State::Waiting,
+            reply,
+        }
+    }
+}
+
+pub(super) fn read(
+    project: &Project,
+    query: &Query,
+    pin: Option<String>,
+    draft: Option<String>,
+) -> Result<(String, &'static str)> {
+    let path = query.path();
+    storage::validate(path)?;
+    ensure!(
+        agent_tools::permitted(path) || (path.is_empty() && matches!(query, Query::List { .. })),
+        "Chemin non autorisé"
+    );
+    match query {
+        Query::List { .. } => {
+            let Reply::Entries(entries) = storage::perform(project, path, &Operation::List, pin)?
+            else {
+                anyhow::bail!("Dossier inaccessible ou hôte non vérifié")
+            };
+            Ok((
+                agent_tools::listing(entries.into_iter().map(|e| (e.name, e.folder)))?,
+                "Dossier",
+            ))
+        }
+        Query::Read { start, end, .. } => {
+            let (text, source) = if let Some(draft) = draft {
+                (draft, "Onglet ouvert")
+            } else {
+                let Reply::Document(text, ..) =
+                    storage::perform(project, path, &Operation::Read, pin)?
+                else {
+                    anyhow::bail!("Document inaccessible ou hôte non vérifié")
+                };
+                (text, "Fichier enregistré")
+            };
+            Ok((agent_tools::lines(&text, *start, *end)?, source))
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn toggle_exploration(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get_mut(self.active).map(|t| &mut t.thread)
+            && t.pending.is_none()
+            && t.proposal.is_none()
+            && !t.record.archived
+            && t.library.is_none()
+        {
+            t.explore = !t.explore;
+            t.options = false;
+            cx.notify();
+        }
+    }
+
+    fn active_permission(&self, id: Uuid) -> Option<&Permission> {
+        let p = self.tabs.get(self.active)?.thread.pending.as_ref()?;
+        p.permission.as_ref().filter(|a| a.id == id)
+    }
+
+    fn check_tool_scope(&self, id: Uuid) -> Result<()> {
+        ensure!(
+            self.form.is_none() && !self.busy && self.panel == Panel::Agent,
+            "Projet occupé"
+        );
+        let p = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.thread.pending.as_ref())
+            .context("Demande expirée")?;
+        ensure!(
+            self.active_permission(id).is_some() && p.scope.as_ref() == Some(&self.agent_scope()?),
+            "Projet ou modèle modifié"
+        );
+        Ok(())
+    }
+
+    pub(super) fn preview_tool(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.check_tool_scope(id).is_err() {
+            return;
+        }
+        let Some(permission) = self.active_permission(id) else {
+            return;
+        };
+        if !matches!(permission.state, State::Waiting | State::Failed(_)) {
+            return;
+        }
+        let query = permission.query.clone();
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let draft = match &query {
+            Query::Read { path, .. } => self
+                .tabs
+                .iter()
+                .find(|t| &t.path == path)
+                .map(|t| t.editor.read(cx).text(cx)),
+            _ => None,
+        };
+        let settings = self.settings.snapshot();
+        if let Some(permission) = self.tabs[self.active]
+            .thread
+            .pending
+            .as_mut()
+            .and_then(|p| p.permission.as_mut())
+        {
+            permission.state = State::Loading;
+        }
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let pin = match &project {
+                Project::Local(_) => None,
+                Project::Server(server) => storage::pin(server, &settings),
+            };
+            read(&project, &query, pin, draft)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |w, cx| {
+                if let Some(a) = w
+                    .tabs
+                    .iter_mut()
+                    .filter_map(|t| t.thread.pending.as_mut()?.permission.as_mut())
+                    .find(|a| a.id == id)
+                {
+                    a.state = match result {
+                        Ok((content, source)) => State::Ready { content, source },
+                        Err(error) => State::Failed(error.to_string()),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn decide_tool(&mut self, id: Uuid, share: bool, cx: &mut Context<Self>) {
+        if self.active_permission(id).is_none() {
+            return;
+        }
+        if share && self.check_tool_scope(id).is_err() {
+            self.message(
+                "Projet ou modèle indisponible. Arrêtez la demande.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let thread = &mut self.tabs[self.active].thread;
+        let Some(p) = thread.pending.as_mut() else {
+            return;
+        };
+        let Some(a) = p.permission.as_ref() else {
+            return;
+        };
+        let decision = match (&a.state, share) {
+            (State::Ready { content, .. }, true) => Some(content.clone()),
+            (_, false) => None,
+            _ => return,
+        };
+        let verb = if share { "Partagé" } else { "Refusé" };
+        thread
+            .activity
+            .push(format!("{verb} · {}", a.query.label()));
+        if let Some(a) = p.permission.take() {
+            let _ = a.reply.send(decision);
+        }
+        cx.notify();
+    }
+}

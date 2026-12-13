@@ -11,6 +11,8 @@ use crate::{
 };
 #[path = "agent.rs"]
 mod agent;
+#[path = "agent_access.rs"]
+mod agent_access;
 #[path = "thread_history.rs"]
 mod thread_history;
 use anyhow::{Context as _, Result, ensure};
@@ -2093,6 +2095,12 @@ pub fn run() -> Result<()> {
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
                     KeyBinding::new("cmd-f", FindText, None),
+                    KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
+                    KeyBinding::new(
+                        "cmd-alt-z",
+                        agent_access::RejectOnce,
+                        Some("AgentRequest || AgentPreview"),
+                    ),
                     KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
                     KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
                     KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),

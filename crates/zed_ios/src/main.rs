@@ -2,6 +2,8 @@
 mod agent_review;
 #[cfg(any(target_os = "ios", test))]
 mod agent_stream;
+#[cfg(any(target_os = "ios", test))]
+mod agent_tools;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]

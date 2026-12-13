@@ -289,6 +289,22 @@ impl Workspace {
                 ));
             }
         }
+        if !thread.record.archived {
+            let toggle = div().child(
+                button(
+                    cx,
+                    "agent-explore",
+                    if thread.explore { "check" } else { "circle" },
+                    "Explorer le projet",
+                    BLUE,
+                    |w, _, cx| w.toggle_exploration(cx),
+                )
+                .h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let toggle = workspace_smoke::locate_explore(toggle);
+            list=list.child(toggle).child(note("Pour ce fil ouvert, l’agent peut demander un dossier ou des lignes de code. Chaque partage exige votre accord.",MUTED));
+        }
         list=list.child(command(cx,"thread-private","thread","Nouveau fil temporaire",BLUE))
             .child(note("Un fil temporaire reste en mémoire tant que l’onglet et le fil restent ouverts. Le serveur du modèle peut conserver les messages reçus.",MUTED));
         panel.child(list)

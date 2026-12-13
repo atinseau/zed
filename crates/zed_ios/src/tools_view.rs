@@ -483,7 +483,9 @@ impl Workspace {
                 );
                 #[cfg(target_env = "sim")]
                 let stop = workspace_smoke::locate_stop(stop);
-                let caption = if pending.bytes == 0 {
+                let caption = if pending.permission.is_some() {
+                    "Accès demandé".to_owned()
+                } else if pending.bytes == 0 {
                     "En attente…".to_owned()
                 } else if pending.edit {
                     format!("Modification · {} o", pending.bytes)
@@ -495,6 +497,9 @@ impl Workspace {
                     .flex_none()
                     .child(label(caption).text_color(rgb(BLUE)))
                     .child(stop);
+                if let Some(permission) = &pending.permission {
+                    return self.permission_panel(panel.child(status), permission, cx);
+                }
                 let mut body = div()
                     .id("live-agent")
                     .flex_1()
@@ -503,6 +508,9 @@ impl Workspace {
                     .py_2()
                     .child(note(tab.path.clone(), MUTED))
                     .child(note(pending.prompt.clone(), BLUE));
+                for decision in &thread.activity {
+                    body = body.child(note(decision.clone(), MUTED));
+                }
                 if pending.edit {
                     body = body.child(note(
                         "Le diff sera disponible une fois la réponse complète et vérifiée.",
@@ -554,6 +562,19 @@ impl Workspace {
                     ));
                 }
                 list = list.child(note(tab.path.clone(), BLUE));
+                if thread.explore {
+                    list = list.child(
+                        button(
+                            cx,
+                            "disable-agent-tools",
+                            "check",
+                            "Exploration active",
+                            BLUE,
+                            |w, _, cx| w.toggle_exploration(cx),
+                        )
+                        .h(px(44.)),
+                    );
+                }
                 if self.tabs.len() > 1 {
                     list = list.child(
                         row().px_1().child(
@@ -635,6 +656,7 @@ impl Workspace {
                         )),
                 );
             }
+            list = self.tool_activity(list, thread, cx);
             if !thread.error.is_empty() {
                 list = list.child(note(thread.error.clone(), ORANGE));
             }
@@ -756,6 +778,136 @@ impl Workspace {
         panel.child(list)
     }
 
+    fn tool_activity(
+        &self,
+        list: gpui::Stateful<gpui::Div>,
+        thread: &agent::Thread,
+        cx: &Cx,
+    ) -> gpui::Stateful<gpui::Div> {
+        if thread.activity.is_empty() {
+            return list;
+        }
+        let open = thread.show_activity;
+        let toggle = div().child(
+            button(
+                cx,
+                "tool-activity",
+                if open {
+                    "chevron_down"
+                } else {
+                    "chevron_right"
+                },
+                "Accès de la dernière demande",
+                BLUE,
+                move |w, _, cx| {
+                    if let Some(t) = w.tabs.get_mut(w.active) {
+                        t.thread.show_activity = !open;
+                        cx.notify();
+                    }
+                },
+            )
+            .h(px(44.)),
+        );
+        #[cfg(target_env = "sim")]
+        let toggle = workspace_smoke::locate_activity(toggle);
+        let mut list = list.child(toggle);
+        if open {
+            for decision in &thread.activity {
+                list = list.child(note(decision.clone(), MUTED));
+            }
+        }
+        list
+    }
+
+    fn permission_panel(
+        &self,
+        panel: gpui::Div,
+        permission: &agent_access::Permission,
+        cx: &Cx,
+    ) -> gpui::Div {
+        use agent_access::State;
+        let id = permission.id;
+        let project = self.project.as_ref().map(Project::name).unwrap_or_default();
+        let mut content = div()
+            .id(("tool-preview", id.as_u128() as usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_2()
+            .child(note(permission.query.label(), TEXT))
+            .child(note(format!("Projet · {project}"), MUTED))
+            .child(note(
+                format!("Destinataire · {}", self.settings.endpoint()),
+                MUTED,
+            ));
+        let reject = div().child(
+            button(
+                cx,
+                "reject-tool",
+                "close",
+                "Refuser",
+                0xffb3ae,
+                move |w, _, cx| w.decide_tool(id, false, cx),
+            )
+            .h(px(44.)),
+        );
+        #[cfg(target_env = "sim")]
+        let reject = workspace_smoke::locate_reject(reject);
+        let mut controls = row().px_1().justify_between().flex_none();
+        match &permission.state {
+            State::Waiting | State::Failed(_) => {
+                if let State::Failed(reason) = &permission.state {
+                    content = content.child(note(reason.clone(), ORANGE));
+                }
+                content = content.child(note(
+                    "L’aperçu reste sur l’iPhone. Vérifiez le contenu avant de le partager.",
+                    TEXT,
+                ));
+                let preview = div().child(
+                    button(
+                        cx,
+                        "preview-tool",
+                        "file",
+                        "Aperçu",
+                        BLUE,
+                        move |w, _, cx| w.preview_tool(id, cx),
+                    )
+                    .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let preview = workspace_smoke::locate_preview(preview);
+                controls = controls.child(preview).child(reject);
+            }
+            State::Loading => {
+                controls = controls.child(note("Lecture…", MUTED)).child(reject);
+            }
+            State::Ready {
+                content: text,
+                source,
+            } => {
+                content=content.child(note(format!("{source} · {} octets",text.len()),BLUE))
+                    .child(note("Vérifiez les données sensibles. Le modèle pourra citer ce contenu dans le fil.",ORANGE))
+                    .child(note(text.clone(),TEXT).font_family(".ZedMono").bg(rgb(LINE)).py_2());
+                let share = div().child(
+                    button(
+                        cx,
+                        "share-tool",
+                        "check",
+                        "Partager une fois",
+                        GREEN,
+                        move |w, _, cx| w.decide_tool(id, true, cx),
+                    )
+                    .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let share = workspace_smoke::locate_share(share);
+                content = content.child(share);
+                controls = controls.child(note("Accès unique", MUTED)).child(reject);
+            }
+        }
+        panel.child(content).child(controls)
+    }
+
     fn agent_review_panel(
         &self,
         mut panel: gpui::Div,
@@ -769,6 +921,9 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .py_1();
+        if let Some(tab) = self.tabs.get(self.active) {
+            list = self.tool_activity(list, &tab.thread, cx);
+        }
         let id = change.id;
         let (selected, total) = change.review.counts();
         let controls = row()

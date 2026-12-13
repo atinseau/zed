@@ -357,6 +357,28 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     ensure!(
         matches!(run(&path, Operation::Read)?, Reply::Document(text, opened, false) if text == source && opened == parent)
     );
+    {
+        use crate::agent_tools::Query;
+        let list = Query::List {
+            path: directory.clone(),
+        };
+        let read = Query::Read {
+            path: path.clone(),
+            start: 1,
+            end: 1,
+        };
+        ensure!(agent_access::read(project, &list, pin.clone(), None)?.0 == "été.rs\n");
+        ensure!(
+            agent_access::read(project, &read, pin.clone(), None)?.0
+                == "     1\t// édition depuis iOS 🦀\n"
+        );
+        if matches!(project, Project::Server(_)) {
+            ensure!(agent_access::read(project, &read, Some("wrong".to_owned()), None).is_err());
+            eprintln!(
+                "ZED_IOS_TOOLS_SSH_OK list_directory · read_file · UTF-8 · wrong pin refused"
+            );
+        }
+    }
     let copy = join(&directory, "copie.rs");
     ensure!(
         matches!(run(&copy, Operation::Copy(source.clone()))?, Reply::Created(created) if created == parent)

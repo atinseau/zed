@@ -6,12 +6,11 @@ use crate::ssh;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU16, Ordering},
     },
 };
@@ -174,30 +173,19 @@ fn endpoint(host: &str, port: u16) -> String {
 
 type DirectoryIdentity = (u64, u64);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct LocalProject {
     pub name: String,
     #[serde(skip)]
     identity: Arc<OnceLock<DirectoryIdentity>>,
-    #[serde(skip)]
-    document_parents: Arc<Mutex<BTreeMap<String, DirectoryIdentity>>>,
 }
-
-// Opening another document does not change the selected project.
-impl PartialEq for LocalProject {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.identity == other.identity
-    }
-}
-impl Eq for LocalProject {}
 
 impl LocalProject {
     fn new(name: String) -> Self {
         Self {
             name,
             identity: Default::default(),
-            document_parents: Default::default(),
         }
     }
 }
@@ -218,7 +206,6 @@ impl Project {
         match &mut self {
             Self::Local(project) => {
                 project.identity = Default::default();
-                project.document_parents = Default::default();
             }
             Self::Server(remote) => {
                 remote.canonical_root = Default::default();
@@ -400,6 +387,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<String> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum DocumentParent {
     Untracked,
+    Local(DirectoryIdentity),
     Mac(String),
 }
 

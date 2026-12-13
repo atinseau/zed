@@ -255,45 +255,34 @@ impl Directory {
             (parent, parent_identity)
         };
         let name = CString::new(leaf(path))?;
-        let document_parents = || {
-            project
-                .document_parents
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Dossier du fichier indisponible"))
-        };
-        let reply = match operation {
-            Operation::List => {
-                return Ok(Reply::Entries(
-                    directory.directory(leaf(path))?.list()?.finish(),
-                ));
-            }
-            Operation::Read => Reply::Document(directory.read(&name)?, DocumentParent::Untracked),
+        let current = DocumentParent::Local(parent_identity);
+        match operation {
+            Operation::List => Ok(Reply::Entries(
+                directory.directory(leaf(path))?.list()?.finish(),
+            )),
+            Operation::Read => Ok(Reply::Document(directory.read(&name)?, current)),
             Operation::NewFile => {
                 directory.directory(".")?.list()?.require_space()?;
                 directory.create(&name)?;
-                Reply::Created(DocumentParent::Untracked)
+                Ok(Reply::Created(current))
             }
             Operation::NewFolder => {
                 directory.create_folder(leaf(path))?;
-                return Ok(Reply::Created(DocumentParent::Untracked));
+                Ok(Reply::Created(DocumentParent::Untracked))
             }
             Operation::Copy(text) => {
                 directory.publish(&name, None, text, || Ok(()))?;
-                Reply::Created(DocumentParent::Untracked)
+                Ok(Reply::Created(current))
             }
-            Operation::Save { base, text, .. } => {
+            Operation::Save { base, text, parent } => {
                 ensure!(
-                    document_parents()?.get(path) == Some(&parent_identity),
+                    parent == &current,
                     "Le dossier du fichier a changé. Enregistrez une copie."
                 );
                 directory.publish(&name, Some(base), text, || Ok(()))?;
-                return Ok(Reply::Saved);
+                Ok(Reply::Saved)
             }
-        };
-        // Only a successful open or creation selects a parent. A sibling
-        // opened after a folder swap must not retarget an existing tab.
-        document_parents()?.insert(path.to_owned(), parent_identity);
-        Ok(reply)
+        }
     }
 }
 
@@ -440,25 +429,27 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
             .perform(&session, "src/config", &save_config)
             .is_err()
     );
-    documents.perform(&session, "src/config", &Operation::Read)?;
-    documents.perform(&session, "src/nested/new", &Operation::NewFile)?;
-    documents.perform(
-        &session,
-        "src/nested/copy",
-        &Operation::Copy("draft".into()),
-    )?;
+    let open = |path, operation| -> Result<DocumentParent> {
+        match documents.perform(&session, path, &operation)? {
+            Reply::Document(_, parent) | Reply::Created(parent) => Ok(parent),
+            _ => anyhow::bail!("missing document parent"),
+        }
+    };
+    let config = open("src/config", Operation::Read)?;
+    let new = open("src/nested/new", Operation::NewFile)?;
+    let copy = open("src/nested/copy", Operation::Copy("draft".into()))?;
     fs::rename(&source, &previous)?;
     fs::create_dir_all(source.join("nested"))?;
     documents.perform(&session, "src", &Operation::List)?;
     documents.perform(&session, "src/rescue", &Operation::Copy("edits".into()))?;
-    for (path, base) in [
-        ("config", "template"),
-        ("nested/new", ""),
-        ("nested/copy", "draft"),
+    for (path, base, parent) in [
+        ("config", "template", config),
+        ("nested/new", "", new),
+        ("nested/copy", "draft", copy),
     ] {
         fs::write(source.join(path), base)?;
         let save = Operation::Save {
-            parent: DocumentParent::Untracked,
+            parent,
             base: base.into(),
             text: "edits".into(),
         };
@@ -470,8 +461,22 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         ensure!(fs::read_to_string(previous.join(path))? == base);
         ensure!(fs::read_to_string(source.join(path))? == base);
     }
-    documents.perform(&session, "src/config", &Operation::Read)?;
-    documents.perform(&session, "src/config", &save_config)?;
+    let reopened = open("src/config", Operation::Read)?;
+    // Reopening must not authorize an old or unbound save.
+    ensure!(
+        documents
+            .perform(&session, "src/config", &save_config)
+            .is_err()
+    );
+    documents.perform(
+        &session,
+        "src/config",
+        &Operation::Save {
+            parent: reopened,
+            base: "template".into(),
+            text: "reopened".into(),
+        },
+    )?;
     ensure!(fs::read_to_string(source.join("config"))? == "reopened");
     ensure!(fs::read_to_string(previous.join("config"))? == "template");
 

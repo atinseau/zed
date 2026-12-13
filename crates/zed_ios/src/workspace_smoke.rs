@@ -1173,6 +1173,52 @@ async fn wait_for_storage(
     anyhow::bail!("Storage did not finish")
 }
 
+async fn reopen_after_parent_swap(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let source = directory.join("src");
+    let previous = directory.join("previous");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("config"), "template")?;
+    view.update_in(cx, |workspace, window, cx| {
+        workspace.choose("src/config".into(), false, window, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    std::fs::rename(&source, &previous)?;
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("config"), "template")?;
+    let original = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        let tab = workspace.tabs.first().context("missing original")?;
+        let original = tab.parent.clone();
+        workspace.close(0, window, cx);
+        ensure!(workspace.tabs.is_empty());
+        workspace.choose("src/config".into(), false, window, cx);
+        Ok(original)
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let tab = workspace.tabs.first().context("missing reopened file")?;
+        ensure!(tab.parent != original);
+        tab.editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(0..8, window, cx);
+            editor.replace_text_in_range(None, "edited", window, cx);
+        });
+        workspace.save(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    ensure!(std::fs::read_to_string(previous.join("config"))? == "template");
+    ensure!(std::fs::read_to_string(source.join("config"))? == "edited");
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        workspace.close(0, window, cx);
+        ensure!(workspace.tabs.is_empty() && !workspace.error);
+        Ok(())
+    })??;
+    Ok(())
+}
+
 async fn editor_shortcuts(
     view: &gpui::WeakEntity<Workspace>,
     directory: &std::path::Path,
@@ -1361,6 +1407,7 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        reopen_after_parent_swap(&view, &directory, cx).await?;
         editor_shortcuts(&view, &directory, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {

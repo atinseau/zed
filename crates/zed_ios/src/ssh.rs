@@ -293,7 +293,7 @@ async fn request(
             | Operation::NewFile
             | Operation::NewFolder
             | Operation::InspectRename { .. }
-            | Operation::Rename { .. }
+            | Operation::TransferEntry { .. }
     ) {
         let session = RawSftpSession::new(stream);
         let result = directory_before(&session, server, relative_path, operation, deadline).await;
@@ -461,7 +461,7 @@ async fn directory_before(
     .await
     .context("Délai SSH dépassé")
     .and_then(|result| result);
-    if let Ok(Reply::Renamed { updates, .. }) = &mut result {
+    if let Ok(Reply::Transferred { updates, .. }) = &mut result {
         for update in updates {
             // A missing second stat must not turn a confirmed rename into an error.
             if let Ok(Ok(response)) =
@@ -475,7 +475,10 @@ async fn directory_before(
     let Some(path) = pending else {
         return result;
     };
-    if matches!(operation, Operation::Rename { .. }) {
+    if matches!(operation,Operation::TransferEntry {target,..} if target.duplicate) {
+        return result.with_context(||format!("Copie non confirmée. Vérifiez la destination et le nom temporaire {path} avant de réessayer."));
+    }
+    if matches!(operation, Operation::TransferEntry { .. }) {
         return result.context("Résultat du renommage incertain. Actualisez le dossier puis vérifiez les deux noms avant de réessayer.");
     }
     // A name alone cannot prove ownership after a lost response. Refresh
@@ -529,7 +532,7 @@ async fn directory_request(
     }
     if matches!(
         operation,
-        Operation::InspectRename { .. } | Operation::Rename { .. }
+        Operation::InspectRename { .. } | Operation::TransferEntry { .. }
     ) {
         return rename_entry(
             session,
@@ -614,7 +617,7 @@ async fn rename_entry(
     use russh_sftp::protocol::StatusCode;
     let folder = match operation {
         Operation::InspectRename { folder } => *folder,
-        Operation::Rename { source, .. } => source.folder,
+        Operation::TransferEntry { source, .. } => source.folder,
         _ => bail!("Opération invalide"),
     };
     ensure!(!relative.is_empty(), storage::STALE_RENAME);
@@ -652,7 +655,7 @@ async fn rename_entry(
         parent,
         version: sftp_version(&a, entry),
     };
-    let Operation::Rename { source, target } = operation else {
+    let Operation::TransferEntry { source, target } = operation else {
         return Ok(Reply::Inspected(Arc::new(current)));
     };
     ensure!(current == **source, storage::STALE_RENAME);
@@ -683,7 +686,7 @@ async fn rename_entry(
         absolute_parent.trim_end_matches('/'),
         storage::leaf(&new)
     );
-    let (to, parent) = document_path(server, dest, &Operation::NewFile, canonicalize).await?;
+    let (to, parent) = document_path(server, dest, &Operation::NewFile, &canonicalize).await?;
     ensure!(parent == expected, storage::STALE_RENAME);
     match session.lstat(&to).await {
         Ok(_) => bail!(storage::NAME_TAKEN),
@@ -713,6 +716,161 @@ async fn rename_entry(
             });
         }
     }
+    if target.duplicate {
+        let nodes = copy_snapshot(session, server, &path, folder, &canonicalize).await?;
+        let temp_name = format!(".zed-{}", uuid::Uuid::new_v4());
+        let stage = format!("{}/{}", absolute_parent.trim_end_matches('/'), temp_name);
+        let (bound, owner) =
+            document_path(server, stage.clone(), &Operation::NewFile, &canonicalize).await?;
+        ensure!(owner == parent, storage::STALE_RENAME);
+        // Use the entry identity, not just its name, for publication and
+        // rollback on a paired Mac. Other servers can check type and bytes.
+        let bind = async |raw: &str| -> Result<String> {
+            if !server.is_paired() {
+                return Ok(raw.to_owned());
+            }
+            let ticket = canonicalize(&format!("//rename{raw}")).await?;
+            let proof = ticket
+                .strip_prefix("//")
+                .and_then(|p| p.strip_suffix(raw))
+                .and_then(|s| s.split_once(':'))
+                .context("Identité temporaire absente")?;
+            ensure!(
+                [proof.0, proof.1]
+                    .iter()
+                    .all(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+                storage::STALE_RENAME
+            );
+            Ok(ticket)
+        };
+        let mut created = Vec::new();
+        let mut unbound = false;
+        *pending = Some(temp_name);
+        let build = async {
+            for node in &nodes {
+                let name = node.at(&stage);
+                let name = if node.relative.is_empty() {
+                    bound.clone()
+                } else {
+                    let dir = storage::parent(&name);
+                    ensure!(canonicalize(dir).await? == dir, storage::STALE_RENAME);
+                    name
+                };
+                let mut attrs = FileAttributes::empty();
+                if let Some(data) = &node.payload {
+                    attrs.permissions = Some(0o600);
+                    let handle = session
+                        .open(
+                            &name,
+                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                            attrs,
+                        )
+                        .await?
+                        .handle;
+                    let write = async {
+                        unbound = true;
+                        created.push((bind(&node.at(&stage)).await?, false));
+                        unbound = false;
+                        for (i, chunk) in data.bytes.chunks(32768).enumerate() {
+                            session
+                                .write(handle.clone(), (i * 32768) as u64, chunk.to_vec())
+                                .await?;
+                        }
+                        if data.executable {
+                            let mut access = FileAttributes::empty();
+                            access.permissions = Some(data.mode());
+                            session.fsetstat(handle.clone(), access).await?;
+                        }
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    session.close(handle).await?;
+                    write?;
+                } else {
+                    attrs.permissions = Some(0o700);
+                    session.mkdir(&name, attrs).await?;
+                    unbound = true;
+                    created.push((bind(&node.at(&stage)).await?, true));
+                    unbound = false;
+                }
+            }
+            ensure!(
+                copy_snapshot(session, server, &stage, folder, &canonicalize).await? == nodes,
+                "Copie SFTP non vérifiée"
+            );
+            ensure!(
+                copy_snapshot(session, server, &path, folder, &canonicalize).await? == nodes,
+                storage::STALE_RENAME
+            );
+            ensure!(
+                sftp_version(&session.lstat(&from).await?.attrs, None) == sftp_version(&a, None),
+                storage::STALE_RENAME
+            );
+            ensure!(
+                canonicalize(absolute_parent).await? == absolute_parent,
+                storage::STALE_RENAME
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        // A transport failure during the last rename gives no proof of
+        // ownership of either path. Never try to remove the published name.
+        let outcome = match build {
+            Ok(()) => match session.rename(&created[0].0, &to).await {
+                Ok(_) => {
+                    *pending = None;
+                    return Ok(Reply::Transferred {
+                        preview: storage::entry_copy::preview(nodes),
+                        path: new,
+                        parent,
+                        updates,
+                    });
+                }
+                Err(SftpError::Status(s)) => Err(SftpError::Status(s).into()),
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) => Err(e),
+        };
+        let mut cleaned = !unbound;
+        for ((name, dir), node) in created.into_iter().zip(&nodes).rev() {
+            if !server.is_paired() {
+                let parent = storage::parent(&name);
+                let parent = if parent.is_empty() { "/" } else { parent };
+                let known = async {
+                    ensure!(canonicalize(parent).await? == parent, storage::STALE_RENAME);
+                    if let Some(data) = &node.payload {
+                        let actual =
+                            read_bytes(session, &name, data.bytes.len() as u64, true).await?;
+                        ensure!(data.bytes.starts_with(&actual), storage::STALE_RENAME);
+                    } else {
+                        ensure!(
+                            session.lstat(&name).await?.attrs.is_dir(),
+                            storage::STALE_RENAME
+                        );
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+                if known.is_err() {
+                    cleaned = false;
+                    break;
+                }
+            }
+            let result = if dir {
+                session.rmdir(&name).await
+            } else {
+                session.remove(&name).await
+            };
+            if result.is_err() {
+                cleaned = false;
+                break;
+            }
+        }
+        if cleaned {
+            *pending = None;
+        }
+        return outcome;
+    }
     *pending = Some(to.clone());
     if let Err(e) = session.rename(&from, &to).await {
         if matches!(e, SftpError::Status(_)) {
@@ -721,7 +879,8 @@ async fn rename_entry(
         return Err(e.into());
     }
     *pending = None;
-    Ok(Reply::Renamed {
+    Ok(Reply::Transferred {
+        preview: None,
         path: new,
         parent,
         updates,
@@ -730,11 +889,63 @@ async fn rename_entry(
 
 // Keep the directory and file reads on the same bounded SFTP channel.
 async fn search_text(session: &RawSftpSession, path: &str) -> Result<String> {
+    storage::decode(read_bytes(session, path, storage::MAX, false).await?)
+}
+
+async fn copy_snapshot(
+    session: &RawSftpSession,
+    server: &Remote,
+    root: &str,
+    folder: bool,
+    canonicalize: impl AsyncFn(&str) -> Result<String>,
+) -> Result<Vec<storage::entry_copy::Node>> {
+    storage::entry_copy::snapshot(
+        root,
+        folder,
+        async |path: &str| {
+            ensure!(
+                canonicalize(path).await? == path && session.lstat(path).await?.attrs.is_dir(),
+                storage::STALE_RENAME
+            );
+            if server.is_paired() {
+                list(session, &format!("//copy-tree{path}")).await
+            } else {
+                list(session, path).await
+            }
+        },
+        async |path: &str, limit: usize| {
+            ensure!(canonicalize(path).await? == path, storage::STALE_RENAME);
+            let before = session.lstat(path).await?.attrs;
+            let bytes = read_bytes(session, path, limit as u64, true).await?;
+            let after = session.lstat(path).await?.attrs;
+            ensure!(
+                sftp_version(&before, None) == sftp_version(&after, None),
+                storage::STALE_RENAME
+            );
+            Ok(storage::entry_copy::Payload {
+                bytes,
+                executable: before.permissions.is_some_and(|p| p & 0o100 != 0),
+            })
+        },
+    )
+    .await
+}
+
+async fn read_bytes(
+    session: &RawSftpSession,
+    path: &str,
+    limit: u64,
+    copy: bool,
+) -> Result<Vec<u8>> {
     let attributes = session.lstat(path).await?.attrs;
     let size = attributes.size.context("Taille distante inconnue")?;
     ensure!(
-        attributes.is_regular() && size <= storage::MAX,
-        "Fichier non standard ou supérieur à 2 Mio"
+        attributes.is_regular() && size <= limit,
+        if copy {
+            storage::entry_copy::TOO_LARGE
+        } else {
+            "Fichier non standard ou supérieur à 2 Mio"
+        }
     );
     let handle = session
         .open(path, OpenFlags::READ, FileAttributes::empty())
@@ -762,7 +973,7 @@ async fn search_text(session: &RawSftpSession, path: &str) -> Result<String> {
             bytes.extend_from_slice(&packet.data);
         }
         ensure!(bytes.len() == size as usize, "Lecture SFTP incomplète");
-        storage::decode(bytes)
+        Ok(bytes)
     }
     .await;
     session.close(handle).await?;
@@ -946,7 +1157,7 @@ async fn transfer(
         | Operation::NewFile
         | Operation::NewFolder
         | Operation::InspectRename { .. }
-        | Operation::Rename { .. } => {
+        | Operation::TransferEntry { .. } => {
             bail!("Opération de dossier non valide")
         }
         Operation::Read | Operation::ReadTabs { .. } => unreachable!("reads handled before writes"),

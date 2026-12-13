@@ -8047,15 +8047,20 @@ async fn tree_stage(
         .await;
     ensure!(recovery::previous()?.is_empty(), "Checkpoint left");
     view.read_with(cx, |w, _| ensure_tab(w, "src.next/closed.py"))??;
-    move_stage(view, id, local, cx).await
+    move_stage(view, id, local, cx).await?;
+    copy_stage(view, id, local, cx).await
 }
 
 thread_local! {
+    static COPY_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
     static CUT_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
     static PASTE_POINT: std::cell::Cell<Option<gpui::Point<gpui::Pixels>>> = const {std::cell::Cell::new(None)};
 }
 pub(super) fn locate_cut(row: gpui::Div) -> gpui::Div {
-    row.on_children_prepainted(|b, _, _| CUT_POINT.set(b.first().map(|p| p.center())))
+    row.on_children_prepainted(|b, _, _| {
+        CUT_POINT.set(b.first().map(|p| p.center()));
+        COPY_POINT.set(b.get(1).map(|p| p.center()));
+    })
 }
 pub(super) fn locate_paste(row: gpui::Div) -> gpui::Div {
     row.on_children_prepainted(|b, _, _| PASTE_POINT.set(b.first().map(|p| p.center())))
@@ -8102,7 +8107,7 @@ async fn move_stage(
         picker_keystroke(view, key, cx).await?;
         wait_for_storage(view, cx).await?;
         ensure!(
-            view.read_with(cx, |w, _| w.entry_history.cut.is_some()
+            view.read_with(cx, |w, _| w.entry_history.cut().is_some()
                 == (key != "escape")
                 && w.tabs[0].path == BEFORE)?,
             "Cut or cancel {key}"
@@ -8120,7 +8125,7 @@ async fn move_stage(
             ensure!(
                 w.directory.is_empty()
                     && w.tree_selection.as_deref() == Some(name)
-                    && w.entry_history.cut.is_some(),
+                    && w.entry_history.cut().is_some(),
                 "Browse {key} {:?} {}",
                 w.tree_selection,
                 w.notice
@@ -8137,7 +8142,7 @@ async fn move_stage(
         wait_for_storage(view, cx).await?;
         view.read_with(cx, |w, cx| -> Result<()> {
             ensure!(
-                w.entry_history.cut.is_none()
+                w.entry_history.cut().is_none()
                     && w.tabs[0].path == expected
                     && w.tabs[0].dirty
                     && w.tabs[0].pinned
@@ -8172,8 +8177,7 @@ async fn move_stage(
     ensure!(
         view.read_with(cx, |w, _| w
             .entry_history
-            .cut
-            .as_ref()
+            .cut()
             .is_some_and(|s| s.path == "src.next"))?,
         "Touch cut"
     );
@@ -8182,7 +8186,7 @@ async fn move_stage(
     picker_keystroke(view, "cmd-v", cx).await?;
     view.read_with(cx, |w, _| -> Result<()> {
         ensure!(
-            !w.busy && w.entry_history.cut.is_some() && w.notice.contains("lui-même"),
+            !w.busy && w.entry_history.cut().is_some() && w.notice.contains("lui-même"),
             "Self-move {}",
             w.notice
         );
@@ -8267,4 +8271,161 @@ async fn move_stage(
         );
         Ok(())
     })?
+}
+
+async fn copy_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    local: bool,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    let select = |w: &mut Workspace,
+                  name: &str,
+                  menu: bool,
+                  window: &mut Window,
+                  cx: &mut Context<Workspace>|
+     -> Result<()> {
+        let i = w
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| format!("Missing {name} in {}: {}", w.directory, w.notice))?;
+        w.select_entry(i, menu, window, cx);
+        Ok(())
+    };
+    let check = |w: &mut Workspace,
+                 expected: &str,
+                 window: &mut Window,
+                 cx: &mut Context<Workspace>|
+     -> Result<()> {
+        let name = w.input.read(cx).text(cx);
+        ensure!(
+            matches!(w.form, Some(Form::RenameEntry(_))) && name == expected,
+            "Expected {expected}, got {name} {}",
+            w.notice
+        );
+        let end = expected
+            .strip_suffix(".py")
+            .unwrap_or(expected)
+            .encode_utf16()
+            .count();
+        let selection = w
+            .input
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx))
+            .map(|s| s.range);
+        ensure!(selection == Some(0..end), "Copy stem {selection:?}");
+        Ok(())
+    };
+    // A cut becomes a copy after a move, including after undo and redo.
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.entry_history
+                .clipboard()
+                .is_some_and(|s| s.path == "src.v1-other/src.next")
+                && w.entry_history.cut().is_none(),
+            "Lost clipboard after move"
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "cmd-v", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| check(w, "src.next copy", window, cx))??;
+    picker_keystroke(view, "enter", cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        COPY_POINT.set(None);
+        select(w, "name.py", true, window, cx)
+    })??;
+    tap_control(view, &COPY_POINT, cx).await?;
+    wait_for_storage(view, cx).await?;
+    for (i, name) in ["name copy 1.py", "name copy 2.py"].iter().enumerate() {
+        if i == 0 {
+            view.update_in(cx, |_, _, cx| {
+                PASTE_POINT.set(None);
+                cx.notify();
+            })?;
+            tap_control(view, &PASTE_POINT, cx).await?;
+        } else {
+            picker_keystroke(view, "cmd-v", cx).await?;
+        }
+        wait_for_storage(view, cx).await?;
+        view.update_in(cx, |w, window, cx| check(w, name, window, cx))??;
+        if local && i == 1 {
+            storage::atomic(
+                &storage::data().join(format!("qa-tree-copy-{id}.ok")),
+                b"ready",
+            )?;
+            cx.background_executor()
+                .timer(Duration::from_millis(1950))
+                .await;
+        }
+        picker_keystroke(view, if i == 0 { "enter" } else { "escape" }, cx).await?;
+        view.update_in(cx, |w, _, cx| -> Result<()> {
+            ensure!(
+                w.tabs.len() == 5
+                    && w.tabs[w.active].path == "src.v1-other/name copy 1.py"
+                    && w.tabs[w.active].editor.read(cx).text(cx) == "taken\n",
+                "Auto-open {i}"
+            );
+            if i == 0 {
+                w.toggle_paste_open(cx);
+            }
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |w, window, cx| select(w, "ok.txt", false, window, cx))??;
+    picker_keystroke(view, "cmd-c", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| select(w, "archive", false, window, cx))??;
+    picker_keystroke(view, "cmd-v", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.form.is_none() && !w.error,
+            "Copy into directory {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    view.update_in(cx, |w, window, cx| {
+        select(w, "unsupported", false, window, cx)
+    })??;
+    picker_keystroke(view, "cmd-c", cx).await?;
+    wait_for_storage(view, cx).await?;
+    picker_keystroke(view, "cmd-v", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.form.is_none() && w.error && !w.entries.iter().any(|e| e.name == "unsupported copy"),
+            "Unsupported folder copied {}",
+            w.notice
+        );
+        ensure!(
+            w.tabs.len() == 5
+                && w.tabs[0].pinned
+                && w.tabs[0].path == "src.v1-other/archive/total.py",
+            "Source tab changed"
+        );
+        Ok(())
+    })??;
+    picker_keystroke(view, "escape", cx).await?;
+    if !local {
+        view.update_in(cx, |w, window, cx| {
+            select(w, "interrupted", false, window, cx)
+        })??;
+        picker_keystroke(view, "cmd-c", cx).await?;
+        wait_for_storage(view, cx).await?;
+        picker_keystroke(view, "cmd-v", cx).await?;
+        wait_for_storage(view, cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| w.error
+                && w.form.is_none()
+                && !w.entries.iter().any(|e| e.name == "interrupted copy"))?,
+            "Injected write failure"
+        );
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(400))
+        .await;
+    Ok(())
 }

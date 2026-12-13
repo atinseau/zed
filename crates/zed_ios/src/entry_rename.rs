@@ -3,13 +3,14 @@
 use super::*;
 use editor::{MultiBufferOffset, SelectionEffects};
 use std::sync::Arc;
-use storage::{MoveTarget, RenameSource};
+use storage::{EntryTarget, RenameSource};
 
 actions!(
     project_panel,
     [
         Rename,
         Cut,
+        Copy,
         Paste,
         ExpandSelectedEntry,
         CollapseSelectedEntry,
@@ -25,6 +26,12 @@ actions!(
     ]
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Intent {
+    Rename,
+    Cut,
+    Copy,
+}
 #[derive(Clone, Copy)]
 pub(super) enum Direction {
     Undo,
@@ -33,15 +40,27 @@ pub(super) enum Direction {
 #[derive(Clone)]
 struct Step {
     source: Arc<RenameSource>,
-    target: MoveTarget,
+    target: EntryTarget,
 }
 #[derive(Default)]
 pub(super) struct History {
-    pub(super) cut: Option<Arc<RenameSource>>,
+    clipboard: Option<(Intent, Arc<RenameSource>)>,
     undo: std::collections::VecDeque<Step>,
     redo: Vec<Step>,
 }
 impl History {
+    pub(super) fn clear_clipboard(&mut self) {
+        self.clipboard = None;
+    }
+    pub(super) fn clipboard(&self) -> Option<&Arc<RenameSource>> {
+        self.clipboard.as_ref().map(|(_, source)| source)
+    }
+    pub(super) fn cut(&self) -> Option<&Arc<RenameSource>> {
+        self.clipboard
+            .as_ref()
+            .filter(|(kind, _)| *kind == Intent::Cut)
+            .map(|(_, s)| s)
+    }
     pub(super) fn refresh_parent(&mut self, update: storage::ParentUpdate) {
         let Some(after) = update.after else { return };
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
@@ -78,19 +97,31 @@ impl History {
         destination: &DocumentParent,
         replay: Option<Direction>,
     ) {
-        self.cut = None;
         let inverse = Step {
             source: Arc::new(RenameSource {
                 path: new.to_owned(),
                 parent: destination.clone(),
                 ..source.clone()
             }),
-            target: MoveTarget {
+            target: EntryTarget {
+                duplicate: false,
                 path: source.path.clone(),
                 expected: Some(source.parent.clone()),
                 paste: None,
             },
         };
+        if let Some((kind, clip)) = &mut self.clipboard {
+            if **clip == *source {
+                *clip = inverse.source.clone();
+                *kind = Intent::Copy;
+            } else {
+                Change {
+                    old: &source.path,
+                    new,
+                }
+                .rebase(&mut Arc::make_mut(clip).path);
+            }
+        }
         match replay {
             Some(Direction::Undo) => {
                 self.undo.pop_back();
@@ -232,7 +263,7 @@ impl Workspace {
     }
     pub(super) fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if key == "escape" && !self.tree_menu && !self.busy {
-            self.entry_history.cut = None;
+            self.entry_history.clear_clipboard();
             self.notice.clear();
             cx.notify();
             return;
@@ -269,7 +300,12 @@ impl Workspace {
         );
         Ok(())
     }
-    pub(super) fn inspect_entry(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn inspect_entry(
+        &mut self,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.form.is_some() || self.panel != Panel::Files {
             return;
         }
@@ -287,7 +323,7 @@ impl Workspace {
                 project,
                 path,
                 Operation::InspectRename { folder },
-                cut.then_some(Completion::CutEntry),
+                Some(Completion::PrepareEntry(intent)),
                 window,
                 cx,
             );
@@ -295,7 +331,7 @@ impl Workspace {
     }
     pub(super) fn rename_prompt(
         &mut self,
-        cut: bool,
+        intent: Intent,
         source: Arc<RenameSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -312,8 +348,8 @@ impl Workspace {
         {
             return self.message(storage::STALE_RENAME, true, cx);
         }
-        if cut {
-            self.entry_history.cut = Some(source);
+        if intent != Intent::Rename {
+            self.entry_history.clipboard = Some((intent, source));
             self.tree_menu = false;
             self.file_scroll.scroll_to_item(0);
             window.focus(&self.tree_focus, cx);
@@ -353,7 +389,8 @@ impl Workspace {
             self.dismiss(window, cx);
             return Ok(());
         }
-        let target = MoveTarget {
+        let target = EntryTarget {
+            duplicate: false,
             path: join(parent(&source.path), &name),
             expected: None,
             paste: None,
@@ -361,10 +398,15 @@ impl Workspace {
         self.check_destination(&source, &target)?;
         let path = source.path.clone();
         self.dismiss(window, cx);
-        self.execute(path, Operation::Rename { source, target }, window, cx);
+        self.execute(
+            path,
+            Operation::TransferEntry { source, target },
+            window,
+            cx,
+        );
         Ok(())
     }
-    fn check_destination(&self, source: &RenameSource, target: &MoveTarget) -> Result<()> {
+    fn check_destination(&self, source: &RenameSource, target: &EntryTarget) -> Result<()> {
         target.validate(source)?;
         let new = &target.path;
         ensure!(
@@ -386,7 +428,7 @@ impl Workspace {
         if self.panel != Panel::Files || self.form.is_some() {
             return;
         }
-        let Some(source) = self.entry_history.cut.clone() else {
+        let Some((intent, source)) = self.entry_history.clipboard.clone() else {
             return;
         };
         if let Err(e) = self.can_rename_entry() {
@@ -419,7 +461,8 @@ impl Workspace {
                     .map(str::to_owned)
             })
             .collect();
-        let target = MoveTarget {
+        let target = EntryTarget {
+            duplicate: intent == Intent::Copy,
             path: join(&dir, leaf(&source.path)),
             expected: None,
             paste: Some(reserved),
@@ -430,7 +473,7 @@ impl Workspace {
         self.tree_menu = false;
         self.execute(
             source.path.clone(),
-            Operation::Rename { source, target },
+            Operation::TransferEntry { source, target },
             window,
             cx,
         );
@@ -459,11 +502,59 @@ impl Workspace {
         self.start(
             project,
             source.path.clone(),
-            Operation::Rename { source, target },
+            Operation::TransferEntry { source, target },
             Some(Completion::ReplayEntry(direction)),
             window,
             cx,
         );
+    }
+    pub(super) fn toggle_paste_open(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.settings.require_readable() {
+            return self.message(e.to_string(), true, cx);
+        }
+        self.settings.disable_open_on_paste = !self.settings.disable_open_on_paste;
+        self.settings.checkpoint(cx);
+        self.tree_menu = false;
+        cx.notify();
+    }
+    pub(super) fn entry_copied(
+        &mut self,
+        source: &RenameSource,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_history.redo.clear();
+        self.git_report = None;
+        self.git_error.clear();
+        self.project_find = Default::default();
+        self.tree_menu = false;
+        if parent(&path) == self.directory {
+            let name = leaf(&path);
+            self.entries.retain(|e| e.name != name);
+            self.entries.push(Entry {
+                name: name.to_owned(),
+                folder: source.folder,
+            });
+            self.entries = storage::sorted(std::mem::take(&mut self.entries));
+            self.tree_selection = Some(path.clone());
+            if let Some(index) = self.tree_index() {
+                self.file_scroll.scroll_to_item(
+                    index + 1 + usize::from(self.tabs.is_empty() && !self.closed.is_empty()),
+                );
+            }
+            if self.panel == Panel::Files && self.form.is_none() {
+                if name != leaf(&source.path) {
+                    self.sidebar = true;
+                    self.compact_panel = true;
+                    self.inspect_entry(Intent::Rename, window, cx);
+                    return;
+                }
+                window.focus(&self.tree_focus, cx);
+                window.dismiss_virtual_keyboard();
+            }
+        }
+        self.message(format!("Copie créée · {path}"), false, cx);
     }
     pub(super) fn entry_renamed(
         &mut self,

@@ -1,5 +1,7 @@
 #[path = "storage_coordinator.rs"]
 mod coordinator;
+#[path = "entry_copy.rs"]
+pub(super) mod entry_copy;
 #[path = "storage_local.rs"]
 mod local;
 use crate::{source_control, ssh};
@@ -23,6 +25,7 @@ pub const MAX_ENTRIES: usize = 512;
 pub(super) struct Listing {
     count: usize,
     dots: usize,
+    finder_metadata: usize,
     entries: Vec<Entry>,
 }
 
@@ -38,6 +41,9 @@ impl Listing {
             self.count <= MAX_ENTRIES,
             "Dossier trop volumineux (limite de {MAX_ENTRIES} entrées)"
         );
+        if name.is_some_and(|s| s.eq_ignore_ascii_case(".DS_Store")) && regular {
+            self.finder_metadata += 1;
+        }
         if let Some(name) = name
             && (folder || regular)
             && valid(name)
@@ -322,6 +328,7 @@ pub struct Settings {
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
     pub agent_buffered: bool,
+    pub disable_open_on_paste: bool,
 }
 
 fn container_path(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
@@ -544,7 +551,8 @@ pub struct ParentUpdate {
     pub after: Option<EntryVersion>,
 }
 #[derive(Clone)]
-pub struct MoveTarget {
+pub struct EntryTarget {
+    pub duplicate: bool,
     pub path: String,
     // Replay must not move an entry into an unrelated replacement directory.
     pub expected: Option<DocumentParent>,
@@ -552,8 +560,9 @@ pub struct MoveTarget {
     // including files which disappeared from the listing.
     pub paste: Option<Vec<String>>,
 }
-impl MoveTarget {
+impl EntryTarget {
     pub fn validate(&self, source: &RenameSource) -> Result<()> {
+        ensure!(!self.duplicate || self.paste.is_some(), "Collage incomplet");
         validate(&source.path)?;
         validate(&self.path)?;
         ensure!(
@@ -593,7 +602,7 @@ impl MoveTarget {
     pub(super) fn choose(&self, source: &RenameSource, entries: Option<Listing>) -> Result<String> {
         self.validate(source)?;
         let cross = parent(&source.path) != parent(&self.path);
-        if cross {
+        if cross || self.duplicate {
             entries
                 .as_ref()
                 .context("Dossier cible non vérifié")?
@@ -642,9 +651,9 @@ pub enum Operation {
     InspectRename {
         folder: bool,
     },
-    Rename {
+    TransferEntry {
         source: Arc<RenameSource>,
-        target: MoveTarget,
+        target: EntryTarget,
     },
     Search(Arc<crate::project_search::Plan>),
     List,
@@ -672,7 +681,8 @@ pub struct RemoteDocument {
 
 pub enum Reply {
     Inspected(Arc<RenameSource>),
-    Renamed {
+    Transferred {
+        preview: Option<String>,
         path: String,
         parent: DocumentParent,
         updates: Vec<ParentUpdate>,
@@ -730,7 +740,7 @@ pub fn perform(
         validate_text(text.as_bytes())?;
     }
     validate(relative_path)?;
-    if let Operation::Rename { source, target } = operation {
+    if let Operation::TransferEntry { source, target } = operation {
         ensure!(source.path == relative_path, STALE_RENAME);
         target.validate(source)?;
     }

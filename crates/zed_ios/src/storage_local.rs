@@ -372,6 +372,132 @@ impl Directory {
         result
     }
 
+    fn snapshot(&self, name: &str, folder: bool) -> Result<Vec<super::entry_copy::Node>> {
+        use super::entry_copy::{Payload, TOO_LARGE, snapshot};
+        futures::executor::block_on(snapshot(
+            name,
+            folder,
+            async |path: &str| self.directory(path)?.list(),
+            async |path: &str, limit: usize| {
+                let file = self.document(&CString::new(path)?)?;
+                let before = file.metadata()?;
+                ensure!(before.len() <= limit as u64, TOO_LARGE);
+                let mut bytes = Vec::with_capacity(before.len() as usize);
+                (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+                let after = file.metadata()?;
+                ensure!(
+                    before.len() == bytes.len() as u64
+                        && before.ctime() == after.ctime()
+                        && before.ctime_nsec() == after.ctime_nsec(),
+                    super::STALE_RENAME
+                );
+                Ok(Payload {
+                    bytes,
+                    executable: before.mode() & 0o100 != 0,
+                })
+            },
+        ))
+    }
+
+    fn duplicate(
+        &self,
+        source: &str,
+        folder: bool,
+        output: &Self,
+        target: &str,
+        recheck: impl Fn() -> Result<()>,
+    ) -> Result<Option<String>> {
+        use std::os::unix::fs::PermissionsExt;
+        let nodes = self.snapshot(source, folder)?;
+        let stage = format!(".zed-{}", Uuid::new_v4());
+        let target = CString::new(target)?;
+        let fd = output.0.as_raw_fd();
+        let mut created = Vec::new();
+        let result = (|| -> Result<()> {
+            for node in &nodes {
+                let name = CString::new(node.at(&stage))?;
+                if let Some(data) = &node.payload {
+                    let mut file = output.create(&name)?;
+                    created.push((name, false, file.metadata()?.ino()));
+                    file.write_all(&data.bytes)?;
+                    file.set_permissions(std::fs::Permissions::from_mode(data.mode()))?;
+                    file.sync_all()?;
+                } else {
+                    let path = name.to_str()?;
+                    let child = CString::new(leaf(path))?;
+                    let directory = if parent(path).is_empty() {
+                        None
+                    } else {
+                        Some(output.directory(parent(path))?)
+                    };
+                    let parent_fd = directory.as_ref().map_or(fd, |d| d.0.as_raw_fd());
+                    check(unsafe { mkdirat(parent_fd, child.as_ptr(), 0o700) })?;
+                    let id = output.directory(path)?.identity()?;
+                    created.push((name, true, id.1));
+                }
+            }
+            ensure!(
+                output.snapshot(&stage, folder)? == nodes,
+                "Copie locale non vérifiée"
+            );
+            recheck()?;
+            ensure!(self.snapshot(source, folder)? == nodes, super::STALE_RENAME);
+            let name = CString::new(stage.as_str())?;
+            super::coordinator::replace(&output.0, &target, || {
+                recheck()?;
+                const RENAME_EXCL: u32 = 4;
+                ensure!(
+                    output
+                        .open_at(&name, if folder { O_DIRECTORY } else { 0 })?
+                        .metadata()?
+                        .ino()
+                        == created[0].2,
+                    "Copie temporaire remplacée"
+                );
+                if let Err(e) = check(unsafe {
+                    renameatx_np(fd, name.as_ptr(), fd, target.as_ptr(), RENAME_EXCL)
+                }) {
+                    ensure!(e.kind() != io::ErrorKind::AlreadyExists, super::NAME_TAKEN);
+                    return Err(e.into());
+                }
+                Ok(())
+            })
+        })();
+        if result.is_err() {
+            // Never recurse into an unexpected entry or unlink a replaced path.
+            for (name, directory, inode) in created.into_iter().rev() {
+                let cleanup = (|| -> Result<()> {
+                    let path = name.to_str()?;
+                    let parent = if parent(path).is_empty() {
+                        None
+                    } else {
+                        Some(output.directory(parent(path))?)
+                    };
+                    let owner = parent.as_ref().unwrap_or(output);
+                    let leaf = CString::new(leaf(path))?;
+                    let opened = owner.open_at(&leaf, if directory { O_DIRECTORY } else { 0 })?;
+                    ensure!(opened.metadata()?.ino() == inode, super::STALE_RENAME);
+                    const AT_REMOVEDIR: c_int = 0x80;
+                    check(unsafe {
+                        unlinkat(
+                            owner.0.as_raw_fd(),
+                            leaf.as_ptr(),
+                            if directory { AT_REMOVEDIR } else { 0 },
+                        )
+                    })?;
+                    Ok(())
+                })();
+                if cleanup.is_err() {
+                    return result
+                        .map(|_| None)
+                        .with_context(|| format!("Vérifiez la copie temporaire {stage}"));
+                }
+            }
+        }
+        result?;
+        Ok(super::entry_copy::preview(nodes))
+    }
+
     pub(super) fn perform(
         &self,
         project: &LocalProject,
@@ -410,7 +536,7 @@ impl Directory {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
             return Ok(Reply::Entries(directory.list()?.finish()));
         }
-        let destination = if let Operation::Rename { target, .. } = operation
+        let destination = if let Operation::TransferEntry { target, .. } = operation
             && parent(&target.path) != parent(path)
         {
             Some(if parent(&target.path).is_empty() {
@@ -433,10 +559,10 @@ impl Directory {
         let name = CString::new(leaf(path))?;
         let current = DocumentParent::Local(parent_identity);
         match operation {
-            Operation::InspectRename { .. } | Operation::Rename { .. } => {
+            Operation::InspectRename { .. } | Operation::TransferEntry { .. } => {
                 let folder = match operation {
                     Operation::InspectRename { folder } => *folder,
-                    Operation::Rename { source, .. } => source.folder,
+                    Operation::TransferEntry { source, .. } => source.folder,
                     _ => unreachable!(),
                 };
                 let inspect = || -> Result<_> {
@@ -453,7 +579,7 @@ impl Directory {
                         version: super::EntryVersion::Local((m.dev(), m.ino()), m.created()?),
                     })
                 };
-                if let Operation::Rename { source, target } = operation {
+                if let Operation::TransferEntry { source, target } = operation {
                     let output = destination.as_ref().unwrap_or(&directory);
                     let parent = DocumentParent::Local(output.identity()?);
                     target.check_parent(source, &parent)?;
@@ -463,6 +589,25 @@ impl Directory {
                         None
                     };
                     let path = target.choose(source, entries)?;
+                    if target.duplicate {
+                        ensure!(inspect()? == **source, super::STALE_RENAME);
+                        let preview = directory.duplicate(
+                            leaf(&source.path),
+                            folder,
+                            output,
+                            leaf(&path),
+                            || {
+                                ensure!(inspect()? == **source, super::STALE_RENAME);
+                                Ok(())
+                            },
+                        )?;
+                        return Ok(Reply::Transferred {
+                            preview,
+                            path,
+                            parent,
+                            updates: Vec::new(),
+                        });
+                    }
                     let target = CString::new(leaf(&path))?;
                     let fd = directory.0.as_raw_fd();
                     // Recheck the selected object inside the coordinated write.
@@ -484,7 +629,8 @@ impl Directory {
                         }
                         Ok(())
                     })?;
-                    Ok(Reply::Renamed {
+                    Ok(Reply::Transferred {
+                        preview: None,
                         path,
                         parent,
                         updates: Vec::new(),

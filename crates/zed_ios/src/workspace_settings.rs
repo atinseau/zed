@@ -117,6 +117,7 @@ impl WorkspaceSettings {
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
             agent_buffered: self.agent_buffered,
+            disable_open_on_paste: self.disable_open_on_paste,
         }
     }
 

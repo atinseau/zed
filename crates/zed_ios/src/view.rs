@@ -904,8 +904,11 @@ impl Workspace {
                             w.step_directory(true, window, cx)
                         },
                     ))
+                    .on_action(cx.listener(|w, _: &entry_rename::Copy, window, cx| {
+                        w.inspect_entry(entry_rename::Intent::Copy, window, cx)
+                    }))
                     .on_action(cx.listener(|w, _: &entry_rename::Cut, window, cx| {
-                        w.inspect_entry(true, window, cx)
+                        w.inspect_entry(entry_rename::Intent::Cut, window, cx)
                     }))
                     .on_action(cx.listener(|w, _: &entry_rename::Paste, window, cx| {
                         w.paste_entry(true, window, cx)
@@ -928,7 +931,7 @@ impl Workspace {
                         w.tree_key("open", window, cx)
                     }))
                     .on_action(cx.listener(|w, _: &entry_rename::Rename, window, cx| {
-                        w.inspect_entry(false, window, cx)
+                        w.inspect_entry(entry_rename::Intent::Rename, window, cx)
                     }))
                     .on_action(
                         cx.listener(|w, _: &entry_rename::OpenContextMenu, window, cx| {
@@ -981,7 +984,7 @@ impl Workspace {
                         MUTED,
                         |workspace, window, cx| workspace.present(Form::Folder, window, cx),
                     ));
-                if let Some(source) = &self.entry_history.cut {
+                if let Some(source) = self.entry_history.clipboard() {
                     let paste = row()
                         .h(px(44.))
                         .bg(rgb(TITLE))
@@ -996,7 +999,7 @@ impl Workspace {
                         .child(
                             button(cx, "cancel-cut", "close", "", MUTED, |w, _, cx| {
                                 if !w.busy {
-                                    w.entry_history.cut = None;
+                                    w.entry_history.clear_clipboard();
                                     w.notice.clear();
                                     cx.notify();
                                 }
@@ -1057,11 +1060,7 @@ impl Workspace {
                     let copy = path.clone();
                     let active = selected && self.tree_menu;
                     let origin = path.clone();
-                    let moving = self
-                        .entry_history
-                        .cut
-                        .as_ref()
-                        .is_some_and(|s| s.path == path);
+                    let moving = self.entry_history.cut().is_some_and(|s| s.path == path);
                     let open = row()
                         .id(("entry", index))
                         .h(px(44.))
@@ -1123,12 +1122,14 @@ impl Workspace {
                                     "pencil",
                                     "Renommer",
                                     BLUE,
-                                    |w, window, cx| w.inspect_entry(false, window, cx),
+                                    |w, window, cx| {
+                                        w.inspect_entry(entry_rename::Intent::Rename, window, cx)
+                                    },
                                 )
                                 .h(px(44.)),
                             )
                             .child(
-                                button(cx, "tree-path", "copy", "", MUTED, move |w, _, cx| {
+                                button(cx, "tree-path", "link", "", MUTED, move |w, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                     w.tree_menu = false;
                                     w.message("Chemin relatif copié", false, cx);
@@ -1148,21 +1149,59 @@ impl Workspace {
                                     "scissors",
                                     "Couper",
                                     TEXT,
-                                    |w, window, cx| w.inspect_entry(true, window, cx),
+                                    |w, window, cx| {
+                                        w.inspect_entry(entry_rename::Intent::Cut, window, cx)
+                                    },
                                 )
                                 .h(px(44.)),
                             )
-                            .when(folder && !moving && self.entry_history.cut.is_some(), |r| {
-                                r.child(
-                                    button(cx, "paste-in", "", "Coller", BLUE, |w, window, cx| {
-                                        w.paste_entry(true, window, cx)
-                                    })
-                                    .h(px(44.)),
-                                )
-                            });
+                            .child(
+                                button(cx, "tree-copy", "copy", "Copier", TEXT, |w, window, cx| {
+                                    w.inspect_entry(entry_rename::Intent::Copy, window, cx)
+                                })
+                                .h(px(44.)),
+                            );
                         #[cfg(target_env = "sim")]
                         let cut = workspace_smoke::locate_cut(cut);
                         line = line.child(cut);
+                        if folder && !moving && self.entry_history.clipboard().is_some() {
+                            line = line.child(
+                                row().bg(rgb(TITLE)).px_2().child(
+                                    button(
+                                        cx,
+                                        "paste-in",
+                                        "",
+                                        "Coller dans ce dossier",
+                                        BLUE,
+                                        |w, window, cx| w.paste_entry(true, window, cx),
+                                    )
+                                    .h(px(44.)),
+                                ),
+                            );
+                        }
+                        if !folder {
+                            line = line.child(
+                                row().bg(rgb(TITLE)).px_2().child(
+                                    button(
+                                        cx,
+                                        "paste-auto-open",
+                                        if self.settings.disable_open_on_paste {
+                                            "square_r"
+                                        } else {
+                                            "check"
+                                        },
+                                        "Ouvrir après collage",
+                                        if self.settings.disable_open_on_paste {
+                                            MUTED
+                                        } else {
+                                            BLUE
+                                        },
+                                        |w, _, cx| w.toggle_paste_open(cx),
+                                    )
+                                    .h(px(44.)),
+                                ),
+                            );
+                        }
                         line = self.entry_history_controls(line, cx);
                     }
                     list = list.child(line);

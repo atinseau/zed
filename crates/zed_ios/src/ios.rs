@@ -89,7 +89,7 @@ actions!(
 );
 
 enum Completion {
-    CutEntry,
+    PrepareEntry(entry_rename::Intent),
     BrowseTree(Option<String>),
     ReplayEntry(entry_rename::Direction),
     Reopen(Box<tab_session::Closed>),
@@ -1204,11 +1204,13 @@ impl Workspace {
         }
         self.busy = true;
         self.message(
-            if matches!(
+            if matches!(&operation,Operation::TransferEntry{target,..} if target.duplicate) {
+                format!("Copie · {}", leaf(&path))
+            } else if matches!(
                 operation,
-                Operation::Rename { .. } | Operation::InspectRename { .. }
+                Operation::TransferEntry { .. } | Operation::InspectRename { .. }
             ) {
-                format!("Renommage · {}", leaf(&path))
+                format!("Fichiers · {}", leaf(&path))
             } else if matches!(operation, Operation::Save { .. }) {
                 format!("Enregistrement de {path}…")
             } else if matches!(project, Project::Server(_)) {
@@ -1252,17 +1254,21 @@ impl Workspace {
                         }
                     }
                     Ok(Reply::Inspected(source)) => this.rename_prompt(
-                        matches!(completion, Some(Completion::CutEntry)),
+                        match completion {
+                            Some(Completion::PrepareEntry(intent)) => intent,
+                            _ => entry_rename::Intent::Rename,
+                        },
                         source,
                         window,
                         cx,
                     ),
-                    Ok(Reply::Renamed {
+                    Ok(Reply::Transferred {
+                        preview,
                         path,
                         parent,
                         updates,
                     }) => {
-                        if let Operation::Rename { source, .. } = operation {
+                        if let Operation::TransferEntry { source, target } = operation {
                             let replay =
                                 if let Some(Completion::ReplayEntry(direction)) = completion {
                                     Some(direction)
@@ -1272,7 +1278,23 @@ impl Workspace {
                             for update in updates {
                                 this.entry_history.refresh_parent(update);
                             }
-                            this.entry_renamed(&source, path, parent, replay, window, cx);
+                            if target.duplicate {
+                                let active = this.panel == Panel::Files && this.form.is_none();
+                                if active
+                                    && !this.settings.disable_open_on_paste
+                                    && let Some(text) = preview
+                                {
+                                    this.open_file(
+                                        path.clone(),
+                                        PreparedText::new(text, parent),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                this.entry_copied(&source, path, window, cx);
+                            } else {
+                                this.entry_renamed(&source, path, parent, replay, window, cx);
+                            }
                         }
                     }
                     Ok(Reply::Entries(entries)) => {
@@ -1341,7 +1363,7 @@ impl Workspace {
                         this.panel = Panel::Files;
                         this.sidebar = true;
                         this.compact_panel = true;
-                        if browsing || this.entry_history.cut.is_some() {
+                        if browsing || this.entry_history.clipboard().is_some() {
                             window.focus(&this.tree_focus, cx);
                             window.dismiss_virtual_keyboard();
                         } else if !this.wide_layout(window) {
@@ -2607,6 +2629,7 @@ pub fn run() -> Result<()> {
                         entry_rename::SelectPrevDirectory,
                         Some("ProjectPanel"),
                     ),
+                    KeyBinding::new("cmd-c", entry_rename::Copy, Some("ProjectPanel")),
                     KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
                     KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),
                     KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),

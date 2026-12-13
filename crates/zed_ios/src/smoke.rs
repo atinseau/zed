@@ -103,6 +103,16 @@ pub(super) fn check(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    let mut actions = gpui::generate_list_of_all_registered_actions()
+        .map(|action| action.name)
+        .collect::<Vec<_>>();
+    actions.sort_unstable();
+    actions.dedup();
+    storage::atomic(
+        &storage::data().join("qa-actions.json"),
+        &serde_json::to_vec(&actions)?,
+    )?;
+    eprintln!("ZED_IOS_REGISTRY_OK {}", actions.len());
     for (_, name) in view::COMMANDS {
         if !name.is_empty() {
             view::editor_action(name, cx)?;

@@ -8,10 +8,21 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedRedo = 3,
 };
 
+@class ZedEditorController;
+
+@interface ZedUndoManager : NSUndoManager
+@property(nonatomic, weak) ZedEditorController *owner;
+@property(nonatomic) uint64_t editorID;
+@property(nonatomic) BOOL undoAvailable;
+@property(nonatomic) BOOL redoAvailable;
+@end
+
+typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
+
 @interface ZedEditorController : UIViewController
-@property(nonatomic, copy) void (^performCommand)(ZedEditorCommand);
+@property(nonatomic, copy) ZedPerformCommand performCommand;
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *editorCommands;
-@property(nonatomic) BOOL editorEnabled;
+@property(nonatomic, strong) ZedUndoManager *editorHistory;
 @end
 
 @implementation ZedEditorController
@@ -21,8 +32,14 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
 }
 
 - (BOOL)zedCanEdit {
-    return self.editorEnabled && self.viewIfLoaded.window.isKeyWindow &&
+    return self.editorHistory && self.viewIfLoaded.window.isKeyWindow &&
            !self.presentedViewController && !self.childViewControllers.firstObject.presentedViewController;
+}
+
+// UIKit can route the standard shortcuts through the text responder's
+// undo manager even when the container has priority key commands.
+- (NSUndoManager *)undoManager {
+    return [self zedCanEdit] ? self.editorHistory : [super undoManager];
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
@@ -33,24 +50,45 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
 }
 
 - (void)zedSave:(id)sender {
-    if ([self zedCanEdit]) self.performCommand(ZedSave);
+    if ([self zedCanEdit]) self.performCommand(ZedSave, self.editorHistory.editorID);
 }
 
 - (void)zedUndo:(id)sender {
-    if ([self zedCanEdit]) self.performCommand(ZedUndo);
+    if ([self zedCanEdit]) self.performCommand(ZedUndo, self.editorHistory.editorID);
 }
 
 - (void)zedRedo:(id)sender {
-    if ([self zedCanEdit]) self.performCommand(ZedRedo);
+    if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
 }
 
-- (void)setEditorEnabled:(BOOL)enabled {
-    if (_editorEnabled == enabled) return;
-    _editorEnabled = enabled;
+- (void)setEditorHistory:(ZedUndoManager *)history {
+    BOOL wasEnabled = _editorHistory != nil;
+    _editorHistory = history;
+    if (wasEnabled == (history != nil)) return;
     for (UIKeyCommand *command in self.editorCommands) {
-        if (enabled) [self addKeyCommand:command];
+        if (history) [self addKeyCommand:command];
         else [self removeKeyCommand:command];
     }
+}
+
+@end
+
+@implementation ZedUndoManager
+
+- (BOOL)canUndo {
+    return self.undoAvailable && self.owner.editorHistory == self && [self.owner zedCanEdit];
+}
+
+- (BOOL)canRedo {
+    return self.redoAvailable && self.owner.editorHistory == self && [self.owner zedCanEdit];
+}
+
+- (void)undo {
+    if (self.canUndo) [self.owner zedUndo:self];
+}
+
+- (void)redo {
+    if (self.canRedo) [self.owner zedRedo:self];
 }
 
 @end
@@ -58,12 +96,11 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
 static UIKeyCommand *editorCommand(NSString *title, SEL action, NSString *input, UIKeyModifierFlags flags) {
     UIKeyCommand *command = [UIKeyCommand commandWithTitle:title image:nil action:action
                                                     input:input modifierFlags:flags propertyList:nil];
-    // UIKit otherwise gives its own text-editing commands priority over undo and redo.
     command.wantsPriorityOverSystemBehavior = YES;
     return command;
 }
 
-bool zed_install_editor_commands(UIView *view, void (^perform)(ZedEditorCommand)) {
+bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
     UIWindow *window = view.window;
     UIViewController *child = window.rootViewController;
     if (!child || child.viewIfLoaded != view || child.presentedViewController ||
@@ -97,8 +134,23 @@ static ZedEditorController *editorController(UIView *view) {
     return (ZedEditorController *)root;
 }
 
-void zed_enable_editor_commands(UIView *view, bool enabled) {
-    editorController(view).editorEnabled = enabled;
+void zed_update_editor_commands(UIView *view, uint64_t editorID, bool canUndo, bool canRedo) {
+    ZedEditorController *controller = editorController(view);
+    if (!controller) return;
+    if (!editorID) {
+        controller.editorHistory = nil;
+        return;
+    }
+    ZedUndoManager *history = controller.editorHistory;
+    if (history.editorID != editorID) {
+        // A retained manager must never apply an old tab's action to its replacement.
+        history = [ZedUndoManager new];
+        history.owner = controller;
+        history.editorID = editorID;
+    }
+    history.undoAvailable = canUndo;
+    history.redoAvailable = canRedo;
+    if (history != controller.editorHistory) controller.editorHistory = history;
 }
 
 #if TARGET_OS_SIMULATOR
@@ -137,13 +189,13 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     for (UIKeyCommand *key in controller.keyCommands) {
         if ([key.input isEqualToString:input] && key.modifierFlags == flags &&
             key.action == action && key.wantsPriorityOverSystemBehavior) {
-            void (^perform)(ZedEditorCommand) = controller.performCommand;
+            ZedPerformCommand perform = controller.performCommand;
             __block unsigned deliveries = 0;
             __block ZedEditorCommand received = 0;
-            controller.performCommand = ^(ZedEditorCommand value) {
+            controller.performCommand = ^(ZedEditorCommand value, uint64_t editorID) {
                 deliveries++;
                 received = value;
-                perform(value);
+                perform(value, editorID);
             };
             BOOL sent = [UIApplication.sharedApplication sendAction:key.action to:nil from:key forEvent:nil];
             controller.performCommand = perform;

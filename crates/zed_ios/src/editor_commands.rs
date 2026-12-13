@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use block2::{Block, RcBlock};
-use gpui::Window;
+use gpui::{App, Window};
 use objc2::{Message, rc::Retained};
 use objc2_ui_kit::UIView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -14,8 +14,11 @@ pub(super) enum Command {
 }
 
 unsafe extern "C" {
-    fn zed_install_editor_commands(view: &UIView, perform: &Block<dyn Fn(u8) + 'static>) -> bool;
-    fn zed_enable_editor_commands(view: &UIView, enabled: bool);
+    fn zed_install_editor_commands(
+        view: &UIView,
+        perform: &Block<dyn Fn(u8, u64) + 'static>,
+    ) -> bool;
+    fn zed_update_editor_commands(view: &UIView, editor_id: u64, can_undo: bool, can_redo: bool);
 
     #[cfg(target_env = "sim")]
     fn zed_check_editor_commands(view: &UIView, enabled: bool) -> bool;
@@ -40,7 +43,7 @@ impl EditorCommands {
     }
 
     /// Call outside GPUI updates because UIKit may synchronously lay out the child.
-    pub(super) fn install(&self, perform: impl Fn(Command) + 'static) -> Result<()> {
+    pub(super) fn install(&self, perform: impl Fn(Command, u64) + 'static) -> Result<()> {
         let callback = command_callback(perform);
         // SAFETY: The container copies the block, and invokes and releases it
         // on the main thread. No borrowed GPUI state crosses the boundary.
@@ -51,9 +54,22 @@ impl EditorCommands {
         Ok(())
     }
 
-    pub(super) fn set_enabled(&self, enabled: bool) {
-        // SAFETY: Registration only changes commands on this view's container.
-        unsafe { zed_enable_editor_commands(&self.0, enabled) }
+    pub(super) fn update(&self, document: Option<&super::Document>, cx: &App) {
+        // UIKit can validate commands during a GPUI update. Publish the buffer's
+        // history at paint time so validation never has to reenter GPUI.
+        let (editor_id, can_undo, can_redo) = if let Some(tab) = document {
+            let writable = !tab.editor.read(cx).read_only(cx);
+            let buffer = tab.buffer.read(cx);
+            (
+                tab.editor.entity_id().as_non_zero_u64().get(),
+                writable && buffer.peek_undo_stack().is_some(),
+                writable && buffer.peek_redo_stack().is_some(),
+            )
+        } else {
+            (0, false, false)
+        };
+        // SAFETY: Only scalar values are copied to the retained view's container.
+        unsafe { zed_update_editor_commands(&self.0, editor_id, can_undo, can_redo) }
     }
 
     #[cfg(target_env = "sim")]
@@ -84,11 +100,11 @@ impl EditorCommands {
     }
 }
 
-fn command_callback(perform: impl Fn(Command) + 'static) -> RcBlock<dyn Fn(u8)> {
-    RcBlock::new(move |value: u8| match value {
-        1 => perform(Command::Save),
-        2 => perform(Command::Undo),
-        3 => perform(Command::Redo),
+fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(u8, u64)> {
+    RcBlock::new(move |value: u8, editor_id: u64| match value {
+        1 => perform(Command::Save, editor_id),
+        2 => perform(Command::Undo, editor_id),
+        3 => perform(Command::Redo, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -100,14 +116,19 @@ fn copied_block_dispatches_each_editor_command_once() {
     let received = Rc::new(RefCell::new(Vec::new()));
     let callback = {
         let received = received.clone();
-        let original = command_callback(move |command| received.borrow_mut().push(command));
+        let original =
+            command_callback(move |command, id| received.borrow_mut().push((command, id)));
         original.copy()
     };
     for value in [1, 2, 0, 3, 255] {
-        callback.call((value,));
+        callback.call((value, u64::MAX - u64::from(value)));
     }
     assert_eq!(
         *received.borrow(),
-        [Command::Save, Command::Undo, Command::Redo]
+        [
+            (Command::Save, u64::MAX - 1),
+            (Command::Undo, u64::MAX - 2),
+            (Command::Redo, u64::MAX - 3)
+        ]
     );
 }

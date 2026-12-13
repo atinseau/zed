@@ -111,6 +111,17 @@ impl Workspace {
             .map(|tab| tab.path.clone())
             .collect();
         let command = GitCommand::Switch { name, tip, dirty };
+        self.update_worktree(project, command, revision, window, cx);
+    }
+
+    pub(super) fn update_worktree(
+        &mut self,
+        project: Project,
+        command: GitCommand,
+        revision: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let open = self
             .tabs
             .iter()
@@ -119,7 +130,15 @@ impl Workspace {
         let directory = self.directory.clone();
         let settings = self.settings.snapshot();
         self.busy = true;
-        self.message("Changement de branche…", false, cx);
+        self.message(
+            if matches!(command, GitCommand::Transfer(_)) {
+                "Intégration des commits…"
+            } else {
+                "Changement de branche…"
+            },
+            false,
+            cx,
+        );
         let job = cx.background_spawn(async move {
             let report = storage::git(&project, source_control::Request { command, revision })?;
             let pin = match &project {
@@ -155,7 +174,11 @@ impl Workspace {
                     Err(e) => return w.message(format!("{e:#}"), true, cx),
                     Ok(value) => value,
                 };
-                let mut notice = format!("Branche active · {}", report.branch);
+                let mut notice = report
+                    .sync
+                    .as_ref()
+                    .map(|p| p.notice.clone())
+                    .unwrap_or_else(|| format!("Branche active · {}", report.branch));
                 let mut issue = false;
                 w.invalidate_html();
                 w.invalidate_blame(cx);

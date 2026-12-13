@@ -3,6 +3,8 @@ use super::*;
 pub(super) mod branch_view;
 #[path = "git_log_view.rs"]
 pub(super) mod git_log_view;
+#[path = "sync_view.rs"]
+mod sync_view;
 
 fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div()
@@ -40,6 +42,11 @@ fn changes(diff: &str) -> gpui::Div {
 
 impl Workspace {
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if let Some(report) = &self.git_report
+            && let Some(sync) = &report.sync
+        {
+            return self.sync_panel(panel, header, sync, report, cx);
+        }
         if let Some(report) = &self.git_report
             && let Some(page) = &report.picker
         {
@@ -117,6 +124,16 @@ impl Workspace {
                     |this, _, cx| this.run_git(GitCommand::Init, cx),
                 ));
         }
+        let header = header.when(report.diff.is_none(), |h| {
+            h.child(button(
+                cx,
+                "git-sync",
+                "cloud_download",
+                "Distants",
+                BLUE,
+                |w, window, cx| w.open_remotes(SyncMode::All, false, window, cx),
+            ))
+        });
         let mut panel = panel.child(header);
         if let Some(diff) = &report.diff {
             let mut body = div().id("git-diff").flex_1().min_h_0().overflow_y_scroll();

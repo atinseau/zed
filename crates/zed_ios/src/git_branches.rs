@@ -194,6 +194,49 @@ pub(super) fn switch(
         !repo.path().join("worktrees").try_exists()?,
         "Vérifiez les worktrees liés sur ordinateur"
     );
+    checkout(repo, current, dirty, txn, from, id, Some((name, &target)))
+}
+
+pub(super) fn fast_forward(
+    repo: &Repository,
+    current: &Report,
+    dirty: &[String],
+    id: Oid,
+) -> Result<Vec<String>> {
+    let from = current.head.context("Créez un premier commit")?;
+    let old = format!("refs/heads/{}", current.branch);
+    let mut txn = repo.transaction()?;
+    txn.lock_ref("HEAD")?;
+    txn.lock_ref(&old)?;
+    ensure!(
+        repo.find_reference("HEAD")?.symbolic_target()? == Some(old.as_str())
+            && repo.find_reference(&old)?.target() == Some(from),
+        "Branche locale modifiée pendant le transfert"
+    );
+    if id == from || repo.graph_descendant_of(from, id)? {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        repo.graph_descendant_of(id, from)?,
+        "Branches divergentes. Fusion ou rebase requis."
+    );
+    ensure!(
+        !repo.path().join("index.lock").try_exists()?
+            && !repo.path().join("worktrees").try_exists()?,
+        "Index verrouillé ou worktree lié"
+    );
+    checkout(repo, current, dirty, txn, from, id, None)
+}
+
+fn checkout(
+    repo: &Repository,
+    current: &Report,
+    dirty: &[String],
+    mut txn: git2::Transaction<'_>,
+    from: Oid,
+    id: Oid,
+    switch: Option<(&str, &str)>,
+) -> Result<Vec<String>> {
     let tree = repo.find_commit(id)?.tree()?;
     let base = repo.find_commit(from)?.tree()?;
     let diff = repo.diff_tree_to_tree(Some(&base), Some(&tree), None)?;
@@ -237,12 +280,21 @@ pub(super) fn switch(
         paths.push(path.to_owned());
     }
     let signature = signature(repo)?;
-    txn.set_symbolic_target(
-        "HEAD",
-        &target,
-        Some(&signature),
-        &format!("checkout: moving from {} to {name}", current.branch),
-    )?;
+    if let Some((name, target)) = switch {
+        txn.set_symbolic_target(
+            "HEAD",
+            &target,
+            Some(&signature),
+            &format!("checkout: moving from {} to {name}", current.branch),
+        )?;
+    } else {
+        txn.set_target(
+            &format!("refs/heads/{}", current.branch),
+            id,
+            Some(&signature),
+            "pull: fast-forward",
+        )?;
+    }
     if !paths.is_empty() {
         let mut checkout = git2::build::CheckoutBuilder::new();
         checkout.safe().overwrite_ignored(false);

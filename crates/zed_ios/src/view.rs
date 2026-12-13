@@ -155,6 +155,14 @@ impl Workspace {
         if let Some(form) = &self.form {
             return match form {
                 Form::Commit => "Commit Git".into(),
+                Form::RemoteName => "Ajouter un distant".into(),
+                Form::RemoteUrl(name) => format!("Adresse de {name}"),
+                Form::GitTransfer(mode, ..) => match mode {
+                    SyncMode::Push => "Publier le commit",
+                    SyncMode::Pull => "Intégrer les commits",
+                    _ => "Récupérer les références",
+                }
+                .into(),
                 Form::GitFilter => "Chercher un commit".into(),
                 Form::TrackBranch(remote, _) => format!("Suivre {remote}"),
                 Form::RenameBranch(..) => "Renommer la branche".into(),
@@ -385,6 +393,13 @@ impl Workspace {
                         "Copier le nom de la branche",
                         PanelAction::File("copy-branch"),
                     );
+                    push(
+                        "Récupérer les branches distantes",
+                        PanelAction::File("fetch"),
+                    );
+                    push("Intégrer les commits distants", PanelAction::File("pull"));
+                    push("Publier la branche", PanelAction::File("push"));
+                    push("Ajouter un distant Git", PanelAction::File("add-remote"));
                     push("Historique du dépôt", PanelAction::File("git-log"));
                 }
             }
@@ -1285,6 +1300,10 @@ impl Workspace {
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
             "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
             "copy-branch" => self.branch_action(branch_switch::Intent::Copy, window, cx),
+            "fetch" => self.open_remotes(SyncMode::Fetch, false, window, cx),
+            "pull" => self.open_remotes(SyncMode::Pull, false, window, cx),
+            "push" => self.open_remotes(SyncMode::Push, false, window, cx),
+            "add-remote" => self.open_remotes(SyncMode::All, true, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
@@ -1610,6 +1629,50 @@ impl Workspace {
                         ),
                 ));
                 "Envoyer"
+            }
+            Form::RemoteName => "Suivant",
+            Form::RemoteUrl(_) => "Ajouter",
+            Form::GitTransfer(mode, d, ..) => {
+                let head = self
+                    .git_report
+                    .as_ref()
+                    .and_then(|r| r.sync.as_ref())
+                    .and_then(|p| p.head.as_ref())
+                    .map(|s| s.chars().take(8).collect::<String>())
+                    .unwrap_or_default();
+                let target = match mode {
+                    SyncMode::Push => format!(
+                        "Publier {head} et ses ancêtres vers {}/{}",
+                        d.name, d.target
+                    ),
+                    SyncMode::Pull => format!("Avance rapide depuis {}/{}", d.name, d.target),
+                    _ => format!("Récupérer les branches de {}", d.name),
+                };
+                prompt = prompt
+                    .child(div().whitespace_normal().child(target))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .whitespace_normal()
+                            .text_color(rgb(BLUE))
+                            .child(d.url.clone().unwrap_or_default()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .whitespace_normal()
+                            .text_color(rgb(MUTED))
+                            .child(if matches!(self.project, Some(Project::Server(_))) {
+                                "Accès facultatif transmis au Mac jumelé pour cette opération."
+                            } else {
+                                "Accès facultatif pour cette opération."
+                            }),
+                    );
+                match mode {
+                    SyncMode::Push => "Publier",
+                    SyncMode::Pull => "Intégrer",
+                    _ => "Récupérer",
+                }
             }
             Form::GoToLine => "Aller",
             Form::GitFilter | Form::BranchFilter => "Chercher",
@@ -2057,7 +2120,57 @@ impl Render for Workspace {
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &zed_actions::git::Branch, window, cx| {
+                d.capture_action(cx.listener(|w, _: &git::Fetch, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.open_remotes(SyncMode::Fetch, false, window, cx);
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::FetchFrom, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.open_remotes(SyncMode::Fetch, false, window, cx);
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::Push, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.open_remotes(SyncMode::Push, false, window, cx);
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::PushTo, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.open_remotes(SyncMode::Push, false, window, cx);
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(|w, _: &git::Pull, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.open_remotes(SyncMode::Pull, false, window, cx);
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(
+                    cx.listener(|w, _: &zed_actions::git::CreateRemote, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.open_remotes(SyncMode::All, true, window, cx);
+                        } else {
+                            cx.propagate()
+                        }
+                    }),
+                )
+                .capture_action(cx.listener(|w, _: &zed_actions::git::Branch, window, cx| {
                     if w.form.is_none() {
                         cx.stop_propagation();
                         w.branch_action(branch_switch::Intent::Open, window, cx)
@@ -2552,6 +2665,10 @@ impl PanelAction {
             Self::File("branches") => "git::Switch".into(),
             Self::File("rename-branch") => "git::RenameBranch".into(),
             Self::File("copy-branch") => "git::CopyBranchName".into(),
+            Self::File("fetch") => "git::Fetch".into(),
+            Self::File("push") => "git::Push".into(),
+            Self::File("pull") => "git::Pull".into(),
+            Self::File("add-remote") => "git::CreateRemote".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),

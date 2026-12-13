@@ -10,12 +10,22 @@ pub mod blame;
 pub mod branches;
 #[path = "git_history.rs"]
 pub mod history;
+#[path = "git_http.rs"]
+pub mod http;
 #[path = "git_hunks.rs"]
 mod hunks;
+#[path = "git_sync.rs"]
+pub mod sync;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Status,
+    Remotes(sync::Mode),
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    Transfer(sync::Transfer),
     History(history::Query),
     Blame(String),
     BlameCommit(String),
@@ -60,6 +70,8 @@ pub struct Request {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Report {
     pub initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<sync::Panel>,
     pub branch: String,
     pub revision: String,
     pub files: Vec<Change>,
@@ -390,6 +402,10 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     if matches!(request.command, Status | Init) {
         return Ok(current);
     }
+    if let Remotes(mode) = request.command {
+        current.sync = Some(sync::panel(&repo, &current, mode)?);
+        return Ok(current);
+    }
     if let Branches(query) = request.command {
         current.picker = Some(branches::browse(&repo, &current.branch, query)?);
         return Ok(current);
@@ -452,6 +468,8 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     let mut index = repo.index()?;
     ensure!(!index.has_conflicts(), "Conflits à résoudre sur ordinateur");
     match request.command {
+        AddRemote { name, url } => return sync::add(&repo, &name, &url),
+        Transfer(transfer) => return sync::run(&repo, &current, transfer),
         Hunk {
             path,
             staged,

@@ -7,6 +7,8 @@ license = "GPL-3.0-or-later"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
 anyhow.workspace = true
+reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots","blocking"]}
+url.workspace = true
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
 sha2.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -25,7 +27,6 @@ futures.workspace = true
 fuzzy_nucleo.workspace = true
 workspace.workspace = true
 flate2 = "1"
-reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots"]}
 raw-window-handle="0.6"
 block2 = "0.6.2"
 objc2 = "0.6.3"
@@ -47,7 +48,6 @@ russh-sftp = "=4.0.0"
 uuid = { workspace = true, features = ["v4"] }
 security-framework = "=3.5.1"
 unicode-normalization = "0.1"
-url.workspace = true
 rand.workspace = true
 base64.workspace = true
 zeroize.workspace = true

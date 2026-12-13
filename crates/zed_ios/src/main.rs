@@ -15,12 +15,14 @@ mod storage;
 
 #[cfg(target_os = "ios")]
 fn main() -> anyhow::Result<()> {
+    source_control::http::register()?;
     ios::run()
 }
 
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     use std::io::Read;
+    source_control::http::register()?;
     if std::env::args().nth(1).as_deref() != Some("--paired-git") {
         anyhow::bail!("Use the aarch64-apple-ios-sim target.");
     }

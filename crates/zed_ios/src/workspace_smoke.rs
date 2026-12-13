@@ -2314,7 +2314,8 @@ async fn git_block_buttons(
             repo.reference("refs/remotes/origin/feature",repo.head()?.target().context("missing head")?,false,"test")?;
         }
         branch_buttons(view,&path,&work,cx).await?;
-        ensure!(std::fs::read_to_string(&file)?==work);
+        let expected=if smoke::sync_fixture()?.is_some(){"const LIMIT: usize = 55;\n"}else{&work};
+        ensure!(std::fs::read_to_string(&file)?==expected);
         eprintln!("ZED_IOS_GIT_LOG_TOUCH_OK FileHistory · commit · diff · back · graph · search · index unchanged");
         Ok::<(),anyhow::Error>(())
     }.await;
@@ -5205,12 +5206,197 @@ async fn branch_buttons(
         Ok(())
     })??;
     wait_for_storage(view, cx).await?;
-    view.update_in(cx,|w,window,cx|->Result<()>{
+    view.read_with(cx,|w,_|->Result<()>{
         ensure!(w.git_report.as_ref().is_some_and(|r|r.branch=="main" && r.branches.iter().any(|b|b=="duo-review")),"rename: {}",w.git_error);
-        close_completion_file(w, window, cx)
+        Ok(())
     })??;
+    if let Some(base) = smoke::sync_fixture()? {
+        sync_buttons(view, base, cx).await?;
+    }
+    view.update_in(cx, |w, window, cx| close_completion_file(w, window, cx))??;
     eprintln!(
         "ZED_IOS_BRANCH_TOUCH_OK Switch · filter · main · reload · selection · upstream · rename"
     );
+    Ok(())
+}
+
+thread_local! {
+    static SYNC_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_sync(d: gpui::Div, i: usize, j: usize) -> gpui::Div {
+    if i == 0 && j == 0 && std::env::var_os("ZED_IOS_SMOKE").is_some() {
+        d.on_children_prepainted(|bounds, _, _| {
+            if let Some(b) = bounds.first() {
+                SYNC_POINT.set(Some(b.center()));
+            }
+        })
+    } else {
+        d
+    }
+}
+
+async fn sync_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    base: String,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update_in(cx, |w, window, cx| {
+        w.compact_panel = false;
+        w.sidebar = false;
+        w.panel = Panel::Files;
+        w.focus(window, cx);
+        cx.notify();
+    })?;
+    // The compact Git panel replaces the editor. Dispatch only once GPUI
+    // has restored its focus node in the rendered frame.
+    for _ in 0..300 {
+        if view.update_in(cx, |w, window, cx| {
+            let action = zed_actions::git::CreateRemote;
+            let focus = w.tabs[w.active].editor.focus_handle(cx);
+            if window.is_action_available_in(&action, &focus, cx) && focus.is_focused(window) {
+                window.dispatch_action(Box::new(action), cx);
+                true
+            } else {
+                false
+            }
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    for _ in 0..400 {
+        if view.read_with(cx, |w, _| matches!(w.form, Some(Form::RemoteName)))? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::RemoteName)),
+            "Missing CreateRemote · {} · {} · busy={} · focus={}",
+            w.notice,
+            w.git_error,
+            w.busy,
+            w.accepts_editor_commands(window, cx)
+        );
+        w.input.update(cx, |e, cx| e.set_text("duo", window, cx));
+        w.submit(window, cx);
+        w.input
+            .update(cx, |e, cx| e.set_text(format!("{base}/ui.git"), window, cx));
+        w.submit(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let r = w
+            .git_report
+            .as_ref()
+            .with_context(|| format!("remote add {}", w.git_error))?;
+        let d = r.sync.as_ref().context("missing remote panel")?.remotes[0].clone();
+        ensure!(d.name == "duo");
+        w.present(
+            Form::GitTransfer(SyncMode::Push, d, r.revision.clone()),
+            window,
+            cx,
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:fixture", window, cx));
+        w.submit_return(window, cx);
+        ensure!(!w.busy && w.form.is_some(), "Keyboard sent commit");
+        w.submit(window, cx);
+        ensure!(w.input.read(cx).text(cx).is_empty(), "Secret retained");
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    SYNC_POINT.set(None);
+    view.update(cx, |w, cx| -> Result<()> {
+        let state = w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.sync.as_ref())
+            .context("push state")?;
+        ensure!(
+            state.notice.starts_with("Publié"),
+            "Push failed: {}",
+            w.notice
+        );
+        cx.notify();
+        Ok(())
+    })??;
+    for _ in 0..300 {
+        if SYNC_POINT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let point = SYNC_POINT.get().context("Fetch target")?;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(point, window, cx);
+            let _ = tx.send(());
+        });
+        cx.notify();
+    })?;
+    rx.await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::GitTransfer(SyncMode::Fetch, ..))),
+            "Fetch tap"
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:fixture", window, cx));
+        w.submit(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        let state = w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.sync.as_ref())
+            .context("fetch state")?;
+        ensure!(
+            state.remotes[0].behind == Some(1)
+                && w.tabs[0].editor.read(cx).text(cx).contains("40;"),
+            "Fetch changed file or stale: {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_SYNC_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_SYNC_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| {
+        let r = w.git_report.as_ref().unwrap();
+        let d = r.sync.as_ref().unwrap().remotes[0].clone();
+        w.present(
+            Form::GitTransfer(SyncMode::Pull, d, r.revision.clone()),
+            window,
+            cx,
+        );
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:fixture", window, cx));
+        w.submit(window, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            w.tabs[0].editor.read(cx).text(cx) == "const LIMIT: usize = 55;\n" && !w.tabs[0].dirty,
+            "Pull failed: {}",
+            w.notice
+        );
+        Ok(())
+    })??;
+    eprintln!("ZED_IOS_SYNC_TOUCH_OK CreateRemote · confirm push · fetch · behind · pull · reload");
     Ok(())
 }

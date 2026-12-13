@@ -1,6 +1,21 @@
 use super::*;
 use storage::perform;
 
+pub(super) fn sync_fixture() -> Result<Option<String>> {
+    let Ok(url) = std::env::var("ZED_DUO_TEST_GIT") else {
+        return Ok(None);
+    };
+    let parsed = url::Url::parse(&url)?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.host_str() == Some("127.0.0.1")
+            && parsed.path() == "/"
+            && parsed.port().is_some(),
+        "Invalid fixture"
+    );
+    Ok(Some(url))
+}
+
 fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
     use crate::source_control::{Command::*, Request};
     let run = |command, revision: &str| {
@@ -269,6 +284,35 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
             "local"
         }
     );
+    if let Some(base) = sync_fixture()? {
+        let local = matches!(project, Project::Local(_));
+        let url = format!("{base}/{}.git", if local { "local" } else { "ssh" });
+        let mut report = run(
+            AddRemote {
+                name: "origin".into(),
+                url,
+            },
+            &new.revision,
+        )?;
+        for mode in [SyncMode::Push, SyncMode::Fetch, SyncMode::Pull] {
+            let destination = report.sync.as_ref().context("no sync")?.remotes[0].clone();
+            report = run(
+                Transfer(source_control::sync::Transfer {
+                    mode,
+                    destination,
+                    dirty: vec![],
+                    auth: "duo:fixture".into(),
+                }),
+                &report.revision,
+            )?;
+            let info = &report.sync.as_ref().context("no sync result")?.remotes[0];
+            ensure!(info.ahead == Some(0) && info.behind == Some(0) && info.target == "duo/review");
+        }
+        eprintln!(
+            "ZED_IOS_SYNC_OK {} · HTTPS · authenticated push · fetch · pull",
+            if local { "local" } else { "SSH" }
+        );
+    }
     ensure!(run(Init, "").is_err());
     ensure!(perform(project, ".git/config", &Operation::Read, None).is_err());
     Ok(())

@@ -1,4 +1,7 @@
-use crate::source_control::{self, Command as GitCommand};
+use crate::source_control::{
+    self, Command as GitCommand,
+    sync::{Destination, Mode as SyncMode, Transfer},
+};
 use crate::{
     languages, ssh,
     storage::{
@@ -181,6 +184,9 @@ enum Form {
     ProjectReplace,
     ProjectFilter,
     GitFilter,
+    RemoteName,
+    RemoteUrl(String),
+    GitTransfer(SyncMode, Destination, String),
     BranchFilter,
     RenameBranch(String, String),
     TrackBranch(String, String),
@@ -480,6 +486,7 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         let prefill = match &form {
+            Form::RemoteName => Some("origin"),
             Form::ProjectReplace => self.project_find.query.replacement.as_deref(),
             Form::ProjectFind(options) => Some(
                 options
@@ -508,6 +515,9 @@ impl Workspace {
         let hint = match &form {
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
+            Form::RemoteName => "Nom du distant",
+            Form::RemoteUrl(_) => "https://forge/organisation/projet.git",
+            Form::GitTransfer(..) => "Utilisateur:jeton · facultatif",
             Form::TrackBranch(..) => "Nom de la branche locale",
             Form::RenameBranch(..) => "Nouveau nom",
             Form::BranchFilter => "Nom de branche ou distant",
@@ -547,6 +557,9 @@ impl Workspace {
             } else {
                 cx.new(|cx| {
                     let mut field = Editor::single_line(window, cx);
+                    if matches!(form, Form::GitTransfer(..)) {
+                        field.set_masked(true, cx);
+                    }
                     field.set_placeholder_text(hint, window, cx);
                     if let Some(value) = prefill {
                         field.set_text(value, window, cx);
@@ -646,6 +659,9 @@ impl Workspace {
         if let Some(state) = self.symbols.take() {
             (self.sidebar, self.compact_panel) = state.previous;
         }
+        if matches!(self.form, Some(Form::GitTransfer(..))) {
+            self.input = cx.new(|cx| Editor::single_line(window, cx));
+        }
         self.form = None;
         self.input_events = None;
         self.notice.clear();
@@ -655,6 +671,10 @@ impl Workspace {
     }
     fn submit_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if matches!(self.form, Some(Form::GitTransfer(SyncMode::Push, ..))) {
+            window.dismiss_virtual_keyboard();
             return;
         }
         match self.apply(window, cx) {
@@ -718,6 +738,48 @@ impl Workspace {
                     }),
                     cx,
                 );
+            }
+            Form::RemoteName => {
+                ensure!(!text.is_empty(), "Nom du distant requis");
+                self.present(Form::RemoteUrl(text), window, cx);
+            }
+            Form::RemoteUrl(name) => {
+                source_control::http::check(&text)?;
+                self.dismiss(window, cx);
+                self.run_git(GitCommand::AddRemote { name, url: text }, cx);
+            }
+            Form::GitTransfer(mode, destination, revision) => {
+                ensure!(
+                    self.git_report
+                        .as_ref()
+                        .is_some_and(|r| r.revision == revision
+                            && r.sync
+                                .as_ref()
+                                .is_some_and(|s| s.remotes.contains(&destination))),
+                    "Actualisez les distants"
+                );
+                let project = self.project.clone().context("Projet fermé")?;
+                let dirty = if mode == SyncMode::Pull {
+                    self.tabs
+                        .iter()
+                        .filter(|t| t.dirty || t.buffer.read(cx).is_dirty())
+                        .map(|t| t.path.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let command = GitCommand::Transfer(Transfer {
+                    mode,
+                    destination,
+                    dirty,
+                    auth: text,
+                });
+                self.dismiss(window, cx);
+                if mode == SyncMode::Pull {
+                    self.update_worktree(project, command, revision, window, cx);
+                } else {
+                    self.run_git(command, cx);
+                }
             }
             Form::BranchFilter => {
                 let mut query = self
@@ -1597,6 +1659,10 @@ impl Workspace {
         };
         self.busy = true;
         self.git_error.clear();
+        let preserve = matches!(
+            command,
+            GitCommand::Transfer(_) | GitCommand::AddRemote { .. }
+        );
         let committed = matches!(command, GitCommand::Commit(_));
         self.message("Git…", false, cx);
         let job = cx.background_spawn(async move {
@@ -1618,7 +1684,11 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        this.git_report = None;
+                        if preserve {
+                            this.message(error.to_string(), true, cx);
+                        } else {
+                            this.git_report = None;
+                        }
                         this.git_error = format!("{error:#}");
                     }
                 }

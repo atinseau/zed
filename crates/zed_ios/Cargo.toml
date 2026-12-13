@@ -20,6 +20,7 @@ async-tar.workspace = true
 cloud_api_types.workspace = true
 extension.workspace = true
 futures.workspace = true
+fuzzy_nucleo.workspace = true
 flate2 = "1"
 reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots"]}
 raw-window-handle="0.6"

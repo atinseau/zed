@@ -32,6 +32,8 @@ mod html;
 mod html_wasm;
 #[path = "market.rs"]
 mod market;
+#[path = "palette.rs"]
+mod palette;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "search.rs"]
@@ -130,7 +132,7 @@ impl Document {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Git,
     Agent,
@@ -302,6 +304,7 @@ struct Workspace {
     entries: Vec<Entry>,
     tabs: Vec<Document>,
     tab_scroll: gpui::ScrollHandle,
+    palette: palette::Palette,
     action_scroll: gpui::ScrollHandle,
     skipped: Vec<String>,
     active: usize,
@@ -352,6 +355,7 @@ impl Workspace {
             entries: vec![],
             tabs: vec![],
             tab_scroll: gpui::ScrollHandle::new(),
+            palette: Default::default(),
             action_scroll: gpui::ScrollHandle::new(),
             skipped: vec![],
             active: 0,
@@ -472,6 +476,7 @@ impl Workspace {
                     match event {
                         EditorEvent::BufferEdited => {
                             if matches!(this.form, Some(Form::ActionFilter)) {
+                                this.palette.selected = None;
                                 this.action_scroll.scroll_to_item(0);
                                 cx.notify();
                             } else {
@@ -504,6 +509,7 @@ impl Workspace {
             self.panel = Panel::Actions;
             self.sidebar = true;
             self.compact_panel = true;
+            self.palette.selected = None;
             self.action_scroll.scroll_to_item(0);
         }
         self.form = Some(form);
@@ -1334,6 +1340,9 @@ impl Workspace {
 
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         let wide = self.wide_layout(window);
+        if panel == Panel::Actions {
+            self.capture_palette(window, cx);
+        }
         let browsing_actions =
             panel == Panel::Actions && wide && matches!(self.form, Some(Form::Find));
         if self.form.is_some() && !browsing_actions {
@@ -1497,13 +1506,22 @@ async fn install_editor_commands(
             if let Err(error) =
                 workspace.update_in(&mut context.clone(), |workspace, window, cx| {
                     // A menu, form or different tab may have opened since the last paint.
-                    if workspace.accepts_editor_commands(window, cx)
+                    if matches!(
+                        command,
+                        Command::Previous | Command::Next | Command::Confirm | Command::Dismiss
+                    ) {
+                        if editor_id != 0 && workspace.palette_target(window, cx) == editor_id {
+                            workspace.palette_key(command, window, cx);
+                        }
+                    } else if workspace.accepts_editor_commands(window, cx)
                         && workspace.tabs[workspace.active].editor.entity_id().as_u64() == editor_id
                     {
                         match command {
                             Command::Save => workspace.save(window, cx),
                             Command::Undo => workspace.edit("undo", window, cx),
                             Command::Redo => workspace.edit("redo", window, cx),
+                            Command::Palette => workspace.open_palette(window, cx),
+                            _ => {}
                         }
                     }
                 })

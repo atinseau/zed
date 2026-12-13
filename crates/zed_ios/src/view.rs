@@ -256,14 +256,33 @@ impl Workspace {
         };
         let mut rows = Vec::new();
         let mut heading = None;
-        let mut push = |caption: &'static str, action| {
+        let mut fallback = Vec::new();
+        let available = self.palette_actions();
+        let read_only = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.editor.read(cx).read_only(cx));
+        let mut push = |caption: &'static str, action: PanelAction| {
             if action == PanelAction::Heading {
                 heading = Some(caption);
                 return;
             }
+            if let PanelAction::Editor(name) = action
+                && (read_only && palette::needs_write(name)
+                    || available.is_some_and(|actions| !actions.contains_key(name)))
+            {
+                return;
+            }
             if !query.is_empty() {
                 let key = action_key(caption);
-                if !query.split_whitespace().all(|word| key.contains(word)) {
+                let identifier = action.identifier().to_lowercase();
+                if !query
+                    .split_whitespace()
+                    .all(|word| key.contains(word) || identifier.contains(word))
+                {
+                    if rows.is_empty() {
+                        fallback.push((caption, action, key, identifier));
+                    }
                     return;
                 }
             }
@@ -274,10 +293,28 @@ impl Workspace {
         };
         if filtering {
             push("Fichier", PanelAction::Heading);
-            push("Enregistrer", PanelAction::File("save"));
-            for (name, _, caption) in self.file_commands(false) {
-                push(caption, PanelAction::File(name));
+            if !read_only {
+                push("Enregistrer", PanelAction::File("save"));
             }
+            for (name, _, caption) in self.file_commands(false) {
+                if !read_only || matches!(name, "copy-as" | "check") {
+                    push(caption, PanelAction::File(name));
+                }
+            }
+            push("Chercher dans le fichier", PanelAction::File("find"));
+            if self.project.is_some() {
+                push("Nouveau fichier", PanelAction::File("new"));
+                push("Nouveau dossier", PanelAction::File("folder"));
+            }
+            push("Espace de travail", PanelAction::Heading);
+            push("Projets", PanelAction::Navigate(Panel::Projects));
+            if self.project.is_some() {
+                push("Fichiers", PanelAction::Navigate(Panel::Files));
+                push("Git", PanelAction::Navigate(Panel::Git));
+            }
+            push("Agent", PanelAction::Navigate(Panel::Agent));
+            push("Extensions", PanelAction::Navigate(Panel::Extensions));
+            push("Serveurs SSH", PanelAction::Navigate(Panel::Servers));
         }
         for &(caption, name) in COMMANDS {
             push(
@@ -288,6 +325,47 @@ impl Workspace {
                     PanelAction::Editor(name)
                 },
             );
+        }
+        if let Some(available) = available {
+            for &(group, actions) in palette::GROUPS {
+                if !actions.iter().any(|(_, name)| {
+                    available.contains_key(name) && (!read_only || !palette::needs_write(name))
+                }) {
+                    continue;
+                }
+                if query.is_empty() {
+                    push(group, PanelAction::Section(group));
+                    if self.palette.expanded != Some(group) {
+                        continue;
+                    }
+                } else {
+                    push(group, PanelAction::Heading);
+                }
+                for &(caption, name) in actions {
+                    push(caption, PanelAction::Editor(name));
+                }
+            }
+        }
+        // Preserve exact word matches in either order. For abbreviations use
+        // the desktop matcher and keep the higher-ranked alias of each command.
+        if rows.is_empty() && !fallback.is_empty() && query.len() <= 256 {
+            let candidates: Vec<_> = fallback
+                .iter()
+                .enumerate()
+                .flat_map(|(id, (_, _, caption, identifier))| {
+                    [caption, identifier]
+                        .map(|text| fuzzy_nucleo::StringMatchCandidate::new(id, text.clone()))
+                })
+                .collect();
+            let results = fuzzy_nucleo::match_strings(&candidates, &query, Default::default());
+            let mut shown = vec![false; fallback.len()];
+            for found in results {
+                let index = found.candidate_id;
+                if !std::mem::replace(&mut shown[index], true) {
+                    let (caption, action, ..) = fallback[index];
+                    rows.push((caption, action));
+                }
+            }
         }
         rows
     }
@@ -367,12 +445,12 @@ impl Workspace {
                     header = workspace_smoke::tap_filter(header);
                 }
                 list = list.track_scroll(&self.action_scroll);
+                let owner = self.tabs.get(self.active).map(|tab| tab.editor.entity_id());
                 let actions = self.action_rows(cx);
                 if actions.is_empty() {
                     list = list.child(div().p_3().text_color(rgb(MUTED)).child("Aucune action"));
                 }
-                #[cfg(target_env = "sim")]
-                let actions_filtered = actions.len() == 2;
+                let highlighted = self.highlighted(&actions, cx);
                 for (caption, action) in actions {
                     if action == PanelAction::Heading {
                         list = list.child(
@@ -384,11 +462,24 @@ impl Workspace {
                                 .child(caption),
                         );
                     } else {
-                        let command = row();
+                        let command =
+                            row()
+                                .gap_2()
+                                .when(matches!(action, PanelAction::Section(_)), |row| {
+                                    row.child(icon(
+                                        if self.palette.expanded == Some(caption) {
+                                            "chevron_down"
+                                        } else {
+                                            "chevron_right"
+                                        },
+                                        BLUE,
+                                    ))
+                                    .text_color(rgb(BLUE))
+                                });
                         #[cfg(target_env = "sim")]
                         let command = if self.touch_test
                             && matches!(self.form, Some(Form::ActionFilter))
-                            && actions_filtered
+                            && self.input.read(cx).text(cx) == "tout selec"
                             && action == PanelAction::Editor("SelectAll")
                         {
                             workspace_smoke::tap_command(command)
@@ -398,13 +489,31 @@ impl Workspace {
                         list = list.child(
                             command
                                 .id(caption)
+                                .when(highlighted == Some(action), |item| item.bg(rgb(SELECT)))
                                 .px_3()
                                 .min_h(px(44.))
                                 .hover(|element| element.bg(rgb(SELECT)))
                                 .active(|element| element.bg(rgb(SELECT)))
                                 .child(div().flex_1().min_w_0().whitespace_normal().child(caption))
+                                .when_some(action.shortcut(), |row, key| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(MUTED))
+                                            .child(key),
+                                    )
+                                })
                                 .on_click(cx.listener(move |workspace, _, window, cx| {
-                                    workspace.command(action, window, cx)
+                                    if owner.is_some()
+                                        && owner
+                                            == workspace
+                                                .tabs
+                                                .get(workspace.active)
+                                                .map(|tab| tab.editor.entity_id())
+                                    {
+                                        workspace.command(action, window, cx);
+                                    }
                                 })),
                         );
                     }
@@ -948,6 +1057,9 @@ impl Workspace {
         self.file_menu_open = false;
         match command {
             "save" => self.save(window, cx),
+            "find" => self.present(Form::Find, window, cx),
+            "new" => self.present(Form::File, window, cx),
+            "folder" => self.present(Form::Folder, window, cx),
             "copy-as" => self.present(Form::Copy, window, cx),
             "undo" | "redo" => self.edit(command, window, cx),
             _ => self.html_command(command, window, cx),
@@ -1018,6 +1130,11 @@ impl Workspace {
         menu
     }
     pub(super) fn command(&mut self, action: PanelAction, window: &mut Window, cx: &mut Cx) {
+        if let PanelAction::Section(title) = action {
+            self.palette.expanded = (self.palette.expanded != Some(title)).then_some(title);
+            cx.notify();
+            return;
+        }
         if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
             self.suspend_find();
             self.dismiss(window, cx);
@@ -1031,8 +1148,13 @@ impl Workspace {
         let name = match action {
             PanelAction::File(name) => return self.run_file_command(name, window, cx),
             PanelAction::Editor(name) => name,
-            PanelAction::Heading => return,
+            PanelAction::Navigate(panel) => return self.toggle(panel, window, cx),
+            PanelAction::Heading | PanelAction::Section(_) => return,
         };
+        if palette::needs_write(name) && tab.editor.read(cx).read_only(cx) {
+            self.message(storage::READ_ONLY, true, cx);
+            return;
+        }
         if name == "FoldAll" {
             // Each row takes a snapshot and can rescan indentation to EOF.
             // Bound both the snapshot count and the worst-case bytes scanned.
@@ -1049,14 +1171,33 @@ impl Workspace {
         }
         // Resolve editing commands against the same buffer anchors as UIKit and
         // the clipboard. Display commands need the folds to stay in place.
-        if !matches!(
-            name,
-            "ToggleFold" | "FoldAll" | "UnfoldAll" | "ToggleSoftWrap" | "SelectAll"
-        ) {
+        let display_only = name.starts_with("Fold")
+            || name.starts_with("Unfold")
+            || name.starts_with("Scroll")
+            || matches!(
+                name,
+                "SelectAll"
+                    | "ToggleFold"
+                    | "ToggleSoftWrap"
+                    | "ToggleLineNumbers"
+                    | "ToggleRelativeLineNumbers"
+                    | "ToggleIndentGuides"
+            );
+        if !display_only {
             tab.editor
                 .update(cx, |editor, cx| editor.unfold_ios_selections(cx));
         }
-        match editor_action(name, cx) {
+        let resolved = if matches!(name, "ToggleComments" | "SelectNext") {
+            editor_action(name, cx)
+        } else if let Some(actions) = self.palette_actions() {
+            actions
+                .get(name)
+                .map(|a| a.boxed_clone())
+                .context("Action indisponible pour ce document")
+        } else {
+            editor_action(name, cx)
+        };
+        match resolved {
             Ok(action) if hidden => self.pending_command = Some((tab.editor.clone(), action)),
             Ok(action) => window.dispatch_action(action, cx),
             Err(error) => self.message(error.to_string(), true, cx),
@@ -1350,6 +1491,7 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.prepare_palette(window, cx);
         let safe = window.insets().safe_area;
         let keyboard = keyboard_area(window);
         let width = window.viewport_size().width - safe.left - safe.right;
@@ -1381,7 +1523,8 @@ impl Render for Workspace {
                 .tabs
                 .get(self.active)
                 .filter(|_| self.accepts_editor_commands(window, cx));
-            commands.update(document, cx);
+            let filter = self.palette_target(window, cx);
+            commands.update(document, filter, cx);
         }
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.
@@ -1394,7 +1537,9 @@ impl Render for Workspace {
         {
             window.on_next_frame(move |window, cx| {
                 let focus = editor.focus_handle(cx);
-                if focus.is_focused(window) {
+                if focus.is_focused(window)
+                    && window.is_action_available_in(action.as_ref(), &focus, cx)
+                {
                     focus.dispatch_action(action.as_ref(), window, cx);
                 }
             });
@@ -1619,7 +1764,7 @@ impl Render for Workspace {
                 workspace.toggle(Panel::Projects, window, cx)
             }))
             .on_action(cx.listener(|workspace, _: &ShowActions, window, cx| {
-                workspace.toggle(Panel::Actions, window, cx)
+                workspace.open_palette(window, cx)
             }))
             .on_action(cx.listener(|workspace, _: &ShowServers, window, cx| {
                 workspace.toggle(Panel::Servers, window, cx)
@@ -1637,6 +1782,25 @@ impl Render for Workspace {
                     if workspace.form.is_some()
                         && !matches!(workspace.form, Some(Form::Close(..) | Form::Trust(..)))
                     {
+                        if matches!(workspace.form, Some(Form::ActionFilter)) {
+                            if workspace.palette_target(window, cx) == 0
+                                || event.keystroke.modifiers != gpui::Modifiers::default()
+                            {
+                                return;
+                            }
+                            let key = match event.keystroke.key.as_str() {
+                                "up" => Some(Command::Previous),
+                                "down" => Some(Command::Next),
+                                "escape" => Some(Command::Dismiss),
+                                "enter" => Some(Command::Confirm),
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                cx.stop_propagation();
+                                workspace.palette_key(key, window, cx);
+                                return;
+                            }
+                        }
                         match event.keystroke.key.as_str() {
                             "enter" => {
                                 cx.stop_propagation();
@@ -1734,6 +1898,38 @@ pub(super) enum PanelAction {
     Heading,
     Editor(&'static str),
     File(&'static str),
+    Section(&'static str),
+    Navigate(Panel),
+}
+
+impl PanelAction {
+    fn identifier(self) -> String {
+        match self {
+            Self::Editor(name) => format!("editor::{name}"),
+            Self::File("undo") => "editor::Undo".into(),
+            Self::File("redo") => "editor::Redo".into(),
+            Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
+            Self::File("new") => "workspace::NewFile".into(),
+            Self::File("copy-as") => "workspace::SaveAs".into(),
+            Self::File(command) => format!("workspace::{command}"),
+            Self::Navigate(Panel::Git) => "git_panel::ToggleFocus source control".into(),
+            Self::Navigate(Panel::Files) => "project_panel::ToggleFocus".into(),
+            Self::Navigate(Panel::Agent) => "agent::ToggleFocus".into(),
+            Self::Navigate(Panel::Servers) => "zed_mobile::ShowServers remote".into(),
+            Self::Navigate(Panel::Projects) => "zed_mobile::ShowProjects".into(),
+            Self::Navigate(Panel::Extensions) => "zed::Extensions".into(),
+            _ => String::new(),
+        }
+    }
+
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::File("undo") => Some("⌘Z"),
+            Self::File("redo") => Some("⇧⌘Z"),
+            Self::File("save") => Some("⌘S"),
+            _ => None,
+        }
+    }
 }
 
 fn action_key(text: &str) -> String {

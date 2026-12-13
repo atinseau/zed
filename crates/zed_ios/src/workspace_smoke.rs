@@ -1376,6 +1376,19 @@ async fn editor_shortcuts(
         commands.responder_ready(editor_id),
         "Missing text responder for {editor_id:?}"
     );
+    view.update_in(cx, |_, window, cx| -> Result<()> {
+        let mut names = window
+            .available_actions(cx)
+            .into_iter()
+            .map(|action| action.name())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        storage::atomic(
+            &storage::data().join("qa-focused.json"),
+            &serde_json::to_vec(&names)?,
+        )?;
+        Ok(())
+    })??;
     let check = |cx: &mut gpui::AsyncWindowContext, expected: &str, dirty: bool| {
         view.read_with(cx, |workspace, cx| -> Result<()> {
             let tab = workspace.tabs.first().context("Lost shortcut fixture")?;
@@ -1668,6 +1681,7 @@ async fn save_and_close_on_disk(
         }
         reopen_after_parent_swap(&view, &directory, cx).await?;
         editor_shortcuts(&view, &directory, cx).await?;
+        native_palette(&view, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -1836,4 +1850,225 @@ async fn save_and_close_on_disk(
     .await;
     std::fs::remove_dir_all(directory)?;
     result
+}
+
+async fn native_palette(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use view::PanelAction;
+    let original = "bravo\nalpha\nbravo";
+    let (editor, commands) = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        ensure!(workspace.tabs.is_empty());
+        workspace.open_document("palette.txt".into(), original.into(), window, cx);
+        window.request_virtual_keyboard();
+        Ok((
+            workspace.tabs[0].editor.clone(),
+            EditorCommands::for_window(window).context("UIKit")?,
+        ))
+    })??;
+    for (query, name, end, expected) in [
+        (
+            "editor: sort lines case sensitive",
+            "SortLinesCaseSensitive",
+            17,
+            "alpha\nbravo\nbravo",
+        ),
+        ("MAJUSCULES", "ConvertToUpperCase", 5, "BRAVO\nalpha\nbravo"),
+        (
+            "editor::SelectAllMatches",
+            "SelectAllMatches",
+            5,
+            "X\nalpha\nX",
+        ),
+    ] {
+        view.update_in(cx, |workspace, window, cx| {
+            workspace.focus(window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_text_range(0..end, window, cx)
+            });
+            window.request_virtual_keyboard();
+            cx.notify();
+        })?;
+        for _ in 0..200 {
+            if commands.responder_ready(editor.entity_id()) && commands.check_enabled(true).is_ok()
+            {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        commands.send(Command::Palette)?;
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            ensure!(matches!(workspace.form, Some(Form::ActionFilter)));
+            ensure!(workspace.input.focus_handle(cx).is_focused(window));
+            let registered = workspace
+                .palette_actions()
+                .context("No focused editor palette")?;
+            let mut ids = std::collections::BTreeSet::new();
+            for (_, id) in view::COMMANDS
+                .iter()
+                .chain(palette::GROUPS.iter().flat_map(|(_, rows)| rows.iter()))
+            {
+                if !id.is_empty() {
+                    ensure!(registered.contains_key(id), "Action missing from GPUI {id}");
+                    ensure!(ids.insert(id), "Duplicate editor command {id}");
+                }
+            }
+            ensure!(ids.len() == 126);
+            ensure!(
+                !workspace
+                    .action_rows(cx)
+                    .iter()
+                    .any(|(_, a)| *a == PanelAction::Editor(name))
+            );
+            if name == "SortLinesCaseSensitive" {
+                let section = PanelAction::Section("Opérations sur les lignes");
+                workspace.command(section, window, cx);
+                ensure!(
+                    workspace
+                        .action_rows(cx)
+                        .iter()
+                        .any(|(_, a)| *a == PanelAction::Editor(name))
+                );
+                workspace.command(section, window, cx);
+                workspace
+                    .input
+                    .update(cx, |input, cx| input.set_text("cnvrttoupper", window, cx));
+                let fuzzy = workspace.action_rows(cx);
+                ensure!(
+                    fuzzy
+                        .first()
+                        .is_some_and(|(_, a)| *a == PanelAction::Editor("ConvertToUpperCase")),
+                    "Fuzzy command lookup"
+                );
+                workspace
+                    .input
+                    .update(cx, |input, cx| input.set_text("source control", window, cx));
+                ensure!(
+                    workspace
+                        .action_rows(cx)
+                        .iter()
+                        .any(|(_, a)| *a == PanelAction::Navigate(Panel::Git)),
+                    "Missing Git destination"
+                );
+            }
+            workspace
+                .input
+                .update(cx, |input, cx| input.set_text(query, window, cx));
+            Ok(())
+        })??;
+        // Wait for UIKit's text responder as well as removal of the editor
+        // from the GPUI dispatch tree. Keyboard transitions can span frames.
+        let filter = view.read_with(cx, |workspace, _| workspace.input.entity_id())?;
+        for _ in 0..200 {
+            if commands.responder_ready(filter)
+                && view.update_in(cx, |_, window, cx| {
+                    !editor.focus_handle(cx).is_rendered(window)
+                })?
+            {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        ensure!(
+            commands.responder_ready(filter),
+            "Palette responder missing for {query}"
+        );
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            ensure!(!editor.focus_handle(cx).is_rendered(window));
+            let rows = workspace.action_rows(cx);
+            let matches: Vec<_> = rows
+                .iter()
+                .filter(|(_, action)| *action == PanelAction::Editor(name))
+                .collect();
+            ensure!(matches.len() == 1, "Missing or duplicate match {query}");
+            ensure!(workspace.highlighted(&rows, cx) == Some(PanelAction::Editor(name)));
+            Ok(())
+        })??;
+        if name == "SortLinesCaseSensitive" {
+            if std::env::var_os("ZED_IOS_PALETTE_CAPTURE").is_some() {
+                eprintln!("ZED_IOS_PALETTE_VISIBLE");
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+            }
+            commands.send(Command::Next)?;
+            view.read_with(cx, |workspace, cx| -> Result<()> {
+                ensure!(
+                    workspace.highlighted(&workspace.action_rows(cx), cx)
+                        == Some(PanelAction::Editor("SortLinesCaseInsensitive"))
+                );
+                Ok(())
+            })??;
+            commands.send(Command::Previous)?;
+        }
+        commands.send(Command::Confirm)?;
+        ensure!(view.read_with(cx, |workspace, _| workspace.pending_command.is_some())?);
+        for _ in 0..200 {
+            if view.read_with(cx, |_, cx| {
+                if name == "SelectAllMatches" {
+                    editor.read(cx).selections.count() == 2
+                } else {
+                    editor.read(cx).text(cx) == expected
+                }
+            })? {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        view.update_in(cx, |workspace, window, cx| -> Result<()> {
+            if name == "SelectAllMatches" {
+                ensure!(editor.read(cx).selections.count() == 2);
+                workspace.edit("X", window, cx);
+            }
+            ensure!(editor.read(cx).text(cx) == expected, "Result for {query}");
+            workspace.edit("undo", window, cx);
+            ensure!(editor.read(cx).text(cx) == original, "Undo {query}");
+            Ok(())
+        })??;
+    }
+    for _ in 0..200 {
+        if commands.responder_ready(editor.entity_id()) && commands.check_enabled(true).is_ok() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    commands.send(Command::Palette)?;
+    let filter = view.read_with(cx, |workspace, _| workspace.input.entity_id())?;
+    for _ in 0..200 {
+        if commands.responder_ready(filter) && commands.check_enabled(false).is_ok() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    commands.send(Command::Dismiss)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(
+            workspace.form.is_none()
+                && !workspace.compact_panel
+                && editor.focus_handle(cx).is_focused(window)
+        );
+        ensure!(editor.read(cx).text(cx) == original);
+        workspace.close(0, window, cx);
+        if workspace.form.is_some() {
+            workspace.discard(window, cx);
+        }
+        ensure!(workspace.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    eprintln!(
+        "ZED_IOS_PALETTE_OK 126 identifiers · fuzzy · UIKit · arrows · Return · Escape · groups · sort · uppercase · multi-cursor · undo"
+    );
+    Ok(())
 }

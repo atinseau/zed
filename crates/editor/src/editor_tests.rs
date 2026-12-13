@@ -8863,6 +8863,30 @@ async fn test_custom_newlines_cause_no_false_positive_diffs(
     });
 }
 
+// Reference cases for the same commands routed through UIKit in zed_ios.
+#[gpui::test]
+async fn test_duo_palette_reference(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("«bravo\nalpha\nbravoˇ»");
+    cx.update_editor(|e, window, cx| {
+        e.sort_lines_case_sensitive(&SortLinesCaseSensitive, window, cx)
+    });
+    cx.assert_editor_state("«alpha\nbravo\nbravoˇ»");
+
+    cx.set_state("«bravoˇ»\nalpha\nbravo");
+    cx.update_editor(|e, window, cx| e.convert_to_upper_case(&ConvertToUpperCase, window, cx));
+    cx.assert_editor_state("«BRAVOˇ»\nalpha\nbravo");
+
+    cx.set_state("«bravoˇ»\nalpha\nbravo");
+    cx.update_editor(|e, window, cx| e.select_all_matches(&SelectAllMatches, window, cx))
+        .unwrap();
+    cx.assert_editor_state("«bravoˇ»\nalpha\n«bravoˇ»");
+    cx.simulate_input("X");
+    cx.assert_editor_state("Xˇ\nalpha\nXˇ");
+}
+
 #[gpui::test]
 async fn test_manipulate_immutable_lines_with_single_selection(cx: &mut TestAppContext) {
     init_test(cx, |_| {});

@@ -6,6 +6,11 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedSave = 1,
     ZedUndo = 2,
     ZedRedo = 3,
+    ZedPalette = 4,
+    ZedPrevious = 5,
+    ZedNext = 6,
+    ZedConfirm = 7,
+    ZedDismiss = 8,
 };
 
 @class ZedEditorController;
@@ -23,6 +28,8 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 @property(nonatomic, copy) ZedPerformCommand performCommand;
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *editorCommands;
 @property(nonatomic, strong) ZedUndoManager *editorHistory;
+@property(nonatomic, copy) NSArray<UIKeyCommand *> *paletteCommands;
+@property(nonatomic) uint64_t paletteID;
 @end
 
 @implementation ZedEditorController
@@ -31,9 +38,38 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
     return self.childViewControllers.firstObject;
 }
 
-- (BOOL)zedCanEdit {
-    return self.editorHistory && self.viewIfLoaded.window.isKeyWindow &&
+- (BOOL)zedActive {
+    return self.viewIfLoaded.window.isKeyWindow &&
            !self.presentedViewController && !self.childViewControllers.firstObject.presentedViewController;
+}
+
+- (BOOL)zedCanEdit {
+    return self.editorHistory && [self zedActive];
+}
+
+- (BOOL)zedCanNavigate {
+    return self.paletteID && [self zedActive];
+}
+
+- (void)setPaletteID:(uint64_t)value {
+    BOOL enabled = _paletteID != 0;
+    _paletteID = value;
+    if (enabled == (value != 0)) return;
+    for (UIKeyCommand *command in self.paletteCommands) {
+        if (value) [self addKeyCommand:command];
+        else [self removeKeyCommand:command];
+    }
+}
+
+- (void)zedSelectResult:(UIKeyCommand *)sender {
+    if (![self zedCanNavigate]) return;
+    for (NSUInteger index = 0; index < self.paletteCommands.count; index++) {
+        UIKeyCommand *key = self.paletteCommands[index];
+        if ([key.input isEqualToString:sender.input] && key.modifierFlags == sender.modifierFlags) {
+            self.performCommand((ZedEditorCommand)(ZedPrevious + index), self.paletteID);
+            break;
+        }
+    }
 }
 
 // UIKit can route the standard shortcuts through the text responder's
@@ -43,9 +79,11 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
-    if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:)) {
+    if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:) ||
+        action == @selector(zedPalette:)) {
         return [self zedCanEdit];
     }
+    if (action == @selector(zedSelectResult:)) return [self zedCanNavigate];
     return [super canPerformAction:action withSender:sender];
 }
 
@@ -59,6 +97,10 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedRedo:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
+}
+
+- (void)zedPalette:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedPalette, self.editorHistory.editorID);
 }
 
 - (void)setEditorHistory:(ZedUndoManager *)history {
@@ -112,6 +154,15 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Enregistrer", @selector(zedSave:), @"s", UIKeyModifierCommand),
         editorCommand(@"Annuler", @selector(zedUndo:), @"z", UIKeyModifierCommand),
         editorCommand(@"Rétablir", @selector(zedRedo:), @"z", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
+    ];
+
+    // Order matches ZedPrevious through ZedDismiss.
+    controller.paletteCommands = @[
+        editorCommand(@"Résultat précédent", @selector(zedSelectResult:), UIKeyInputUpArrow, 0),
+        editorCommand(@"Résultat suivant", @selector(zedSelectResult:), UIKeyInputDownArrow, 0),
+        editorCommand(@"Exécuter", @selector(zedSelectResult:), @"\r", 0),
+        editorCommand(@"Fermer la palette", @selector(zedSelectResult:), UIKeyInputEscape, 0),
     ];
 
     // Keep GPUI's controller and text input subtree together. Their responder chain
@@ -134,9 +185,10 @@ static ZedEditorController *editorController(UIView *view) {
     return (ZedEditorController *)root;
 }
 
-void zed_update_editor_commands(UIView *view, uint64_t editorID, bool canUndo, bool canRedo) {
+void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo) {
     ZedEditorController *controller = editorController(view);
     if (!controller) return;
+    controller.paletteID = paletteID;
     if (!editorID) {
         controller.editorHistory = nil;
         return;
@@ -156,7 +208,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, bool canUndo, b
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 3) return false;
+    if (controller.editorCommands.count != 4) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -173,21 +225,25 @@ uint64_t zed_editor_responder_target(UIView *view) {
     // to the container, which would also work if it fell out of the chain.
     for (UIView *child in view.subviews) {
         if (child.isFirstResponder && [child conformsToProtocol:@protocol(UIKeyInput)]) {
-            return editorController(view).editorHistory.editorID;
+            ZedEditorController *controller = editorController(view);
+            if (controller.zedCanNavigate) return controller.paletteID;
+            return controller.editorHistory.editorID;
         }
     }
     return 0;
 }
 
 bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
-    if (!zed_editor_responder_target(view) || !zed_check_editor_commands(view, true)) return false;
-
-    SEL action = command == ZedSave ? @selector(zedSave:) :
-        (command == ZedUndo ? @selector(zedUndo:) : @selector(zedRedo:));
-    NSString *input = command == ZedSave ? @"s" : @"z";
-    UIKeyModifierFlags flags = UIKeyModifierCommand;
-    if (command == ZedRedo) flags |= UIKeyModifierShift;
     ZedEditorController *controller = editorController(view);
+    BOOL palette = command >= ZedPrevious && command <= ZedDismiss;
+    if (!zed_check_editor_commands(view, !palette)) return false;
+    if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
+    SEL action = palette ? @selector(zedSelectResult:) : command == ZedPalette ? @selector(zedPalette:) :
+        command == ZedSave ? @selector(zedSave:) : command == ZedUndo ? @selector(zedUndo:) : @selector(zedRedo:);
+    NSString *input = palette ? @[UIKeyInputUpArrow, UIKeyInputDownArrow, @"\r", UIKeyInputEscape][command - ZedPrevious] :
+        command == ZedPalette ? @"p" : command == ZedSave ? @"s" : @"z";
+    UIKeyModifierFlags flags = palette ? 0 : UIKeyModifierCommand;
+    if (command == ZedRedo || command == ZedPalette) flags |= UIKeyModifierShift;
     for (UIKeyCommand *key in controller.keyCommands) {
         if ([key.input isEqualToString:input] && key.modifierFlags == flags &&
             key.action == action && key.wantsPriorityOverSystemBehavior) {

@@ -210,6 +210,40 @@ test("reject unsavable formatted output", () => {
     assert.match(request("format", "\uFEFF" + prefix + body).error, /2 Mio/)
 })
 
+test("check literal HTML content without hiding unclosed tags outside it", () => {
+    for (const source of [
+        "<textarea><div></textarea>",
+        "<title><div></title>",
+        "<template><TEXTAREA>🦀\n<script></TEXTAREA></template>",
+        "<section><textarea></section><b></textarea></section>",
+        "<iframe><div></iframe>",
+    ]) {
+        assert.deepEqual(request("check", source).items, [], source)
+        const text = source + "\n<div>"
+        const start = text.lastIndexOf("<div>")
+        const line = text.split("\n").length
+        assert.deepEqual(request("check", text).items, [
+            {start, end: start, label: "L" + line + " · <div> non fermée"},
+        ], source)
+    }
+})
+
+test("enforce the nesting limit when apparent closing tags are literal text", () => {
+    const source = "<div><textarea></div></textarea>"
+    assert.match(request("check", source.repeat(129)).error, /complexe/)
+    assert.deepEqual(request("check", source + "</div>").items, [])
+})
+
+test("keep parse errors and real markup diagnostics around literal text", () => {
+    const text = "<textarea><div>"
+    const {items} = request("check", text)
+    assert.ok(items.some(item => item.code === "eof-in-element-that-can-contain-only-text"))
+    assert.ok(items.some(item => item.label.includes("<textarea> non fermée")))
+    assert.ok(!items.some(item => item.label.includes("<div>")))
+    const svg = "<svg><title><b></title></svg>"
+    assert.ok(request("check", svg).items.some(item => item.label.includes("<b> non fermée")))
+})
+
 test("French diagnostics keep the parse5 code and UTF-16 position", () => {
     const text = "🦀\n<title"
     const issue = request("check", text).items.find(item => item.code === "eof-in-tag")

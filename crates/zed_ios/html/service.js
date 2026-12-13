@@ -1,6 +1,6 @@
 import {CompletionItemKind, getLanguageService, ScannerState, TokenType} from 'vscode-html-languageservice'
 import {TextDocument} from 'vscode-languageserver-textdocument'
-import {parseFragment} from 'parse5'
+import {html as htmlSyntax, parseFragment} from 'parse5'
 
 const service=getLanguageService()
 const optional=new Set("html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th".split(" "))
@@ -127,6 +127,30 @@ function diagnostic(code) {
     return "Vérifiez la syntaxe HTML à cet endroit"
 }
 
+// Literal tags can also close an ancestor or hide later markup from the
+// language service. Mask them before its parse, keeping UTF-16 offsets intact.
+function maskLiteralContent(text, onParseError) {
+    const nodes = [parseFragment(text, {sourceCodeLocationInfo: true, onParseError})]
+    let masked
+    while (nodes.length) {
+        const node = nodes.pop()
+        const tag = node.tagName
+        if (node.namespaceURI === htmlSyntax.NS.HTML &&
+            (tag === "textarea" || tag === "title" || htmlSyntax.hasUnescapedText(tag, true))) {
+            const location = node.sourceCodeLocation
+            const start = location.startTag.endOffset
+            const end = location.endTag?.startOffset ?? text.length
+            if (text.slice(start, end).includes("<")) {
+                masked ??= text.split("")
+                masked.fill(" ", start, end)
+            }
+        } else {
+            for (const child of node.content?.childNodes ?? node.childNodes ?? []) nodes.push(child)
+        }
+    }
+    return masked ? masked.join("") : text
+}
+
 function run({op,text,cursor}){
     if (!withinStructureBudget(text)) {
         return {error: op === "format" ? "Document trop complexe à formater" : "Document trop complexe à analyser"}
@@ -147,8 +171,6 @@ function run({op,text,cursor}){
             throw error
         }
     }
-    const position=doc.positionAt(cursor)
-    const html=service.parseHTMLDocument(doc)
     if(op==="check"){
         const issues=[]
         function report(offset,label,code){
@@ -156,8 +178,14 @@ function run({op,text,cursor}){
             const line=doc.positionAt(offset).line+1
             issues.push({start:offset,end:offset,code,label:"L"+line+" · "+label})
         }
-        parseFragment(text,{onParseError:e=>report(e.startOffset,diagnostic(e.code),e.code)})
-        const nodes=[...html.roots]
+        const masked = maskLiteralContent(text, error => {
+            report(error.startOffset, diagnostic(error.code), error.code)
+        })
+        if (masked !== text && !withinStructureBudget(masked)) {
+            return {error: "Document trop complexe à analyser"}
+        }
+        const markup = masked === text ? doc : TextDocument.create(doc.uri, doc.languageId, doc.version, masked)
+        const nodes = [...service.parseHTMLDocument(markup).roots]
         while(nodes.length && issues.length<40){
             const node=nodes.pop()
             if(!node.closed && node.tag && !optional.has(node.tag.toLowerCase())){
@@ -167,6 +195,8 @@ function run({op,text,cursor}){
         }
         return {items:issues.sort((a,b)=>a.start-b.start)}
     }
+    const position=doc.positionAt(cursor)
+    const html=service.parseHTMLDocument(doc)
     const items=[]
     // After </ only doComplete supplies a replacement range for the tag name.
     if (text[cursor - 1] === ">") {

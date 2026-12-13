@@ -1166,12 +1166,14 @@ pub(super) fn installed_html() -> Result<Package> {
 #[cfg(target_env = "sim")]
 pub(super) fn check_fixtures(cx: &App) -> Result<()> {
     let signed = url::Url::parse("https://example.invalid/?signature=secret")?;
-    let error = reqwest::blocking::Client::new()
+    let error = reqwest::Client::builder()
+        .build()?
         .get("://")
         .build()
         .err()
         .context("missing URL error")?
         .with_url(signed);
+    ensure!(error.is_builder() && error.url().is_some());
     let message = format!("{:#}", network_error(error));
     ensure!(
         !message.contains("secret")

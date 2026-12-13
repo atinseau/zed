@@ -14,7 +14,7 @@ cloud_api_types.workspace = true
 extension.workspace = true
 futures.workspace = true
 flate2 = "1"
-reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots","blocking"]}
+reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots"]}
 raw-window-handle="0.6"
 block2 = "0.6.2"
 objc2 = "0.6.3"

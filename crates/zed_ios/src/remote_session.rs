@@ -143,6 +143,11 @@ impl Workspace {
         let (Some(key), Some(root)) = (remote.session_id(&self.settings), remote.root_id()) else {
             return;
         };
+        self.settings.visit_remote(remote);
+        if self.tabs.is_empty() {
+            self.settings.checkpoint(cx);
+            return;
+        }
         let paths = self.session_paths();
         let Some(layout) = self.layout_snapshot(&key, &paths, cx) else {
             return;

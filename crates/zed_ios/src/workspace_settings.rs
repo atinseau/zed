@@ -88,8 +88,10 @@ impl WorkspaceSettings {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        let mut values = Settings::load()?;
+        values.migrate_recents();
         Ok(Self {
-            values: Settings::load()?,
+            values,
             readable: true,
             ..Default::default()
         })
@@ -109,6 +111,8 @@ impl WorkspaceSettings {
             open_tabs: self.open_tabs.clone(),
             layout: self.layout.clone(),
             ssh_sessions: self.ssh_sessions.clone(),
+            recent_projects: self.recent_projects.clone(),
+            recents_initialized: self.recents_initialized,
             editor_theme: self.editor_theme.clone(),
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
@@ -144,6 +148,7 @@ impl WorkspaceSettings {
             .collect::<Vec<_>>();
         for server in removed {
             self.values.forget_session(&server);
+            self.values.forget_recent_remote(&server);
         }
         self.values.servers = saved.servers;
         self.values.pins = saved.pins;
@@ -203,6 +208,7 @@ impl Profiles {
 
     fn forget(settings: &mut Settings, remote: &Remote) {
         settings.forget_session(remote);
+        settings.forget_recent_remote(remote);
         settings.servers.retain(|saved| !saved.same_profile(remote));
     }
 

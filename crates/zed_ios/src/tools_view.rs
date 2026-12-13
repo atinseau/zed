@@ -2059,3 +2059,145 @@ impl Workspace {
         panel.child(list)
     }
 }
+
+impl Workspace {
+    pub(super) fn recents_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        use theme::ActiveTheme;
+        let header = header
+            .pl_1()
+            .h(px(46.))
+            .child(form_field(cx.theme()).child(self.input.clone()))
+            .child(
+                button(
+                    cx,
+                    "recents-keyboard",
+                    "keyboard",
+                    "",
+                    MUTED,
+                    |_, window, _| window.dismiss_virtual_keyboard(),
+                )
+                .size(px(44.)),
+            );
+        let panel = panel
+            .key_context("RecentProjects")
+            .on_action(
+                cx.listener(|w, _: &recents::ToggleActionsMenu, _, cx| w.toggle_recent_menu(cx)),
+            )
+            .on_action(
+                cx.listener(|w, _: &recents::RemoveSelected, _, cx| w.remove_selected_recent(cx)),
+            );
+        let header = header.child(
+            button(
+                cx,
+                "recent-actions",
+                "ellipsis",
+                "",
+                if self.recents.menu.is_some() {
+                    BLUE
+                } else {
+                    MUTED
+                },
+                |w, _, cx| w.toggle_recent_menu(cx),
+            )
+            .size(px(44.)),
+        );
+        if let Some(selected) = self.recents.menu {
+            let mut menu = div()
+                .id("recent-sources")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll();
+            for (i, (glyph, title)) in [
+                ("folder", "Projets sur mon iPhone"),
+                ("server", "Serveurs SSH"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                menu = menu.child(
+                    row()
+                        .id(("recent-source", i))
+                        .px_3()
+                        .gap_2()
+                        .h(px(48.))
+                        .when(i == selected, |r| r.bg(rgb(SELECT)))
+                        .child(icon(glyph, BLUE))
+                        .child(label(title))
+                        .child(icon("chevron_right", MUTED))
+                        .on_click(
+                            cx.listener(move |w, _, window, cx| w.recent_source(i, window, cx)),
+                        ),
+                );
+            }
+            return panel.child(header).child(menu);
+        }
+        let mut list = div()
+            .id("recent-results")
+            .track_scroll(&self.recents.scroll)
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll();
+        let rows = self.recent_rows(cx);
+        if rows.is_empty() {
+            let message = if self.input.read(cx).text(cx).trim().is_empty() {
+                "Aucun autre projet récent"
+            } else {
+                "Aucun projet trouvé"
+            };
+            list = list.child(note(message, MUTED));
+        }
+        let selected = self.recents.selected.min(rows.len().saturating_sub(1));
+        for (index, item) in rows.into_iter().enumerate() {
+            let key = item.key;
+            let remove = key.clone();
+            let open = row()
+                .id(("recent-project", index))
+                .pl_3()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .h(px(56.))
+                .child(icon(
+                    if item.remote { "server" } else { "folder" },
+                    if item.available { BLUE } else { MUTED },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().truncate().child(item.title))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(if item.available { MUTED } else { ORANGE }))
+                                .child(item.detail),
+                        ),
+                )
+                .on_click(cx.listener(move |w, _, window, cx| w.select_recent(&key, window, cx)));
+            let row = row()
+                .h(px(56.))
+                .when(index == selected, |r| r.bg(rgb(SELECT)))
+                .child(open)
+                .child(
+                    button(
+                        cx,
+                        ("forget-recent", index),
+                        "close",
+                        "",
+                        MUTED,
+                        move |w, _, cx| w.remove_recent(&remove, cx),
+                    )
+                    .size(px(44.)),
+                );
+            #[cfg(target_env = "sim")]
+            let row = if index == 0 {
+                workspace_smoke::locate_recent(row)
+            } else {
+                row
+            };
+            list = list.child(row);
+        }
+        panel.child(header).child(list)
+    }
+}

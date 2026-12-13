@@ -193,7 +193,7 @@ fn endpoint(host: &str, port: u16) -> String {
     format!("[{host}]:{port}")
 }
 
-type DirectoryIdentity = (u64, u64);
+pub(crate) type DirectoryIdentity = (u64, u64);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -204,6 +204,10 @@ pub struct LocalProject {
 }
 
 impl LocalProject {
+    pub(crate) fn identity(&self) -> Option<DirectoryIdentity> {
+        self.identity.get().copied()
+    }
+
     fn new(name: String) -> Self {
         Self {
             name,
@@ -220,6 +224,14 @@ pub enum Project {
 impl Project {
     pub fn local(name: String) -> Self {
         Self::Local(LocalProject::new(name))
+    }
+
+    pub(crate) fn resume_local(name: String, identity: Option<DirectoryIdentity>) -> Self {
+        let local = LocalProject::new(name);
+        if let Some(identity) = identity {
+            let _ = local.identity.set(identity);
+        }
+        Self::Local(local)
     }
 
     // Only an explicit project open may select a new target for an alias.
@@ -299,6 +311,13 @@ pub struct Settings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub ssh_sessions: Vec<crate::ios::remote_session::Saved>,
+    #[serde(
+        default,
+        deserialize_with = "crate::ios::recents::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub recent_projects: Vec<crate::ios::recents::Record>,
+    pub recents_initialized: bool,
     pub editor_theme: Option<String>,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,

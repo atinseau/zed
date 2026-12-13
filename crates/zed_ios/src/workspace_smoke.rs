@@ -7315,6 +7315,9 @@ async fn run_resume_stage(
 ) -> Result<()> {
     use std::time::Duration;
     wait_for_storage(view, cx).await?;
+    if stage.starts_with("ssh-recent-") {
+        return recent_stage(view, stage, id, cx).await;
+    }
     let remote = view.read_with(cx, |w, cx| -> Result<Remote> {
         ensure!(
             matches!(w.project, Some(Project::Local(_)))
@@ -7495,5 +7498,285 @@ fn ensure_tab(w: &Workspace, path: &str) -> Result<()> {
         "Open {path}: {}",
         w.notice
     );
+    Ok(())
+}
+
+thread_local! {
+    static RECENT_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static RECENT_REMOVE:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_recent(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| {
+        RECENT_POINT.set(b.first().map(|b| b.center()));
+        RECENT_REMOVE.set(b.get(1).map(|b| b.center()));
+    })
+}
+
+async fn picker_keystroke(
+    view: &gpui::WeakEntity<Workspace>,
+    key: &'static str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            let _ = tx.send(window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+        });
+        cx.notify();
+    })?;
+    ensure!(rx.await?, "Unbound {key}");
+    Ok(())
+}
+async fn recent_stage(
+    view: &gpui::WeakEntity<Workspace>,
+    stage: &str,
+    id: uuid::Uuid,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use std::time::Duration;
+    let home = format!("QA-{id}");
+    let project = format!("clock-{}", &id.to_string()[..6]);
+    let pause = Duration::from_millis(330);
+    let at_home = |w: &Workspace, cx: &App| {
+        matches!(&w.project,Some(Project::Local(local)) if local.name==home)
+            && w.tabs.len() == 1
+            && w.tabs[0].editor.read(cx).text(cx) == "local\n"
+    };
+    ensure!(view.read_with(cx, at_home)?, "Expected startup project");
+    if stage == "ssh-recent-seed" {
+        view.update_in(cx, |w, window, cx| w.open_local(&project, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        for path in ["lib.rs", "src/total.rs"] {
+            view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+            wait_for_storage(view, cx).await?;
+        }
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(w.tabs.len() == 2, "Seed: {}", w.notice);
+            w.toggle_pin(0, cx);
+            w.activate(0, window, cx);
+            w.pane_command("pane::SplitRight", window, cx);
+            w.activate(1, window, cx);
+            w.tabs[1]
+                .editor
+                .update(cx, |e, cx| e.set_selected_text_range(3..8, window, cx));
+            Ok(())
+        })??;
+        index_key(view, "alt-cmd-o", cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(matches!(w.form, Some(Form::Recents)) && w.recent_rows(cx).len() == 2);
+            w.input
+                .update(cx, |e, cx| e.set_text("duo.txt", window, cx));
+            ensure!(w.recent_rows(cx).len() == 1, "Path filter");
+            w.submit_return(window, cx);
+            Ok(())
+        })??;
+    } else if stage == "ssh-recent-round" {
+        index_key(view, "alt-cmd-o", cx).await?;
+        let (commands, filter) = view.update_in(cx, |w, window, cx| -> Result<_> {
+            ensure!(matches!(w.form, Some(Form::Recents)));
+            w.input.update(cx, |e, cx| e.set_text("clck", window, cx));
+            Ok((
+                EditorCommands::for_window(window).context("UIKit")?,
+                w.input.entity_id(),
+            ))
+        })??;
+        wait_responder(&commands, filter, false, cx).await?;
+        cx.background_executor().timer(pause).await;
+        view.read_with(cx, |w, cx| -> Result<()> {
+            let rows = w.recent_rows(cx);
+            ensure!(
+                rows.len() == 2
+                    && rows.iter().all(|r| r.title == project && r.available)
+                    && rows[0].remote != rows[1].remote,
+                "Homonyms: {:?}",
+                rows.iter()
+                    .map(|r| (&r.title, &r.detail))
+                    .collect::<Vec<_>>()
+            );
+            Ok(())
+        })??;
+        picker_keystroke(view, "cmd-k", cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| w.recents.menu == Some(0))?,
+            "Menu shortcut"
+        );
+        commands.send(Command::Next)?;
+        ensure!(view.read_with(cx, |w, _| w.recents.menu == Some(1))?);
+        commands.send(Command::Dismiss)?;
+        commands.send(Command::Next)?;
+        ensure!(view.read_with(cx, |w, _| w.recents.selected == 1)?);
+        commands.send(Command::Previous)?;
+        commands.send(Command::Dismiss)?;
+        ensure!(view.read_with(cx, |w, cx| w.form.is_none()
+            && !w.compact_panel
+            && at_home(w, cx))?);
+        index_key(view, "ctrl-r", cx).await?;
+        cx.background_executor().timer(pause).await;
+        ensure!(view.read_with(cx, |w, cx| {
+            w.recent_rows(cx)
+                .first()
+                .is_some_and(|r| r.title == project && !r.remote)
+        })?);
+        view.update_in(cx, |_, window, _| window.dismiss_virtual_keyboard())?;
+        storage::atomic(
+            &storage::data().join(format!("qa-recents-{id}.ok")),
+            b"ready",
+        )?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1700))
+            .await;
+        tap_control(view, &RECENT_POINT, cx).await?;
+        wait_for_storage(view, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(
+                matches!(&w.project,Some(Project::Local(l)) if l.name==project)
+                    && w.tabs.len() == 2
+                    && w.active == 1
+                    && w.tabs[0].pinned,
+                "Local: {}",
+                w.notice
+            );
+            ensure!(
+                w.split
+                    .as_ref()
+                    .is_some_and(|s| s.columns && s.other_index(w) == Some(0))
+            );
+            let e = &w.tabs[1].editor;
+            ensure!(e.read(cx).text(cx) == "fn total() { local_changed(); }\n");
+            ensure!(
+                e.update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                    .map(|s| s.range)
+                    == Some(3..8)
+            );
+            Ok(())
+        })??;
+        index_key(view, "ctrl-r", cx).await?;
+        let filter = view.update_in(cx, |w, window, cx| {
+            w.input
+                .update(cx, |e, cx| e.set_text("127.0.0.1", window, cx));
+            w.input.entity_id()
+        })?;
+        wait_responder(&commands, filter, false, cx).await?;
+        ensure!(view.read_with(cx, |w, cx| w.recent_rows(cx).len() == 1
+            && w.recent_rows(cx)[0].remote)?);
+        commands.send(Command::Confirm)?;
+        wait_for_storage(view, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure_tab(w, "src/total.rs")?;
+            ensure!(
+                w.tabs[w.active].editor.read(cx).text(cx) == "fn total() { changed(); }\n"
+                    && w.split.as_ref().is_some_and(|s| !s.columns)
+            );
+            w.open_local(&home, window, cx);
+            Ok(())
+        })??;
+    } else if stage == "ssh-recent-remove" {
+        index_key(view, "alt-cmd-o", cx).await?;
+        view.update_in(cx, |w, window, cx| {
+            w.input
+                .update(cx, |e, cx| e.set_text("src/total.rs", window, cx));
+        })?;
+        cx.background_executor().timer(pause).await;
+        ensure!(view.read_with(cx, |w, cx| w.recent_rows(cx).len() == 1
+            && !w.recent_rows(cx)[0].remote)?);
+        tap_control(view, &RECENT_REMOVE, cx).await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            ensure!(
+                w.recent_rows(cx).is_empty()
+                    && w.settings.servers.len() == 1
+                    && w.settings.ssh_sessions.len() == 1
+            );
+            w.input
+                .update(cx, |e, cx| e.set_text("history", window, cx));
+            Ok(())
+        })??;
+        cx.background_executor().timer(pause).await;
+        for (n, i) in [0, 11, 21].into_iter().enumerate() {
+            view.update_in(cx, |w, _, cx| {
+                w.recents.scroll.scroll_to_item(if i == 0 {
+                    0
+                } else if i == 11 {
+                    12
+                } else {
+                    21
+                });
+                cx.notify();
+            })?;
+            cx.background_executor().timer(pause).await;
+            let before = view.update_in(cx, |w, _, cx| -> Result<_> {
+                let row = w.recent_rows(cx);
+                let before = w.recents.scroll.offset().y;
+                ensure!(
+                    row.len() >= 22 && (i == 0 || before < px(-50.)),
+                    "Scroll {i}: {before:?} n={}",
+                    row.len()
+                );
+                w.recents.selected = i;
+                Ok(before)
+            })??;
+            picker_keystroke(view, "shift-backspace", cx).await?;
+            view.read_with(cx, |w, cx| -> Result<()> {
+                let query = w.input.read(cx).text(cx);
+                let count = w.recent_rows(cx).len();
+                ensure!(
+                    query == "history" && count == 23 - n && w.recents.selected < count,
+                    "Remove {i}: query={query:?} count={count}"
+                );
+                Ok(())
+            })??;
+            cx.background_executor().timer(pause).await;
+            let after = view.read_with(cx, |w, _| w.recents.scroll.offset().y)?;
+            ensure!(
+                after == before || (i == 21 && after > before && after <= before + px(57.)),
+                "Scroll {i} {before:?} → {after:?}"
+            );
+        }
+        picker_keystroke(view, "cmd-k", cx).await?;
+        picker_keystroke(view, "down", cx).await?;
+        picker_keystroke(view, "enter", cx).await?;
+        ensure!(
+            view.read_with(cx, |w, _| w.form.is_none() && w.panel == Panel::Servers)?,
+            "Open SSH panel"
+        );
+    } else {
+        index_key(view, "ctrl-r", cx).await?;
+        cx.background_executor().timer(pause).await;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            let offline = stage == "ssh-recent-offline";
+            let row = w
+                .recent_rows(cx)
+                .into_iter()
+                .find(|r| r.remote == offline && r.title == project)
+                .context("Missing target")?;
+            w.select_recent(&row.key, window, cx);
+            ensure!(w.busy, "Not launched: {}", w.notice);
+            if stage == "ssh-recent-race" {
+                w.tabs[0].editor.update(cx, |e, cx| {
+                    e.replace_text_in_range(None, "typed", window, cx)
+                });
+            }
+            Ok(())
+        })??;
+        wait_for_storage(view, cx).await?;
+        return view.read_with(cx, |w, cx| {
+            ensure!(
+                w.error && matches!(&w.project,Some(Project::Local(p)) if p.name==home),
+                "Lost local project: {}",
+                w.notice
+            );
+            if stage == "ssh-recent-race" {
+                ensure!(w.tabs[0].dirty && w.tabs[0].editor.read(cx).text(cx).contains("typed"))
+            } else {
+                ensure!(at_home(w, cx))
+            }
+            if stage == "ssh-recent-replaced" {
+                ensure!(w.notice.contains("dossier local a changé"), "{}", w.notice)
+            }
+            Ok(())
+        })?;
+    }
+    wait_for_storage(view, cx).await?;
+    cx.background_executor().timer(pause).await;
+    ensure!(view.read_with(cx, at_home)?, "Return home");
     Ok(())
 }

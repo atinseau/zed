@@ -28,7 +28,7 @@ impl Workspace {
         }
         if matches!(
             self.form,
-            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+            Some(Form::ActionFilter | Form::Recents | Form::QuickOpen | Form::Symbols)
         ) && self.input.focus_handle(cx).is_focused(window)
             && !self.menu_open
             && !self.file_menu_open
@@ -98,6 +98,10 @@ impl Workspace {
         }
         if matches!(self.form, Some(Form::Symbols)) {
             self.symbol_key(command, window, cx);
+            return;
+        }
+        if matches!(self.form, Some(Form::Recents)) {
+            self.recent_key(command, window, cx);
             return;
         }
         if matches!(self.form, Some(Form::QuickOpen)) {

@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "recents.rs"]
+pub(crate) mod recents;
 #[path = "remote_session.rs"]
 pub(crate) mod remote_session;
 #[path = "tab_session.rs"]
@@ -190,6 +192,7 @@ enum Panel {
 #[derive(Clone)]
 enum Form {
     QuickOpen,
+    Recents,
     Symbols,
     Rename,
     GoToLine,
@@ -290,8 +293,11 @@ struct Session {
 }
 
 impl Session {
-    fn read(name: String, active: String, mut paths: Vec<String>) -> Result<Self> {
-        let project = Project::local(name);
+    #[cfg(target_env = "sim")]
+    fn read(name: String, active: String, paths: Vec<String>) -> Result<Self> {
+        Self::read_in(Project::local(name), active, paths)
+    }
+    fn read_in(project: Project, active: String, mut paths: Vec<String>) -> Result<Self> {
         let mut directory = parent(&active).to_owned();
         let list = |path: &str| list_directory(&project, path, None);
         let listing = list(&directory).or_else(|error| {
@@ -359,6 +365,7 @@ struct Workspace {
     position_task: Option<gpui::Task<()>>,
     settings: WorkspaceSettings,
     profiles: Profiles,
+    recents: recents::Picker,
     project: Option<Project>,
     locals: Vec<String>,
     project_refresh: Option<gpui::Task<()>>,
@@ -422,6 +429,7 @@ impl Workspace {
             git_report: None,
             git_error: String::new(),
             profiles: Profiles::default(),
+            recents: Default::default(),
             market: market::Market::default(),
             html_items: vec![],
             html_generation: 0,
@@ -516,7 +524,7 @@ impl Workspace {
         self.notice.clear();
         if matches!(
             self.form,
-            Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+            Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
         ) {
             self.dismiss(window, cx);
         }
@@ -572,6 +580,7 @@ impl Workspace {
                 "Filtrer les résultats"
             }
             Form::Symbols => "Chercher un symbole",
+            Form::Recents => "Nom, chemin ou serveur",
             Form::QuickOpen => "Nom ou chemin:ligne",
             Form::Rename => "Nouveau nom",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
@@ -632,6 +641,8 @@ impl Workspace {
                         EditorEvent::BufferEdited => {
                             if matches!(this.form, Some(Form::QuickOpen)) {
                                 this.filter_paths(cx);
+                            } else if matches!(this.form, Some(Form::Recents)) {
+                                this.filter_recents(cx);
                             } else if matches!(this.form, Some(Form::Symbols)) {
                                 this.filter_symbols(cx);
                             } else if matches!(this.form, Some(Form::Rename)) {
@@ -697,6 +708,9 @@ impl Workspace {
         {
             self.sidebar = sidebar;
             self.compact_panel = compact;
+        }
+        if let Some(previous) = self.recents.previous.take() {
+            (self.sidebar, self.compact_panel) = previous;
         }
         if let Some(state) = self.rename.take() {
             (self.sidebar, self.compact_panel) = state.previous;
@@ -990,6 +1004,7 @@ impl Workspace {
             // Return reveals more results. Only a tap should run an action.
             Form::Rename => self.submit_rename(input, window, cx)?,
             Form::Symbols => self.symbol_key(Command::Confirm, window, cx),
+            Form::Recents => self.recent_key(Command::Confirm, window, cx),
             Form::QuickOpen => self.finder_key(Command::Confirm, window, cx),
             Form::GoToLine => {
                 let target = finder::Position::parse_line(&text)?;
@@ -1394,6 +1409,7 @@ impl Workspace {
         }
         if let Some(Project::Local(local)) = &self.project {
             let paths = self.session_paths();
+            self.settings.visit_local(local);
             self.settings.layout = self.layout_snapshot(&local.name, &paths, cx);
             self.settings.open_tabs = paths;
             self.settings.recent = Some((
@@ -1962,12 +1978,26 @@ impl Workspace {
             return;
         };
         let paths = self.settings.open_tabs.clone();
+        let project = self.settings.recent_local(&name);
+        self.load_local_session(project, active, paths, false, window, cx);
+    }
+
+    fn load_local_session(
+        &mut self,
+        project: Project,
+        active: String,
+        paths: Vec<String>,
+        switching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         self.message("Restauration des onglets…", false, cx);
-        let job = cx.background_spawn(async move { Session::read(name, active, paths) });
+        let job = cx.background_spawn(async move { Session::read_in(project, active, paths) });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = job.await;
             if let Err(error) = workspace.update_in(cx, |workspace, window, cx| match result {
+                Ok(session) if switching => workspace.stage_session(session, true, window, cx),
                 Ok(session) => workspace.restore_session(session, window, cx),
                 Err(error) => {
                     workspace.busy = false;
@@ -1981,15 +2011,27 @@ impl Workspace {
     }
 
     fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let switching = matches!(session.project, Project::Server(_));
+        self.stage_session(session, switching, window, cx);
+    }
+
+    fn stage_session(
+        &mut self,
+        session: Session,
+        switching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.position_task = None;
         self.busy = true;
-        self.restore_next_tab(session, Vec::new(), window, cx);
+        self.restore_next_tab(session, Vec::new(), switching, window, cx);
     }
 
     fn restore_next_tab(
         &mut self,
         mut session: Session,
         mut tabs: Vec<Document>,
+        switching: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1999,13 +2041,13 @@ impl Workspace {
             tabs.push(self.create_document(path, text, Some(&session.project), window, cx));
             if !session.documents.is_empty() {
                 cx.on_next_frame(window, move |workspace, window, cx| {
-                    workspace.restore_next_tab(session, tabs, window, cx);
+                    workspace.restore_next_tab(session, tabs, switching, window, cx);
                 });
                 return;
             }
         }
         self.busy = false;
-        if matches!(&session.project, Project::Server(_)) {
+        if switching {
             // Loading and staging can span several frames. Never evict a draft
             // typed in the old editor during that time.
             if let Err(e) = self.can_switch() {
@@ -2051,6 +2093,19 @@ impl Workspace {
             .position(|tab| tab.path == session.active)
             .unwrap_or_default();
         self.restore_layout(&session.active, window, cx);
+        if switching {
+            self.file_scroll.scroll_to_item(0);
+            if self.tabs.is_empty() {
+                self.sidebar = true;
+                self.compact_panel = true;
+            }
+            if let Some(Project::Server(remote)) = &self.project {
+                self.settings.visit_remote(remote);
+                self.settings.checkpoint(cx);
+            } else {
+                self.remember(cx);
+            }
+        }
         self.tab_scroll.scroll_to_item(self.active);
         self.focus(window, cx);
         let mut warnings = Vec::from_iter(session.listing_error);
@@ -2421,6 +2476,18 @@ pub fn run() -> Result<()> {
                     ),
                     KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
                     KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
+                    KeyBinding::new("alt-cmd-o", zed_actions::OpenRecent::default(), None),
+                    KeyBinding::new("ctrl-r", zed_actions::OpenRecent::default(), None),
+                    KeyBinding::new(
+                        "cmd-k",
+                        recents::ToggleActionsMenu,
+                        Some("RecentProjects || (RecentProjects > Editor)"),
+                    ),
+                    KeyBinding::new(
+                        "shift-backspace",
+                        recents::RemoveSelected,
+                        Some("RecentProjects || (RecentProjects > Editor)"),
+                    ),
                     KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
                     KeyBinding::new(
                         "ctrl-cmd-shift-o",

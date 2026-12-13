@@ -158,11 +158,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let layout = match &self.project {
-            Some(Project::Local(project)) => self
-                .settings
-                .layout
-                .as_ref()
-                .filter(|l| l.project == project.name),
+            Some(Project::Local(project)) => self.settings.local_layout(&project.name),
             Some(Project::Server(remote)) => self
                 .settings
                 .remote_session(remote)

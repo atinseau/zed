@@ -191,6 +191,7 @@ impl Workspace {
                         "Plan du fichier".into()
                     }
                 }
+                Form::Recents => "Projets récents".into(),
                 Form::QuickOpen => "Ouverture rapide".into(),
                 Form::GoToLine => "Aller à la ligne".into(),
                 Form::ActionFilter => "Actions".into(),
@@ -283,7 +284,7 @@ impl Workspace {
         px(
             if matches!(
                 self.form,
-                Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+                Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
             ) || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
             {
                 300.
@@ -393,6 +394,7 @@ impl Workspace {
             }
             push("Espace de travail", PanelAction::Heading);
             push("Projets", PanelAction::Navigate(Panel::Projects));
+            push("Projets récents", PanelAction::File("recents"));
             push("Cloner un dépôt", PanelAction::File("clone"));
             if self.project.is_some() {
                 push("Fichiers", PanelAction::Navigate(Panel::Files));
@@ -535,6 +537,9 @@ impl Workspace {
         if let Some(state) = &self.symbols {
             return self.symbols_panel(panel, header, state, cx);
         }
+        if matches!(self.form, Some(Form::Recents)) {
+            return self.recents_panel(panel, header, cx);
+        }
         if matches!(self.form, Some(Form::QuickOpen)) {
             return self.finder_panel(panel, header, cx);
         }
@@ -667,6 +672,17 @@ impl Workspace {
             }
             Panel::Projects => {
                 header = header.child(label("Sur mon iPhone"));
+                list = list.child(
+                    button(
+                        cx,
+                        "open-recent",
+                        "clock",
+                        "Projets récents",
+                        BLUE,
+                        |w, window, cx| w.open_recents(&Default::default(), window, cx),
+                    )
+                    .h(px(44.)),
+                );
                 if self.cloning.is_none() {
                     let clone = div().child(
                         button(
@@ -710,7 +726,7 @@ impl Workspace {
                             .child(label(name.clone()))
                             .child(icon("chevron_right", MUTED))
                             .on_click(cx.listener(move |workspace, _, window, cx| {
-                                workspace.open_project(Project::local(name.clone()), window, cx)
+                                workspace.open_local(&name, window, cx)
                             })),
                     );
                 }
@@ -1553,6 +1569,7 @@ impl Workspace {
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
             "go-line" => self.present(Form::GoToLine, window, cx),
+            "recents" => self.open_recents(&Default::default(), window, cx),
             "quick-open" => self.open_finder(&Default::default(), window, cx),
             "find" => self.present(Form::Find, window, cx),
             "new" => self.present(Form::File, window, cx),
@@ -2208,7 +2225,11 @@ impl Workspace {
                 continue;
             }
             let selected = visible
-                && (self.panel == page || self.panel == Panel::Search && page == Panel::Files);
+                && if matches!(self.form, Some(Form::Recents)) {
+                    page == Panel::Projects
+                } else {
+                    self.panel == page || self.panel == Panel::Search && page == Panel::Files
+                };
             strip = strip.child(
                 div()
                     .id(id)
@@ -2513,7 +2534,9 @@ impl Render for Workspace {
         }
         let filtering = matches!(
             self.form,
-            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols | Form::Rename)
+            Some(
+                Form::ActionFilter | Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename
+            )
         );
         if !closing
             && !filtering
@@ -2531,7 +2554,7 @@ impl Render for Workspace {
                 && show_panel
                 && (matches!(
                     self.form,
-                    Some(Form::QuickOpen | Form::Symbols | Form::Rename)
+                    Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
                 ) || self.panel == Panel::Actions
                     && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
             center = center.relative().child(
@@ -3078,6 +3101,11 @@ impl Render for Workspace {
                     cx,
                 )
             }))
+            .on_action(
+                cx.listener(|w, action: &zed_actions::OpenRecent, window, cx| {
+                    w.open_recents(action, window, cx)
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &ShowProjects, window, cx| {
                 workspace.toggle(Panel::Projects, window, cx)
             }))
@@ -3125,7 +3153,12 @@ impl Render for Workspace {
                     {
                         if matches!(
                             workspace.form,
-                            Some(Form::ActionFilter | Form::QuickOpen | Form::Symbols)
+                            Some(
+                                Form::ActionFilter
+                                    | Form::Recents
+                                    | Form::QuickOpen
+                                    | Form::Symbols
+                            )
                         ) {
                             if workspace.palette_target(window, cx) == 0
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
@@ -3253,6 +3286,7 @@ impl PanelAction {
             Self::File("undo") => "editor::Undo".into(),
             Self::File("redo") => "editor::Redo".into(),
             Self::File("replace-project") => "pane::DeploySearch replace_enabled".into(),
+            Self::File("recents") => "projects::OpenRecent recent projects".into(),
             Self::File("quick-open") => "file_finder::Toggle".into(),
             Self::File("back") => "pane::GoBack".into(),
             Self::File("forward") => "pane::GoForward".into(),
@@ -3311,6 +3345,7 @@ impl PanelAction {
 
     fn shortcut(self) -> Option<&'static str> {
         match self {
+            Self::File("recents") => Some("⌥⌘O"),
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),

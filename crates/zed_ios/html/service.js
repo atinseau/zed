@@ -98,17 +98,6 @@ function withinStructureBudget(text) {
     return true
 }
 
-// The HTML scanner treats embedded languages as opaque. Bound their formatter
-// input, indentation and block count independently, including CSS in scripts.
-function formatEmbedded(text) {
-    if (text.length > 16 * 1024 || /[ \t]{129}/.test(text)) return false
-    let blocks = 0
-    for (const character of text) {
-        if (character === "{" && ++blocks > 128) return false
-    }
-    return true
-}
-
 function fits(text, limit) {
     if (text.length > limit) return false
     for (const character of text) {
@@ -157,6 +146,9 @@ const literalTags = new Set([
     "title", "textarea",
     ...Object.values(htmlSyntax.TAG_NAMES).filter(tag => htmlSyntax.hasUnescapedText(tag, true)),
 ])
+// HTML token comparisons cannot detect changes inside scripts or styles,
+// such as a removed descendant combinator in a CSS selector.
+const protectedTags = new Set(["pre", ...literalTags])
 
 // Literal tags can also close an ancestor or hide later markup from the
 // language service. Mask them before its parse, keeping UTF-16 offsets intact.
@@ -190,9 +182,8 @@ class FormatParser extends Parser {
     bodies = []
     depth = 0
 
-    constructor(text, protectedTags) {
+    constructor(text) {
         super({sourceCodeLocationInfo: true})
-        this.protectedTags = protectedTags
         this.tokenizer.write(text, true)
         if (this.depth) this.bodies.at(-1).end = text.length
     }
@@ -206,7 +197,7 @@ class FormatParser extends Parser {
         if (token.selfClosing && token.ackSelfClosing) return
         if (this.depth) {
             if (token.tagName === this.bodies.at(-1).tag) this.depth++
-        } else if (this.protectedTags.has(token.tagName)) {
+        } else if (protectedTags.has(token.tagName)) {
             this.bodies.push({tag: token.tagName, start: token.location.endOffset})
             this.depth = 1
         }
@@ -222,14 +213,14 @@ class FormatParser extends Parser {
     }
 }
 
-function formatSpans(text, protectedTags) {
-    const {markup, bodies} = new FormatParser(text, protectedTags)
+function formatSpans(text) {
+    const {markup, bodies} = new FormatParser(text)
     return {markup, bodies}
 }
 
-function preserveContent(text, formatted, protectedTags) {
-    const before = formatSpans(text, protectedTags)
-    const after = formatSpans(formatted, protectedTags)
+function preserveContent(text, formatted) {
+    const before = formatSpans(text)
+    const after = formatSpans(formatted)
     if (before.markup.length !== after.markup.length || before.bodies.length !== after.bodies.length ||
         before.markup.some((value, index) => value !== after.markup[index])) {
         return {error: "Le formatage modifierait les balises ou leurs attributs. Vérifiez les guillemets."}
@@ -260,17 +251,12 @@ function run({op,text,cursor}){
     const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
         try {
-            const protectedTags = new Set(["pre", ...literalTags])
-            if (formatEmbedded(text)) {
-                protectedTags.delete("style")
-                protectedTags.delete("script")
-            }
             const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
                 tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
                 contentUnformatted: [...protectedTags].join(",")
             }))
             if (!fits(formatted, maxBytes)) return {error: "Résultat supérieur à 2 Mio"}
-            return preserveContent(text, formatted, protectedTags)
+            return preserveContent(text, formatted)
         } catch (error) {
             if (error instanceof RangeError) return {error: error.message}
             throw error

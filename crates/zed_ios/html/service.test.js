@@ -238,13 +238,30 @@ test("preserve exact protected bodies while formatting the surrounding HTML", ()
     for (const body of ["\t \nA", "  \nB", "  \nC"]) assert.ok(formatted.includes(body))
 })
 
+test("preserve embedded code and CSS descendant combinators even in short documents", () => {
+    for (const element of [
+        "<style>a{color:red}</style>",
+        "<style>form\n:disabled{opacity:.5}</style>",
+        "<STYLE>form\t:disabled{opacity:.5}</STYLE>",
+        '<script type="text/css">form\r\n:disabled{opacity:.5}</script>',
+        '<script type="text/html"><input value=kg/></script>',
+        "<script>  \nconst text = `first\nsecond`;\n  </script>",
+        "<script><!--<script>example</script>  text <br/> --></script>",
+    ]) {
+        const source = "<div><div>" + element + "</div></div>"
+        const {formatted} = request("format", source)
+        assert.ok(formatted.startsWith("<div>\n  <div>"), element)
+        assert.ok(formatted.includes(element), element)
+        assert.equal(request("format", formatted).formatted, formatted, element)
+    }
+})
+
 test("preserve deeply nested embedded CSS without running the CSS formatter", () => {
     const body = "a{".repeat(129) + "color:red" + "}".repeat(129)
     for (const tag of ["style", 'script type="text/css"']) {
         const source = `<${tag}>${body}</${tag.split(" ")[0]}>`
         assert.ok(request("format", source).formatted.includes(`>${body}</`))
     }
-    assert.match(request("format", "<style>a{color:red}</style>").formatted, /color: red/)
 })
 
 test("refuse formatting that turns an unquoted attribute's final slash into a tag delimiter", () => {

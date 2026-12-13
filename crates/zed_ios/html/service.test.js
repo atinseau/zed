@@ -246,9 +246,27 @@ test("check literal HTML content without hiding unclosed tags outside it", () =>
     }
 })
 
+test("complete around literal markup without losing matching tags or UTF-16 offsets", () => {
+    for (const literal of ["<textarea><script></textarea>", "<title>🦀\n<style></title>"]) {
+        const opening = "<section>"
+        const balanced = opening + literal + "</section>"
+        assert.deepEqual(request("complete", balanced, opening.length).items, [])
+        const prefix = "🦀\n" + literal + "\n  <"
+        for (const op of ["auto", "complete"]) {
+            const text = prefix + (op === "auto" ? "" : "di")
+            const {items} = request(op, text)
+            const item = items.find(item => item.label === "div")
+            assert.ok(item, text)
+            assert.equal(text.slice(0, item.start) + item.insert + text.slice(item.end), prefix + "div")
+        }
+    }
+})
+
 test("enforce the nesting limit when apparent closing tags are literal text", () => {
     const source = "<div><textarea></div></textarea>"
-    assert.match(request("check", source.repeat(129)).error, /complexe/)
+    for (const op of ["check", "complete", "auto"]) {
+        assert.match(request(op, source.repeat(129)).error, /complexe/)
+    }
     assert.deepEqual(request("check", source + "</div>").items, [])
 })
 

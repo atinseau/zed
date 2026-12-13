@@ -142,7 +142,9 @@ function maskLiteralContent(text, onParseError) {
             const end = location.endTag?.startOffset ?? text.length
             if (text.slice(start, end).includes("<")) {
                 masked ??= text.split("")
-                masked.fill(" ", start, end)
+                for (let index = start; index < end; index++) {
+                    if (text[index] !== "\n" && text[index] !== "\r") masked[index] = " "
+                }
             }
         } else {
             for (const child of node.content?.childNodes ?? node.childNodes ?? []) nodes.push(child)
@@ -200,21 +202,22 @@ function run({op,text,cursor}){
             throw error
         }
     }
+    const issues = []
+    function report(offset, label, code) {
+        if (issues.length >= 40) return
+        const line = doc.positionAt(offset).line + 1
+        issues.push({start:offset,end:offset,code,label:"L"+line+" · "+label})
+    }
+    const masked = maskLiteralContent(text, op === "check" ? error => {
+        report(error.startOffset, diagnostic(error.code), error.code)
+    } : undefined)
+    if (masked !== text && !withinStructureBudget(masked)) {
+        return {error: "Document trop complexe à analyser"}
+    }
+    const markup = masked === text ? doc : TextDocument.create(doc.uri, doc.languageId, doc.version, masked)
+    const html = service.parseHTMLDocument(markup)
     if(op==="check"){
-        const issues=[]
-        function report(offset,label,code){
-            if(issues.length>=40)return
-            const line=doc.positionAt(offset).line+1
-            issues.push({start:offset,end:offset,code,label:"L"+line+" · "+label})
-        }
-        const masked = maskLiteralContent(text, error => {
-            report(error.startOffset, diagnostic(error.code), error.code)
-        })
-        if (masked !== text && !withinStructureBudget(masked)) {
-            return {error: "Document trop complexe à analyser"}
-        }
-        const markup = masked === text ? doc : TextDocument.create(doc.uri, doc.languageId, doc.version, masked)
-        const nodes = [...service.parseHTMLDocument(markup).roots]
+        const nodes = [...html.roots]
         while(nodes.length && issues.length<40){
             const node=nodes.pop()
             if(!node.closed && node.tag && !optional.has(node.tag.toLowerCase())){
@@ -224,15 +227,14 @@ function run({op,text,cursor}){
         }
         return {items:issues.sort((a,b)=>a.start-b.start)}
     }
-    const position=doc.positionAt(cursor)
-    const html=service.parseHTMLDocument(doc)
+    const position = markup.positionAt(cursor)
     const items=[]
     // After </ only doComplete supplies a replacement range for the tag name.
     if (text[cursor - 1] === ">") {
         // Both completion APIs can propose an insertion after an opening tag.
         const node = html.findNodeBefore(cursor)
         if (node.startTagEnd === cursor && node.endTagStart !== undefined) return {items}
-        const close = service.doTagComplete(doc, position, html)
+        const close = service.doTagComplete(markup, position, html)
         if (close) items.push(completion(close.replace('$0',''), cursor, cursor, close))
     }
     // Rejected candidates don't count toward the result limit. Thousands of
@@ -240,11 +242,11 @@ function run({op,text,cursor}){
     const prefixes = new Map()
     let afterName, value, entitySuffix
     let remaining = maxBytes
-    for(const entry of service.doComplete(doc,position,html).items){
+    for(const entry of service.doComplete(markup,position,html).items){
         if(items.some(item=>item.label===entry.label))continue
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
-        let start = doc.offsetAt(edit.range.start)
+        let start = markup.offsetAt(edit.range.start)
         // Attribute values include any quotes to insert in filterText.
         const candidate = entry.kind === CompletionItemKind.Unit ? entry.label : entry.filterText ?? entry.label
         let typed = prefixes.get(start)
@@ -256,7 +258,7 @@ function run({op,text,cursor}){
             prefixes.set(start, typed)
         }
         if (!prefix(candidate).startsWith(typed)) continue
-        let end = doc.offsetAt(edit.range.end)
+        let end = markup.offsetAt(edit.range.end)
         if (entry.label.startsWith("/")) {
             // The service's reindent edit ends at the cursor even inside a name.
             if (end === cursor) end += text.slice(cursor).match(/^[\w:.-]*/)[0].length

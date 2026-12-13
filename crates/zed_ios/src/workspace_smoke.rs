@@ -1445,7 +1445,10 @@ async fn editor_shortcuts(
     queued_delete();
     check(cx, "🦀 Nice !\n", true)?;
     view.update_in(cx, |workspace, window, cx| -> Result<()> {
-        ensure!(window.focused(cx).is_none());
+        // The panel now accepts physical keyboard shortcuts. A queued UIKit
+        // text command must still leave the hidden editor untouched.
+        ensure!(workspace.tree_focus.is_focused(window));
+        ensure!(!workspace.accepts_editor_commands(window, cx));
         workspace.toggle(Panel::Files, window, cx);
         ensure!(!workspace.compact_panel && workspace.accepts_editor_commands(window, cx));
         let remote = Remote::parse("test@example.invalid")?;

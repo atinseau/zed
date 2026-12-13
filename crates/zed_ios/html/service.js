@@ -1,4 +1,4 @@
-import {getLanguageService, TokenType} from 'vscode-html-languageservice'
+import {CompletionItemKind, getLanguageService, TokenType} from 'vscode-html-languageservice'
 import {TextDocument} from 'vscode-languageserver-textdocument'
 import {parseFragment} from 'parse5'
 
@@ -161,7 +161,8 @@ function run({op,text,cursor}){
         const edit=entry.textEdit
         if(!edit || !edit.range)continue
         const start = doc.offsetAt(edit.range.start)
-        const candidate = entry.filterText ?? entry.label
+        // Attribute values include any quotes to insert in filterText.
+        const candidate = entry.kind === CompletionItemKind.Unit ? entry.label : entry.filterText ?? entry.label
         let typed = prefixes.get(start)
         remaining -= candidate.length + 1
         if (typed === undefined) remaining -= cursor - start

@@ -65,6 +65,22 @@ test("skip closing edits that would leave a separated tag name behind", () => {
     }
 })
 
+test("match attribute values without their insertion quotes", () => {
+    for (const quote of ["", '"', "'"]) {
+        const source = `<input type=${quote}te|${quote}>`
+        const text = source.replace("|", "")
+        const {items} = request("complete", text, source.indexOf("|"))
+        for (const label of ["text", "tel"]) {
+            const item = items.find(item => item.label === label)
+            assert.ok(item, source + " → " + label)
+            const result = text.slice(0, item.start) + item.insert + text.slice(item.end)
+            const delimiter = quote || '"'
+            assert.equal(result, `<input type=${delimiter}${label}${delimiter}>`)
+            assert.equal(item.caret, item.insert.length)
+        }
+    }
+})
+
 test("normalize a long nonmatching attribute prefix independently of candidate count", () => {
     const typed = "X".repeat(8192)
     const context = vm.createContext({typed})

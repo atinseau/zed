@@ -112,11 +112,16 @@ function run({op,text,cursor}){
     const preserved = /[^\t\n\f\r ]/.test(leading) ? leading : ""
     const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
-        const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
-            tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
-            contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
-        }))
-        return fits(formatted, maxBytes) ? {formatted} : {error: "Résultat supérieur à 2 Mio"}
+        try {
+            const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
+                tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
+                contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
+            }))
+            return fits(formatted, maxBytes) ? {formatted} : {error: "Résultat supérieur à 2 Mio"}
+        } catch (error) {
+            if (error instanceof RangeError) return {error: error.message}
+            throw error
+        }
     }
     const position=doc.positionAt(cursor)
     const html=service.parseHTMLDocument(doc)

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import {build} from "esbuild"
+import {execFileSync} from "node:child_process"
 import vm from "node:vm"
-import {fileURLToPath} from "node:url"
 
-const bundle = await build({
-    entryPoints: [fileURLToPath(new URL("./service.js", import.meta.url))],
-    bundle: true, write: false, target: "safari17",
+const bundle = execFileSync(process.execPath, ["build.mjs"], {
+    cwd: new URL(".", import.meta.url), encoding: "utf8",
 })
-const {htmlRequest} = vm.runInNewContext(bundle.outputFiles[0].text + ";globalThis")
+const {htmlRequest} = vm.runInNewContext(bundle + ";globalThis")
 
 
 function request(op, text, cursor = text.length) {
@@ -71,6 +69,14 @@ test("reject excessive indentation before formatting", () => {
     assert.match(request("format", wide).error, /complexe/)
     const shallow = "<div><img/><br></div>".repeat(200)
     assert.ok(request("format", shallow).formatted)
+})
+
+test("bound the formatter's actual indentation when raw text hides closing tags", () => {
+    for (const tag of ["textarea", "pre"]) {
+        const source = `<div><${tag}></div></${tag}>`
+        assert.match(request("format", source.repeat(129) + "<hr>").error, /complexe/)
+        assert.ok(request("format", source.repeat(128) + "<hr>").formatted.includes(source.slice(5)))
+    }
 })
 
 test("preserve deeply nested embedded CSS without running the CSS formatter", () => {

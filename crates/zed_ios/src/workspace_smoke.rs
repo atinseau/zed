@@ -188,6 +188,27 @@ fn full_directory(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    workspace.entries = ["a", "src"]
+        .into_iter()
+        .map(|name| Entry {
+            name: name.into(),
+            folder: false,
+        })
+        .collect();
+    workspace.created("src".into(), Operation::NewFolder, window, cx);
+    ensure!(
+        workspace.entries.len() == 2
+            && workspace.entries[0].name == "src"
+            && workspace.entries[0].folder
+    );
+    workspace.created("src".into(), Operation::NewFile, window, cx);
+    ensure!(
+        workspace.entries.len() == 2
+            && workspace.entries[1].name == "src"
+            && !workspace.entries[1].folder
+    );
+    ensure!(workspace.tabs[workspace.active].path == "src");
+    workspace.close(workspace.active, window, cx);
     workspace.entries = (0..storage::MAX_ENTRIES - 1)
         .map(|index| Entry {
             name: index.to_string(),

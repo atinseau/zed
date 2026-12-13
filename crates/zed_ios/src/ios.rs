@@ -679,13 +679,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let folder = matches!(operation, Operation::NewFolder);
-        let new_entry = !self.entries.iter().any(|entry| entry.name == leaf(&path));
         let full = self.entries.len() >= storage::MAX_ENTRIES;
-        if new_entry && !full {
+        let existing = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == leaf(&path));
+        let new_entry = existing.is_none();
+        if let Some(entry) = existing {
+            entry.folder = folder;
+        } else if !full {
             self.entries.push(Entry {
                 name: leaf(&path).into(),
                 folder,
             });
+        }
+        if !new_entry || !full {
             self.entries = storage::sorted(std::mem::take(&mut self.entries));
         }
         if !folder {

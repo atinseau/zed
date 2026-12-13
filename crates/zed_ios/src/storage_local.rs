@@ -1,4 +1,6 @@
-use super::{Listing, LocalProject, MAX, Operation, Reply, decode, leaf, parent};
+use super::{
+    DirectoryIdentity, Listing, LocalProject, MAX, Operation, Reply, decode, leaf, parent,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -82,6 +84,11 @@ impl Directory {
         check(descriptor)?;
         // openat returned a new descriptor owned by this caller.
         Ok(unsafe { File::from_raw_fd(descriptor) })
+    }
+
+    fn identity(&self) -> Result<DirectoryIdentity> {
+        let metadata = self.0.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
     }
 
     fn directory(&self, path: &str) -> Result<Self> {
@@ -230,8 +237,7 @@ impl Directory {
         let directory = self
             .directory(&project.name)
             .context("Projet inaccessible")?;
-        let metadata = directory.0.metadata()?;
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = directory.identity()?;
         ensure!(
             project.identity.get_or_init(|| identity) == &identity,
             "Le dossier local a changé. Rouvrez explicitement le projet."
@@ -240,35 +246,53 @@ impl Directory {
             ensure!(matches!(operation, Operation::List), "Nom manquant");
             return Ok(Reply::Entries(directory.list()?.finish()));
         }
-        let directory = if parent(path).is_empty() {
-            directory
+        let (directory, parent_identity) = if parent(path).is_empty() {
+            (directory, identity)
         } else {
-            directory.directory(parent(path))?
+            let parent = directory.directory(parent(path))?;
+            let parent_identity = parent.identity()?;
+            (parent, parent_identity)
         };
         let name = CString::new(leaf(path))?;
-        match operation {
-            Operation::List => Ok(Reply::Entries(
-                directory.directory(leaf(path))?.list()?.finish(),
-            )),
-            Operation::Read => Ok(Reply::Document(directory.read(&name)?)),
+        let document_parents = || {
+            project
+                .document_parents
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Dossier du fichier indisponible"))
+        };
+        let reply = match operation {
+            Operation::List => {
+                return Ok(Reply::Entries(
+                    directory.directory(leaf(path))?.list()?.finish(),
+                ));
+            }
+            Operation::Read => Reply::Document(directory.read(&name)?),
             Operation::NewFile => {
                 directory.directory(".")?.list()?.require_space()?;
                 directory.create(&name)?;
-                Ok(Reply::Created)
+                Reply::Created
             }
             Operation::NewFolder => {
                 directory.create_folder(leaf(path))?;
-                Ok(Reply::Created)
+                return Ok(Reply::Created);
             }
             Operation::Copy(text) => {
                 directory.publish(&name, None, text, || Ok(()))?;
-                Ok(Reply::Created)
+                Reply::Created
             }
             Operation::Save { base, text } => {
+                ensure!(
+                    document_parents()?.get(path) == Some(&parent_identity),
+                    "Le dossier du fichier a changé. Enregistrez une copie."
+                );
                 directory.publish(&name, Some(base), text, || Ok(()))?;
-                Ok(Reply::Saved)
+                return Ok(Reply::Saved);
             }
-        }
+        };
+        // Only a successful open or creation selects a parent. A sibling
+        // opened after a folder swap must not retarget an existing tab.
+        document_parents()?.insert(path.to_owned(), parent_identity);
+        Ok(reply)
     }
 }
 
@@ -399,6 +423,53 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root.join("project"))? {
         ensure!(!super::reserved(&entry?.file_name().to_string_lossy()));
     }
+
+    let source = root.join("project/src");
+    let previous = root.join("project/old");
+    fs::create_dir_all(source.join("nested"))?;
+    fs::write(source.join("config"), "template")?;
+    let save_config = Operation::Save {
+        base: "template".into(),
+        text: "reopened".into(),
+    };
+    ensure!(
+        documents
+            .perform(&session, "src/config", &save_config)
+            .is_err()
+    );
+    documents.perform(&session, "src/config", &Operation::Read)?;
+    documents.perform(&session, "src/nested/new", &Operation::NewFile)?;
+    documents.perform(
+        &session,
+        "src/nested/copy",
+        &Operation::Copy("draft".into()),
+    )?;
+    fs::rename(&source, &previous)?;
+    fs::create_dir_all(source.join("nested"))?;
+    documents.perform(&session, "src", &Operation::List)?;
+    documents.perform(&session, "src/rescue", &Operation::Copy("edits".into()))?;
+    for (path, base) in [
+        ("config", "template"),
+        ("nested/new", ""),
+        ("nested/copy", "draft"),
+    ] {
+        fs::write(source.join(path), base)?;
+        let save = Operation::Save {
+            base: base.into(),
+            text: "edits".into(),
+        };
+        let error = documents
+            .perform(&session.clone(), &format!("src/{path}"), &save)
+            .err()
+            .context("save redirected to replacement folder")?;
+        ensure!(error.to_string().contains("dossier du fichier a changé"));
+        ensure!(fs::read_to_string(previous.join(path))? == base);
+        ensure!(fs::read_to_string(source.join(path))? == base);
+    }
+    documents.perform(&session, "src/config", &Operation::Read)?;
+    documents.perform(&session, "src/config", &save_config)?;
+    ensure!(fs::read_to_string(source.join("config"))? == "reopened");
+    ensure!(fs::read_to_string(previous.join("config"))? == "template");
 
     let snapshot = session.clone();
     fs::rename(root.join("project"), root.join("original"))?;

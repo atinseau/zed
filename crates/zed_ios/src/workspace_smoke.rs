@@ -7322,6 +7322,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-signature-") {
+        return signature_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-data-") {
         return data_smoke::run(view, mode, id, cx).await;
     }
@@ -9561,3 +9564,6 @@ pub(super) fn locate_picture(row: gpui::Div) -> gpui::Div {
 
 #[path = "data_smoke.rs"]
 mod data_smoke;
+
+#[path = "signature_smoke.rs"]
+mod signature_smoke;

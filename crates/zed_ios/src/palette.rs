@@ -18,7 +18,8 @@ impl Workspace {
     pub(super) fn palette_target(&self, window: &mut Window, cx: &mut App) -> u64 {
         if self.accepts_editor_commands(window, cx)
             && let Some(tab) = self.tabs.get(self.active)
-            && tab.editor.read(cx).has_visible_completions_menu()
+            && (tab.editor.read(cx).has_visible_completions_menu()
+                || tab.editor.read(cx).signature_help_popover().is_some())
             && tab
                 .editor
                 .update(cx, |e, cx| e.marked_text_range(window, cx))
@@ -91,6 +92,19 @@ impl Workspace {
                     Command::Dismiss => {
                         editor.dismiss_menus_and_popups(true, window, cx);
                     }
+                    _ => {}
+                });
+            } else if let Some(tab) = self.tabs.get(self.active)
+                && tab.editor.read(cx).signature_help_popover().is_some()
+            {
+                tab.editor.update(cx, |e, cx| match command {
+                    Command::Previous => {
+                        e.signature_help_prev(&editor::actions::SignatureHelpPrevious, window, cx)
+                    }
+                    Command::Next => {
+                        e.signature_help_next(&editor::actions::SignatureHelpNext, window, cx)
+                    }
+                    Command::Dismiss => e.cancel(&editor::actions::Cancel, window, cx),
                     _ => {}
                 });
             }

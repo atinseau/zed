@@ -1759,6 +1759,18 @@ impl Workspace {
             }
         }
         if let Some(server) = self.navigation_server() {
+            if let Some(tab) = self.tabs.get(self.active) {
+                let on = tab.editor.read(cx).auto_signature_help_enabled(cx);
+                commands.push((
+                    "editor::ToggleAutoSignatureHelp",
+                    if on { "check" } else { "code" },
+                    if on {
+                        "Masquer les signatures auto."
+                    } else {
+                        "Activer les signatures auto."
+                    },
+                ));
+            }
             for method in Method::ALL {
                 if matches!(method, Method::Rename | Method::Completion)
                     && self
@@ -1938,6 +1950,7 @@ impl Workspace {
             return;
         }
         match command {
+            "editor::ToggleAutoSignatureHelp" => self.toggle_signatures(window, cx),
             "svg-view" => self.open_embedded(true, preview::Mode::Single, window, cx),
             "svg-side" => self.open_embedded(true, preview::Mode::Side, window, cx),
             "svg-follow" => self.open_embedded(true, preview::Mode::Follow, window, cx),
@@ -3654,6 +3667,17 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .when(self.navigation_server().is_some(), |root| {
+                root.on_action(cx.listener(
+                    |w, _: &editor::actions::ToggleAutoSignatureHelp, window, cx| {
+                        if w.accepts_editor_commands(window, cx) {
+                            w.toggle_signatures(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    },
+                ))
+            })
             .capture_action(cx.listener(|w, _: &editor::actions::Rename, window, cx| {
                 w.capture_navigation(Method::Rename, window, cx)
             }))

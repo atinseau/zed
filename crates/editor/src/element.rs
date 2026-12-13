@@ -5049,6 +5049,23 @@ impl EditorElement {
                 .max(MIN_POPOVER_LINE_HEIGHT * line_height), // Apply minimum height of 4 lines
         );
 
+        // Reserve room for the overload controls, padding and the trailing inset.
+        #[cfg(target_os = "ios")]
+        let max_size = {
+            let multiple = self
+                .editor
+                .read(cx)
+                .signature_help_state
+                .has_multiple_signatures();
+            let gutter = if multiple { px(36.) } else { px(80.) };
+            let chrome = if multiple { px(96.) } else { px(56.) };
+            size(
+                (hitbox.size.width - gutter).clamp(px(68.), px(560.)),
+                max_size
+                    .height
+                    .min((hitbox.size.height - chrome).max(px(40.))),
+            )
+        };
         let maybe_element = self.editor.update(cx, |editor, cx| {
             if let Some(popover) = editor.signature_help_state.popover_mut() {
                 let element = popover.render(max_size, window, cx);

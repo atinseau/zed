@@ -14,11 +14,13 @@ use std::ops::Range;
 use std::time::Duration;
 use theme_settings::ThemeSettings;
 use ui::{
-    ActiveTheme, AnyElement, ButtonCommon, ButtonStyle, Clickable, FluentBuilder, IconButton,
-    IconButtonShape, IconName, IconSize, InteractiveElement, IntoElement, Label, LabelCommon,
-    LabelSize, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, StyledExt,
-    WithScrollbar, div, relative,
+    ActiveTheme, AnyElement, FluentBuilder, IconName, InteractiveElement, IntoElement, Label,
+    LabelCommon, LabelSize, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, StyledExt, WithScrollbar, div, relative,
 };
+
+#[cfg(not(target_os = "ios"))]
+use ui::{ButtonCommon, ButtonStyle, Clickable, IconButton, IconButtonShape, IconSize};
 
 // Language-specific settings may define quotes as "brackets", so filter them out separately.
 const QUOTE_PAIRS: [(&str, &str); 3] = [("'", "'"), ("\"", "\""), ("`", "`")];
@@ -30,7 +32,30 @@ pub enum SignatureHelpHiddenBy {
     Selection,
 }
 
+/// Hosts without a Project may provide results for the same signature popup.
+pub trait SignatureHelpProvider {
+    fn signature_help(
+        &self,
+        buffer: &Entity<language::Buffer>,
+        position: text::Anchor,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Task<Option<Vec<project::lsp_command::SignatureHelp>>>;
+}
+
 impl Editor {
+    pub fn set_signature_help_provider(
+        &mut self,
+        provider: std::rc::Rc<dyn SignatureHelpProvider>,
+    ) {
+        self.signature_help_provider = Some(provider);
+    }
+
+    pub fn signature_help_popover(&self) -> Option<&SignatureHelpPopover> {
+        self.signature_help_state.popover.as_ref()
+    }
+
     pub fn toggle_auto_signature_help_menu(
         &mut self,
         _: &ToggleAutoSignatureHelp,
@@ -57,6 +82,10 @@ impl Editor {
         cx: &mut Context<Self>,
         signature_help_hidden_by: SignatureHelpHiddenBy,
     ) -> bool {
+        // Also cancel a request that has not produced a popup yet.
+        if self.signature_help_provider.is_some() {
+            self.signature_help_state.task = None;
+        }
         if self.signature_help_state.is_shown() {
             self.signature_help_state.task = None;
             self.signature_help_state.hide(signature_help_hidden_by);
@@ -194,12 +223,15 @@ impl Editor {
         else {
             return;
         };
-        let Some(lsp_store) = self.project().map(|p| p.read(cx).lsp_store()) else {
+        let lsp_task = if let Some(lsp_store) = self.project().map(|p| p.read(cx).lsp_store()) {
+            lsp_store.update(cx, |store, cx| {
+                store.signature_help(&buffer, buffer_position, cx)
+            })
+        } else if let Some(provider) = self.signature_help_provider.as_ref() {
+            provider.signature_help(&buffer, buffer_position, use_delay, window, cx)
+        } else {
             return;
         };
-        let lsp_task = lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.signature_help(&buffer, buffer_position, cx)
-        });
         let language = self.language_at(position, cx);
 
         let signature_help_delay_ms = if use_delay {
@@ -226,6 +258,7 @@ impl Editor {
                             editor
                                 .signature_help_state
                                 .hide(SignatureHelpHiddenBy::AutoClose);
+                            cx.notify();
                             return;
                         };
 
@@ -275,6 +308,7 @@ impl Editor {
                             editor
                                 .signature_help_state
                                 .hide(SignatureHelpHiddenBy::AutoClose);
+                            cx.notify();
                             return;
                         }
 
@@ -372,6 +406,14 @@ pub struct SignatureHelpPopover {
 }
 
 impl SignatureHelpPopover {
+    pub fn current_label(&self) -> &str {
+        &self.signatures[self.current_signature].label
+    }
+
+    pub fn active_parameter(&self) -> Option<usize> {
+        self.signatures[self.current_signature].active_parameter
+    }
+
     pub fn render(
         &mut self,
         max_size: Size<Pixels>,
@@ -457,67 +499,137 @@ impl SignatureHelpPopover {
             )
             .vertical_scrollbar_for(&self.scroll_handle, window, cx);
 
-        let controls = if self.signatures.len() > 1 {
-            let prev_button = IconButton::new("signature_help_prev", IconName::ChevronUp)
-                .shape(IconButtonShape::Square)
-                .style(ButtonStyle::Subtle)
-                .icon_size(IconSize::Small)
-                .tooltip(move |_window, cx| {
-                    ui::Tooltip::for_action("Previous Signature", &crate::SignatureHelpPrevious, cx)
-                })
-                .on_click(cx.listener(|editor, _, window, cx| {
-                    editor.signature_help_prev(&crate::SignatureHelpPrevious, window, cx);
-                }));
-
-            let next_button = IconButton::new("signature_help_next", IconName::ChevronDown)
-                .shape(IconButtonShape::Square)
-                .style(ButtonStyle::Subtle)
-                .icon_size(IconSize::Small)
-                .tooltip(move |_window, cx| {
-                    ui::Tooltip::for_action("Next Signature", &crate::SignatureHelpNext, cx)
-                })
-                .on_click(cx.listener(|editor, _, window, cx| {
-                    editor.signature_help_next(&crate::SignatureHelpNext, window, cx);
-                }));
-
-            let page = Label::new(format!(
-                "{}/{}",
-                self.current_signature + 1,
-                self.signatures.len()
-            ))
-            .size(LabelSize::Small);
-
-            Some(
+        #[cfg(target_os = "ios")]
+        {
+            // Keep the text readable on narrow displays and provide a finger-sized target
+            // for each command. A single signature needs only a close button.
+            let button = |id: &'static str, icon: IconName| {
                 div()
+                    .id(id)
                     .flex()
-                    .flex_col()
+                    .flex_none()
                     .items_center()
-                    .gap_0p5()
-                    .px_0p5()
-                    .py_0p5()
-                    .children([
-                        prev_button.into_any_element(),
-                        div().child(page).into_any_element(),
-                        next_button.into_any_element(),
+                    .justify_center()
+                    .size(gpui::px(44.))
+                    .child(ui::Icon::new(icon))
+            };
+            let close = button("signature_help_close", IconName::Close).on_click(cx.listener(
+                |editor, _, _, cx| {
+                    editor.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
+                },
+            ));
+            let popup = div()
+                .elevation_2(cx)
+                .flex()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation());
+            return if self.signatures.len() == 1 {
+                popup
+                    .flex_row()
+                    .child(main_content)
+                    .child(close)
+                    .into_any_element()
+            } else {
+                let controls = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(button("signature_help_prev", IconName::ChevronUp).on_click(
+                        cx.listener(|e, _, w, cx| {
+                            e.signature_help_prev(&crate::SignatureHelpPrevious, w, cx)
+                        }),
+                    ))
+                    .child(
+                        Label::new(format!(
+                            "{}/{}",
+                            self.current_signature + 1,
+                            self.signatures.len()
+                        ))
+                        .size(LabelSize::Small),
+                    )
+                    .child(
+                        button("signature_help_next", IconName::ChevronDown).on_click(cx.listener(
+                            |e, _, w, cx| e.signature_help_next(&crate::SignatureHelpNext, w, cx),
+                        )),
+                    )
+                    .child(div().flex_1())
+                    .child(close);
+                popup
+                    .flex_col()
+                    .child(controls)
+                    .child(div().h_px().bg(cx.theme().colors().border_variant))
+                    .child(main_content)
+                    .into_any_element()
+            };
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let controls = if self.signatures.len() > 1 {
+                let prev_button = IconButton::new("signature_help_prev", IconName::ChevronUp)
+                    .shape(IconButtonShape::Square)
+                    .style(ButtonStyle::Subtle)
+                    .icon_size(IconSize::Small)
+                    .tooltip(move |_window, cx| {
+                        ui::Tooltip::for_action(
+                            "Previous Signature",
+                            &crate::SignatureHelpPrevious,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.signature_help_prev(&crate::SignatureHelpPrevious, window, cx);
+                    }));
+
+                let next_button = IconButton::new("signature_help_next", IconName::ChevronDown)
+                    .shape(IconButtonShape::Square)
+                    .style(ButtonStyle::Subtle)
+                    .icon_size(IconSize::Small)
+                    .tooltip(move |_window, cx| {
+                        ui::Tooltip::for_action("Next Signature", &crate::SignatureHelpNext, cx)
+                    })
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.signature_help_next(&crate::SignatureHelpNext, window, cx);
+                    }));
+
+                let page = Label::new(format!(
+                    "{}/{}",
+                    self.current_signature + 1,
+                    self.signatures.len()
+                ))
+                .size(LabelSize::Small);
+
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_0p5()
+                        .px_0p5()
+                        .py_0p5()
+                        .children([
+                            prev_button.into_any_element(),
+                            div().child(page).into_any_element(),
+                            next_button.into_any_element(),
+                        ])
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            div()
+                .elevation_2(cx)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_row()
+                .when_some(controls, |this, controls| {
+                    this.children(vec![
+                        div().flex().items_end().child(controls),
+                        div().w_px().bg(cx.theme().colors().border_variant),
                     ])
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-        div()
-            .elevation_2(cx)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_move(|_, _, cx| cx.stop_propagation())
-            .flex()
-            .flex_row()
-            .when_some(controls, |this, controls| {
-                this.children(vec![
-                    div().flex().items_end().child(controls),
-                    div().w_px().bg(cx.theme().colors().border_variant),
-                ])
-            })
-            .child(main_content)
-            .into_any_element()
+                })
+                .child(main_content)
+                .into_any_element()
+        }
     }
 }

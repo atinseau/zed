@@ -1821,18 +1821,22 @@ impl Workspace {
         }
         let editor = cx.new(|cx| {
             let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
-            if !text.read_only {
+            {
                 let paired = semantic::server_name(&path).is_some()
                     && matches!(staged.or(self.project.as_ref()), Some(Project::Server(remote)) if remote.is_paired());
-                semantic::completion::attach(&mut editor, owner, paired, self.snippets.clone());
+                if paired || !text.read_only {semantic::completion::attach(&mut editor, owner, paired, self.snippets.clone());}
             }
             editor
         });
-        let mut menu_visible = (false, false);
+        let mut menu_visible = (false, false, 0);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
                 editor.read(cx).has_visible_completions_menu(),
                 editor.read(cx).in_snippet(),
+                editor
+                    .read(cx)
+                    .signature_help_popover()
+                    .map_or(0, |p| p.signatures.len()),
             );
             if visible != menu_visible {
                 menu_visible = visible;
@@ -2454,6 +2458,9 @@ async fn install_editor_commands(
                             Command::WordCompletions => {
                                 workspace.show_completions(true, window, cx)
                             }
+                            Command::SignatureHelp => {
+                                workspace.navigate_symbol(Method::SignatureHelp, window, cx)
+                            }
                             Command::Completions => workspace.show_completions(false, window, cx),
                             Command::Definition => {
                                 workspace.navigate_symbol(Method::Definition, window, cx)
@@ -2886,6 +2893,22 @@ pub fn run() -> Result<()> {
                         "shift-f12",
                         editor::actions::GoToImplementation::default(),
                         None,
+                    ),
+                    KeyBinding::new("cmd-i", editor::actions::ShowSignatureHelp, Some("Editor")),
+                    KeyBinding::new(
+                        "escape",
+                        editor::actions::Cancel,
+                        Some("Editor && signature_help_visible && !menu"),
+                    ),
+                    KeyBinding::new(
+                        "down",
+                        editor::actions::SignatureHelpNext,
+                        Some("Editor && showing_signature_help && !menu"),
+                    ),
+                    KeyBinding::new(
+                        "up",
+                        editor::actions::SignatureHelpPrevious,
+                        Some("Editor && showing_signature_help && !menu"),
                     ),
                     KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
                     KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),

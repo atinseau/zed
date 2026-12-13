@@ -134,6 +134,7 @@ pub use multi_buffer::{
     MultiBufferOffset, MultiBufferOffsetUtf16, MultiBufferSnapshot, PathKey, RowInfo, ToOffset,
     ToPoint,
 };
+pub use signature_help::{SignatureHelpPopover, SignatureHelpProvider};
 pub use split::{DiffStyleControls, SplittableEditor, ToggleSplitDiff};
 pub use split_editor_view::SplitEditorView;
 pub use text::Bias;
@@ -1047,6 +1048,7 @@ pub struct Editor {
     completion_tasks: Vec<(CompletionId, Task<()>)>,
     inline_blame_popover: Option<InlineBlamePopover>,
     inline_blame_popover_show_task: Option<Task<()>>,
+    signature_help_provider: Option<Rc<dyn SignatureHelpProvider>>,
     signature_help_state: SignatureHelpState,
     auto_signature_help: Option<bool>,
     find_all_references_task_sources: Vec<Anchor>,
@@ -2440,6 +2442,7 @@ impl Editor {
             completion_tasks: Vec::new(),
             inline_blame_popover: None,
             inline_blame_popover_show_task: None,
+            signature_help_provider: None,
             signature_help_state: SignatureHelpState::default(),
             auto_signature_help: None,
             find_all_references_task_sources: Vec::new(),
@@ -2833,6 +2836,9 @@ impl Editor {
             None => {}
         }
 
+        if self.signature_help_provider.is_some() && self.signature_help_state.is_shown() {
+            key_context.add("signature_help_visible");
+        }
         if self.signature_help_state.has_multiple_signatures() {
             key_context.add("showing_signature_help");
         }

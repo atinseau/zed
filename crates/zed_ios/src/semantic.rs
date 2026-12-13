@@ -20,11 +20,13 @@ pub(super) enum Method {
     Rename,
     Diagnostics,
     Completion,
+    SignatureHelp,
 }
 
 impl Method {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Completion,
+        Self::SignatureHelp,
         Self::Diagnostics,
         Self::Definition,
         Self::References,
@@ -42,6 +44,7 @@ impl Method {
             Self::Hover => "editor::Hover",
             Self::Diagnostics => "diagnostics::DeployCurrentFile",
             Self::Completion => "editor::ShowCompletions",
+            Self::SignatureHelp => "editor::ShowSignatureHelp",
             Self::Rename => "editor::Rename",
         }
     }
@@ -54,6 +57,7 @@ impl Method {
             Self::Hover => "Documentation",
             Self::Diagnostics => "Diagnostics du fichier",
             Self::Completion => "Compléter le code",
+            Self::SignatureHelp => "Signature de la fonction",
             Self::Rename => "Renommer le symbole…",
         }
     }
@@ -66,6 +70,7 @@ impl Method {
             Self::Hover => "⌘K ⌘I",
             Self::Diagnostics => "F8",
             Self::Completion => "⌃Espace",
+            Self::SignatureHelp => "⌘I",
             Self::Rename => "F2",
         }
     }
@@ -104,6 +109,8 @@ pub(crate) struct Report {
     hits: Vec<Hit>,
     #[serde(default)]
     suggestions: Vec<completion::Suggestion>,
+    #[serde(rename = "signatureHelp", default)]
+    signature_help: Option<lsp::SignatureHelp>,
 }
 
 pub(super) struct Lookup {
@@ -230,6 +237,13 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        if method == Method::SignatureHelp {
+            self.focus(window, cx);
+            tab.editor.update(cx, |editor, cx| {
+                editor.show_signature_help(&editor::actions::ShowSignatureHelp, window, cx)
+            });
+            return;
+        }
         let editor_id = tab.editor.entity_id();
         let offset = cursor(tab, cx);
         let request = Request {

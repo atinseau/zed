@@ -34,14 +34,18 @@ pub(in crate::ios) fn attach(
     paired: bool,
     library: snippets::Library,
 ) {
-    editor.set_completion_provider(Some(Rc::new(Provider {
+    let provider = Rc::new(Provider {
         paired,
         library,
         local_only: Cell::new(false),
         workspace,
         automatic: Cell::new(false),
         queue: Default::default(),
-    })));
+    });
+    if paired {
+        editor.set_signature_help_provider(provider.clone());
+    }
+    editor.set_completion_provider(Some(provider));
 }
 
 fn response(
@@ -195,12 +199,9 @@ impl CompletionProvider for Provider {
             ))
         };
         let local_only = self.local_only.replace(false);
-        let owner = self.workspace.clone();
-        let buffer = buffer.clone();
+        let pending = Pending::new(self, buffer, position, cx);
         let automatic = self.automatic.replace(false);
-        let queue = self.queue.clone();
-        let offset = language::ToOffset::to_offset(&position, buffer.read(cx));
-        let version = buffer.read(cx).text_snapshot().version().clone();
+        let offset = pending.offset;
         let paired = self.paired;
         let member = if paired && templates.is_some() {
             let snapshot = buffer.read(cx).snapshot();
@@ -232,88 +233,27 @@ impl CompletionProvider for Provider {
                     .timer(Duration::from_millis(240))
                     .await;
             }
-            let permit = queue.lock_owned().await;
-            let current = |w: &Workspace, window: &Window, cx: &App| {
-                !w.busy
-                    && w.accepts_editor_commands(window, cx)
-                    && w.tabs.get(w.active).is_some_and(|tab| {
-                        tab.buffer == buffer
-                            && tab.buffer.read(cx).text_snapshot().version() == &version
-                            && cursor(tab, cx) == offset
-                    })
-            };
-            let Some((remote, request, inputs)) = owner.update_in(cx, |w, window, cx| {
-                if !current(w, window, cx) {
-                    return None;
-                }
-                let Project::Server(remote) = w.project.as_ref()? else {
-                    return None;
-                };
-                let name = w.navigation_server()?;
-                let tab = w.tabs.get(w.active)?;
-                if tab
-                    .editor
-                    .update(cx, |e, cx| e.marked_text_range(window, cx))
-                    .is_some()
-                {
-                    return None;
-                }
-                let request = Request {
-                    path: tab.path.clone(),
-                    offset,
-                    method: Method::Completion,
-                    change: None,
-                    buffers: w
-                        .tabs
-                        .iter()
-                        .filter(|tab| server_name(&tab.path) == Some(name))
-                        .map(|tab| (tab.path.clone(), tab.editor.read(cx).text(cx)))
-                        .collect(),
-                };
-                Some((remote.clone(), request, diagnostics::inputs(w, name, cx)))
-            })?
-            else {
-                return Ok(Vec::new());
-            };
-            // Keep the permit until the SSH operation exits, even if a newer
-            // editor request cancels its waiter while the Mac is still busy.
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let _permit = permit;
-                    storage::paired_request(&remote, ssh::PairedRequest::Navigation(request))
-                })
-                .await;
-            owner.update_in(cx, |w, window, cx| {
-                if !current(w, window, cx)
-                    || !w
-                        .navigation_server()
-                        .is_some_and(|name| diagnostics::inputs(w, name, cx) == inputs)
-                {
-                    return Ok(Vec::new());
-                }
-                let result = result.and_then(|reply| {
-                    let Reply::Navigation(report) = reply else {
-                        anyhow::bail!("Réponse du Mac inattendue")
-                    };
-                    response(&w.tabs[w.active], offset, report, cx)
-                });
-                if let Some(local) = local {
-                    let mut responses = result.unwrap_or_default();
-                    responses.push(local);
-                    return Ok(responses);
-                }
-                if !automatic {
-                    match &result {
-                        Err(error) => w.message(error.to_string(), true, cx),
-                        Ok(items) if items.is_empty() => {
-                            w.message("Aucune suggestion du serveur", false, cx)
-                        }
-                        _ => {}
+            pending
+                .run(Method::Completion, cx, move |w, result, cx| {
+                    let result =
+                        result.and_then(|report| response(&w.tabs[w.active], offset, report, cx));
+                    if let Some(local) = local {
+                        let mut responses = result.unwrap_or_default();
+                        responses.push(local);
+                        return Ok(responses);
                     }
-                }
-                result
-            })?
+                    if !automatic {
+                        match &result {
+                            Err(error) => w.message(error.to_string(), true, cx),
+                            Ok(items) if items.is_empty() => {
+                                w.message("Aucune suggestion du serveur", false, cx)
+                            }
+                            _ => {}
+                        }
+                    }
+                    result
+                })
+                .await
         })
     }
 }
@@ -352,6 +292,176 @@ impl Workspace {
             } else {
                 editor.show_completions(&actions::ShowCompletions, window, cx);
             }
+        });
+        cx.notify();
+    }
+}
+
+// Both UI surfaces use the same draft snapshot, freshness checks and SSH permit.
+struct Pending {
+    owner: WeakEntity<Workspace>,
+    queue: Arc<futures::lock::Mutex<()>>,
+    buffer: Entity<Buffer>,
+    snapshot: language::BufferSnapshot,
+    offset: usize,
+}
+impl Pending {
+    fn new(
+        provider: &Provider,
+        buffer: &Entity<Buffer>,
+        position: language::Anchor,
+        cx: &App,
+    ) -> Self {
+        let snapshot = buffer.read(cx).snapshot();
+        let offset = language::ToOffset::to_offset(&position, &snapshot);
+        Self {
+            owner: provider.workspace.clone(),
+            queue: provider.queue.clone(),
+            buffer: buffer.clone(),
+            snapshot,
+            offset,
+        }
+    }
+    async fn run<T: Default>(
+        self,
+        method: Method,
+        cx: &mut gpui::AsyncWindowContext,
+        apply: impl FnOnce(&mut Workspace, Result<Report>, &mut Context<Workspace>) -> Result<T>,
+    ) -> Result<T> {
+        let Self {
+            owner,
+            queue,
+            buffer,
+            snapshot,
+            offset,
+        } = self;
+        let permit = queue.lock_owned().await;
+        let current = |w: &Workspace, window: &mut Window, cx: &mut App| {
+            !w.busy
+                && w.accepts_editor_commands(window, cx)
+                && w.tabs.get(w.active).is_some_and(|tab| {
+                    tab.buffer == buffer
+                        && tab.buffer.read(cx).text_snapshot().version() == snapshot.version()
+                        && cursor(tab, cx) == offset
+                        && tab
+                            .editor
+                            .update(cx, |e, cx| e.marked_text_range(window, cx))
+                            .is_none()
+                })
+        };
+        let Some((remote, request, inputs)) = owner.update_in(cx, |w, window, cx| {
+            if !current(w, window, cx) {
+                return None;
+            }
+            let Project::Server(remote) = w.project.as_ref()? else {
+                return None;
+            };
+            let name = w.navigation_server()?;
+            let tab = w.tabs.get(w.active)?;
+            let request = Request {
+                path: tab.path.clone(),
+                offset,
+                method,
+                change: None,
+                buffers: w
+                    .tabs
+                    .iter()
+                    .filter(|tab| server_name(&tab.path) == Some(name))
+                    .map(|tab| (tab.path.clone(), tab.editor.read(cx).text(cx)))
+                    .collect(),
+            };
+            Some((remote.clone(), request, diagnostics::inputs(w, name, cx)))
+        })?
+        else {
+            return Ok(T::default());
+        };
+        // Keep the permit until the SSH operation exits, even if a newer
+        // editor request cancels its waiter while the Mac is still busy.
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let _permit = permit;
+                storage::paired_request(&remote, ssh::PairedRequest::Navigation(request))
+            })
+            .await;
+        owner.update_in(cx, |w, window, cx| {
+            if !current(w, window, cx)
+                || !w
+                    .navigation_server()
+                    .is_some_and(|name| diagnostics::inputs(w, name, cx) == inputs)
+            {
+                return Ok(T::default());
+            }
+            let result = result.and_then(|reply| {
+                let Reply::Navigation(report) = reply else {
+                    anyhow::bail!("Réponse du Mac inattendue")
+                };
+
+                ensure!(
+                    server_name(&w.tabs[w.active].path) == Some(report.server.as_str()),
+                    "Serveur de langage inattendu"
+                );
+                Ok(report)
+            });
+            apply(w, result, cx)
+        })?
+    }
+}
+
+impl editor::SignatureHelpProvider for Provider {
+    fn signature_help(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: language::Anchor,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Task<Option<Vec<project::lsp_command::SignatureHelp>>> {
+        let pending = Pending::new(self, buffer, position, cx);
+        cx.spawn_in(window, async move |_, cx| {
+            if automatic {
+                cx.background_executor()
+                    .timer(Duration::from_millis(240))
+                    .await;
+            }
+            pending
+                .run(Method::SignatureHelp, cx, move |w, result, cx| {
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(error) => {
+                            if !automatic {
+                                w.message(error.to_string(), true, cx);
+                            }
+                            return Ok(None);
+                        }
+                    };
+                    let help = report.signature_help.and_then(|help| {
+                        project::lsp_command::SignatureHelp::new(help, None, None, cx)
+                    });
+                    if !automatic && help.is_none() {
+                        w.message("Aucune signature à cette position", false, cx);
+                    }
+                    Ok(help.map(|help| vec![help]))
+                })
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+}
+
+impl Workspace {
+    pub(in crate::ios) fn toggle_signatures(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.form.is_some() || self.navigation_server().is_none() {
+            return;
+        }
+        self.focus(window, cx);
+        self.tabs[self.active].editor.update(cx, |e, cx| {
+            e.toggle_auto_signature_help_menu(&editor::actions::ToggleAutoSignatureHelp, window, cx)
         });
         cx.notify();
     }

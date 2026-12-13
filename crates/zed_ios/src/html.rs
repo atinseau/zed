@@ -612,6 +612,7 @@ impl Workspace {
                             .first()
                             .is_some_and(|tab| tab.language.is_none())
                     );
+                    workspace.check_market_failures(cx)?;
                     workspace.activate_package(package, cx);
                     let tab = workspace.tabs.first().context("missing tab")?;
                     let buffer = tab

@@ -749,6 +749,15 @@ impl Workspace {
         }
     }
 
+    fn market_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        // Starting a queued search replaces the catalogue status in this update.
+        if self.market.queued_search.is_some() {
+            self.message(message, true, cx);
+        } else {
+            self.market.status = message;
+        }
+    }
+
     fn finish_market(&mut self, cx: &mut Context<Self>) {
         if let Some(query) = self.market.finish() {
             self.refresh_extensions(query, cx);
@@ -822,12 +831,7 @@ impl Workspace {
                         this.market.expanded = Some(id);
                     }
                     Err(error) => {
-                        let message = format!("Installation impossible · {error}");
-                        if this.market.queued_search.is_some() {
-                            this.message(message, true, cx);
-                        } else {
-                            this.market.status = message;
-                        }
+                        this.market_failure(format!("Installation impossible · {error}"), cx)
                     }
                 }
                 this.finish_market(cx);
@@ -857,7 +861,7 @@ impl Workspace {
                         workspace.market.status.clear();
                     }
                     Err(error) => {
-                        workspace.market.status = format!("Thème non enregistré · {error}")
+                        workspace.market_failure(format!("Thème non enregistré · {error}"), cx)
                     }
                 }
                 workspace.finish_market(cx);
@@ -926,7 +930,7 @@ impl Workspace {
                         workspace.market.status.clear();
                     }
                     Err(error) => {
-                        workspace.market.status = format!("Suppression impossible · {error}")
+                        workspace.market_failure(format!("Suppression impossible · {error}"), cx)
                     }
                 }
                 workspace.finish_market(cx);
@@ -936,6 +940,23 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+        Ok(())
+    }
+
+    #[cfg(target_env = "sim")]
+    pub(super) fn check_market_failures(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        for failure in ["Thème non enregistré", "Suppression impossible"] {
+            self.market.pending = true;
+            ensure!(self.market.submit_search("html".into()).is_none());
+            self.market_failure(failure.into(), cx);
+            let query = self.market.finish().context("missing search")?;
+            ensure!(self.market.submit_search(query).as_deref() == Some("html"));
+            self.market.status = "Chargement…".into();
+            ensure!(self.error && self.notice == failure);
+            ensure!(self.market.finish().is_none());
+        }
+        self.message("", false, cx);
+        self.market.status.clear();
         Ok(())
     }
 

@@ -1,3 +1,5 @@
+#[path = "threads_view.rs"]
+mod threads_view;
 use super::*;
 #[path = "branch_view.rs"]
 pub(super) mod branch_view;
@@ -440,23 +442,14 @@ impl Workspace {
     }
 
     pub(super) fn agent_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
-        let header = header
-            .child(icon("zed_agent", BLUE))
-            .child(label("Agent"))
-            .child(button(
-                cx,
-                "agent-new",
-                "plus",
-                "Nouveau",
-                BLUE,
-                |this, _, cx| {
-                    if let Some(tab) = this.tabs.get_mut(this.active) {
-                        tab.thread = Default::default();
-                    }
-                    cx.notify();
-                },
-            ));
-        let panel = panel.child(header);
+        if let Some(library) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.thread.library.as_ref())
+        {
+            return self.threads_panel(panel, header, library, cx);
+        }
+        let panel = panel.child(self.thread_header(header, cx));
         let mut list = div()
             .id("agent-thread")
             .flex_1()
@@ -470,13 +463,54 @@ impl Workspace {
                 return self.agent_review_panel(
                     panel,
                     change,
-                    thread.messages.back().map(|(prompt, _)| prompt),
+                    thread.record.turns.last().map(|(prompt, _)| prompt),
                     cx,
                 );
+            } else if thread.options {
+                return self.thread_options(panel, thread, cx);
             } else if thread.pending.is_some() {
                 panel = panel.child(note("Réponse en cours…", BLUE));
-            } else {
+            } else if thread.failed {
                 let owner = tab.editor.entity_id();
+                panel = panel
+                    .child(note("Enregistrement impossible", ORANGE))
+                    .child(button(
+                        cx,
+                        "retry-thread",
+                        "refresh_title",
+                        "Réessayer",
+                        BLUE,
+                        move |w, _, cx| {
+                            if w.tabs.get(w.active).is_some_and(|t| {
+                                t.editor.entity_id() == owner && t.thread.writing == 0
+                            }) {
+                                w.save_thread(owner, cx);
+                                cx.notify();
+                            }
+                        },
+                    ));
+            } else if thread.record.archived {
+                panel = panel.child(button(
+                    cx,
+                    "restore-thread",
+                    "archive",
+                    "Restaurer la conversation",
+                    BLUE,
+                    |w, window, cx| w.thread_command("thread-archive", window, cx),
+                ));
+            } else if thread.writing == 0 {
+                let owner = tab.editor.entity_id();
+                if thread.private {
+                    list = list.child(note("Fil temporaire · Aucune sauvegarde locale", ORANGE));
+                } else if !thread.record.path.is_empty() && thread.record.path != tab.path {
+                    list = list.child(note(
+                        format!(
+                            "Fil commencé avec {}. Le prochain envoi inclura le fichier actif.",
+                            thread.record.path
+                        ),
+                        ORANGE,
+                    ));
+                }
                 list = list.child(note(tab.path.clone(), BLUE));
                 if self.tabs.len() > 1 {
                     list = list.child(
@@ -562,22 +596,45 @@ impl Workspace {
             if !thread.error.is_empty() {
                 list = list.child(note(thread.error.clone(), ORANGE));
             }
-            if thread.messages.is_empty() && thread.proposal.is_none() {
+            if thread.record.turns.is_empty() && thread.proposal.is_none() {
                 let intro = "Posez une question ou demandez un changement. Relisez le diff avant de l’appliquer au brouillon.";
                 let privacy = "Le serveur reçoit le fichier actif, les fichiers cochés et les derniers échanges. Les pièces jointes valent pour un seul envoi.";
                 list = list.child(note(intro, TEXT)).child(note(privacy, MUTED));
+                if !thread.private {
+                    list=list.child(note("Échanges enregistrés sur cet iPhone. Pour un fil temporaire, ouvrez le menu ⋯.",MUTED));
+                }
             }
-            for (prompt, answer) in thread.messages.iter().rev() {
+            let shown = thread.shown.max(6);
+            for (prompt, answer) in thread.record.turns.iter().rev().take(shown) {
                 list = list
                     .child(note(prompt.clone(), BLUE))
                     .child(note(answer.clone(), TEXT));
+            }
+            if thread.record.turns.len() > shown {
+                list = list.child(button(
+                    cx,
+                    "older-turns",
+                    "chevron_down",
+                    "Échanges précédents",
+                    BLUE,
+                    move |w, _, cx| {
+                        if let Some(tab) = w.tabs.get_mut(w.active) {
+                            tab.thread.shown = shown + 6;
+                            cx.notify();
+                        }
+                    },
+                ));
             }
         } else {
             list = list.child(note("Ouvrez un fichier pour commencer.", MUTED));
         }
         if self.settings.endpoint() == agent::LOCAL_ENDPOINT {
             list = list.child(note(
-                "Simulateur · Lancez ./agent-local.sh sur le Mac.",
+                if cfg!(target_env = "sim") {
+                    "Simulateur · Lancez ./agent-local.sh sur le Mac."
+                } else {
+                    "Choisissez un serveur IA joignable depuis l’iPhone."
+                },
                 MUTED,
             ));
         }
@@ -642,9 +699,11 @@ impl Workspace {
                             && tab.thread.proposal.as_ref().is_some_and(|p| p.id == id)
                         {
                             tab.thread.proposal = None;
-                            if let Some((_, answer)) = tab.thread.messages.back_mut() {
+                            if let Some((_, answer)) = tab.thread.record.turns.last_mut() {
                                 *answer = "Modification refusée".to_owned();
                             }
+                            let owner = tab.editor.entity_id();
+                            this.save_thread(owner, cx);
                             cx.notify();
                         }
                     },

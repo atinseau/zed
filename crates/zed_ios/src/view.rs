@@ -171,6 +171,9 @@ impl Workspace {
                 Form::RenameBranch(..) => "Renommer la branche".into(),
                 Form::BranchFilter => "Filtrer les branches".into(),
                 Form::Branch => "Nouvelle branche".into(),
+                Form::ThreadFilter(_) => "Chercher dans les conversations".into(),
+                Form::ThreadName(..) => "Renommer la conversation".into(),
+                Form::ThreadDelete(..) => "Supprimer la conversation ?".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
@@ -413,6 +416,34 @@ impl Workspace {
                 }
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
+            push("Conversations", PanelAction::Heading);
+            push("Nouvelle conversation", PanelAction::File("thread-new"));
+            push(
+                "Historique des conversations",
+                PanelAction::File("thread-history"),
+            );
+            push(
+                "Rechercher une conversation",
+                PanelAction::File("thread-filter"),
+            );
+            push("Renommer la conversation", PanelAction::File("thread-name"));
+            push(
+                "Archiver ou restaurer la conversation",
+                PanelAction::File("thread-archive"),
+            );
+            push(
+                "Copier la conversation en JSON",
+                PanelAction::File("thread-copy"),
+            );
+            push(
+                "Supprimer la conversation…",
+                PanelAction::File("thread-delete"),
+            );
+            push(
+                "Conversation temporaire",
+                PanelAction::File("thread-private"),
+            );
+            push("Outils", PanelAction::Heading);
             push("Extensions", PanelAction::Navigate(Panel::Extensions));
             push("Serveurs SSH", PanelAction::Navigate(Panel::Servers));
         }
@@ -1376,6 +1407,7 @@ impl Workspace {
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
             "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
             "copy-branch" => self.branch_action(branch_switch::Intent::Copy, window, cx),
+            key if key.starts_with("thread-") => self.thread_command(key, window, cx),
             "clone" => self.begin_clone(window, cx),
             "fetch" => self.open_remotes(SyncMode::Fetch, false, window, cx),
             "pull" => self.open_remotes(SyncMode::Pull, false, window, cx),
@@ -1896,6 +1928,14 @@ impl Workspace {
             Form::TrackBranch(..) => "Créer",
             Form::RenameBranch(..) => "Renommer",
             Form::Commit => "Commit",
+            Form::ThreadDelete(_, title) => {
+                prompt = prompt.child(div().px_2().py_1().whitespace_normal().child(format!(
+                    "Supprimer définitivement « {title} » et tous ses échanges sur cet iPhone ?"
+                )));
+                "Supprimer"
+            }
+            Form::ThreadFilter(_) => "Chercher",
+            Form::ThreadName(..) => "Renommer",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
             Form::Find => {
@@ -1988,7 +2028,10 @@ impl Workspace {
             );
         }
         let mut bar = row().gap_2();
-        if !matches!(form, Form::Trust(..) | Form::Close(..)) {
+        if !matches!(
+            form,
+            Form::Trust(..) | Form::Close(..) | Form::ThreadDelete(..)
+        ) {
             use theme::ActiveTheme;
             bar = bar.child(form_field(cx.theme()).child(self.input.clone()));
         }
@@ -2350,6 +2393,86 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .capture_action(cx.listener(
+                |w, _: &zed_actions::assistant::ToggleFocus, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.toggle(Panel::Agent, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                },
+            ))
+            .when(self.tabs.get(self.active).is_some(), |d| {
+                d.capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
+                    if w.form.is_none() {
+                        cx.stop_propagation();
+                        w.thread_command("thread-new", window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(
+                    |w, _: &thread_history::ToggleThreadHistory, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-history", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |w, _: &zed_actions::agents_sidebar::FocusSidebarFilter, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-filter", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |w, _: &thread_history::RenameSelectedThread, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-name", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |w, _: &thread_history::ArchiveSelectedThread, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-archive", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |w, _: &thread_history::CopyThreadToClipboard, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-copy", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |w, _: &thread_history::RemoveSelectedThread, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-delete", window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+            })
             .capture_action(cx.listener(|w, _: &git::Clone, window, cx| {
                 if w.form.is_none() {
                     cx.stop_propagation();
@@ -2944,6 +3067,13 @@ impl PanelAction {
             Self::File("branches") => "git::Switch".into(),
             Self::File("rename-branch") => "git::RenameBranch".into(),
             Self::File("copy-branch") => "git::CopyBranchName".into(),
+            Self::File("thread-new") => "agent::NewThread".into(),
+            Self::File("thread-history") => "agents_sidebar::ToggleThreadHistory".into(),
+            Self::File("thread-filter") => "agents_sidebar::FocusSidebarFilter".into(),
+            Self::File("thread-name") => "agent::RenameSelectedThread".into(),
+            Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
+            Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
+            Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
             Self::File("clone") => "git::Clone".into(),
             Self::File("fetch") => "git::Fetch".into(),
             Self::File("push") => "git::Push".into(),

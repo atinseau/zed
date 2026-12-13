@@ -263,7 +263,7 @@ pub(super) fn test_stage(
     let name = format!("QA-{id}");
     let path = "duo.txt".to_owned();
     match stage.as_str() {
-        "local" | "discard" | "save" | "race" => {
+        "local" | "discard" | "save" | "race" | "thread-save" | "thread-open" => {
             let project = Project::local(name);
             storage::perform(&project, "", &Operation::List, None)?;
             let Reply::Document(text, parent, _) =
@@ -284,6 +284,54 @@ pub(super) fn test_stage(
             return Ok(());
         }
         _ => anyhow::bail!("Étape inconnue"),
+    }
+    if stage == "thread-save" || stage == "thread-open" {
+        workspace.panel = Panel::Agent;
+        workspace.compact_panel = true;
+        workspace.settings.agent_model = None;
+        workspace.settings.agent_endpoint = None;
+        if stage == "thread-save" {
+            let scope = workspace.agent_scope()?;
+            let tab = &mut workspace.tabs[0];
+            tab.thread.namespace = Some(scope);
+            tab.thread.record.id = id.to_string();
+            tab.thread
+                .record
+                .push(&tab.path, "Reprise 🦀".into(), "Réponse locale".into());
+            workspace.save_thread(workspace.tabs[0].editor.entity_id(), cx);
+        } else {
+            workspace.resume_thread(id.to_string(), cx);
+            cx.spawn(async move |view, cx| {
+                for _ in 0..250 {
+                    let ok = view
+                        .read_with(cx, |w, _| {
+                            let t = &w.tabs[0].thread;
+                            t.record.id == id.to_string()
+                                && t.record.path == "duo.txt"
+                                && t.record.context()
+                                    == [("Reprise 🦀".into(), "Réponse locale".into())]
+                                && t.record.revision == 1
+                                && t.pending.is_none()
+                                && t.attachments.is_empty()
+                                && t.proposal.is_none()
+                                && !w.tabs[0].dirty
+                        })
+                        .unwrap_or(false);
+                    if ok {
+                        let _ = storage::atomic(
+                            &storage::data().join(format!("qa-thread-{id}.ok")),
+                            b"ok",
+                        );
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(20))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        return Ok(());
     }
     let editor = workspace.tabs[0].editor.clone();
     editor.update(cx, |editor, cx| {

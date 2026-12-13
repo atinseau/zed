@@ -11,6 +11,8 @@ use crate::{
 };
 #[path = "agent.rs"]
 mod agent;
+#[path = "thread_history.rs"]
+mod thread_history;
 use anyhow::{Context as _, Result, ensure};
 use assets::Assets;
 use editor::{
@@ -197,6 +199,9 @@ enum Form {
     TrackBranch(String, String),
     Commit,
     Branch,
+    ThreadFilter(String),
+    ThreadName(String, String),
+    ThreadDelete(String, String),
     Prompt(bool),
     Provider,
     Model,
@@ -340,6 +345,7 @@ struct Workspace {
     file_menu_open: bool,
     git_menu: bool,
     market: market::Market,
+    history_queue: thread_history::Queue,
     settings: WorkspaceSettings,
     profiles: Profiles,
     project: Option<Project>,
@@ -393,6 +399,7 @@ impl Workspace {
         });
         Self {
             previous_drafts,
+            history_queue: Default::default(),
             snippets: Default::default(),
             snippet_sheet: None,
             settings,
@@ -517,6 +524,7 @@ impl Workspace {
                 .map(|page| page.query.filter.as_str()),
             Form::Provider => Some(self.settings.endpoint()),
             Form::Model => Some(self.settings.model()),
+            Form::ThreadName(_, name) | Form::ThreadFilter(name) => Some(name.as_str()),
             _ => None,
         }
         .map(str::to_owned);
@@ -532,6 +540,9 @@ impl Workspace {
             Form::RenameBranch(..) => "Nouveau nom",
             Form::BranchFilter => "Nom de branche ou distant",
             Form::Branch => "Nom de la nouvelle branche",
+            Form::ThreadName(..) => "Titre de la conversation",
+            Form::ThreadFilter(_) => "Titre, chemin ou contenu",
+            Form::ThreadDelete(..) => "",
             Form::Prompt(false) => "Question sur le fichier actif",
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
@@ -581,7 +592,10 @@ impl Workspace {
                 })
             };
         self.input_events = None;
-        if matches!(form, Form::Trust(..) | Form::Close(..)) {
+        if matches!(
+            form,
+            Form::Trust(..) | Form::Close(..) | Form::ThreadDelete(..)
+        ) {
             // UIKit can still deliver edits to the last painted handler until focus changes.
             window.blur(cx);
             window.dismiss_virtual_keyboard();
@@ -686,7 +700,10 @@ impl Workspace {
         if self.busy {
             return;
         }
-        if matches!(self.form, Some(Form::GitTransfer(SyncMode::Push, ..))) {
+        if matches!(
+            self.form,
+            Some(Form::GitTransfer(SyncMode::Push, ..) | Form::ThreadDelete(..))
+        ) {
             window.dismiss_virtual_keyboard();
             return;
         }
@@ -848,6 +865,26 @@ impl Workspace {
                 };
                 self.dismiss(window, cx);
                 self.run_git(action, cx);
+            }
+            Form::ThreadName(id, _) => {
+                ensure!(
+                    !text.is_empty() && text.len() <= 360 && !text.chars().any(char::is_control),
+                    "Titre invalide (360 octets maximum)"
+                );
+                self.change_thread(&id, thread_history::Edit::Rename(text), cx)?;
+                self.dismiss(window, cx);
+            }
+            Form::ThreadDelete(id, _) => {
+                self.change_thread(&id, thread_history::Edit::Remove, cx)?;
+                self.dismiss(window, cx);
+            }
+            Form::ThreadFilter(_) => {
+                ensure!(text.len() <= 256, "Recherche limitée à 256 octets");
+                let mut filter = self.current_filter();
+                filter.query = text;
+                filter.page = 0;
+                self.dismiss(window, cx);
+                self.browse_threads(filter, cx);
             }
             Form::Prompt(edit) => {
                 self.ask_agent(text, edit, cx)?;

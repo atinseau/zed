@@ -12,6 +12,8 @@ mod source_control;
 mod ssh;
 #[cfg(target_os = "ios")]
 mod storage;
+#[cfg(any(target_os = "ios", test))]
+mod thread_store;
 
 #[cfg(target_os = "ios")]
 fn main() -> anyhow::Result<()> {

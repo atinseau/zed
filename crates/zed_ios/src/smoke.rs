@@ -521,6 +521,35 @@ pub(super) fn check(
             "Unexpected pairing failure: {error:#}"
         );
         round_trip(&paired, Some(pair.pin.clone()))?;
+        // The paired identity survives port rotation, but must never merge with
+        // a manually configured login, even to the same SFTP root.
+        let mut settings = Settings::default();
+        ensure!(matches!(
+            perform(&project, "", &Operation::List, Some(pair.pin.clone()))?,
+            Reply::Entries(_)
+        ));
+        let Project::Server(ref manual) = project else {
+            unreachable!()
+        };
+        ensure!(project.agent_scope(&settings).is_err());
+        settings.pins.insert(manual.endpoint(), pair.pin.clone());
+        let ordinary = project.agent_scope(&settings)?;
+        let key = paired.agent_scope(&settings)?;
+        ensure!(key != ordinary && paired.clone().for_open().agent_scope(&settings)? == key);
+        let mut record = crate::thread_store::Record::default();
+        record.push("duo.rs", "SSH 🦀".into(), "Réponse".into());
+        let path = thread_history::database();
+        let db = crate::thread_store::Store::open(&path, key)?;
+        db.save(&record)?;
+        ensure!(
+            crate::thread_store::Store::open(&path, ordinary)?
+                .get(&record.id)
+                .is_err()
+        );
+        let saved = db.get(&record.id)?;
+        ensure!(saved.context() == record.context());
+        db.remove(&saved)?;
+        eprintln!("ZED_IOS_THREAD_SSH_OK paired · SFTP · trusted host · separate histories");
         check_git(&paired, Some(pair.pin))?;
         eprintln!("ZED_IOS_GIT_MAC_OK");
         eprintln!("ZED_IOS_SSH_OK");

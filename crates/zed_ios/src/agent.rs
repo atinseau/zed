@@ -5,7 +5,14 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Thread {
-    pub messages: VecDeque<(String, String)>,
+    pub record: crate::thread_store::Record,
+    pub library: Option<thread_history::Library>,
+    pub private: bool,
+    pub options: bool,
+    pub writing: usize,
+    pub failed: bool,
+    pub shown: usize,
+    pub namespace: Option<String>,
     pub proposal: Option<Proposal>,
     pub pending: Option<uuid::Uuid>,
     pub attachments: Vec<gpui::EntityId>,
@@ -21,10 +28,10 @@ pub(super) struct Proposal {
 
 pub(super) const LOCAL_ENDPOINT: &str = "http://127.0.0.1:18517/v1/chat/completions";
 impl Settings {
-    pub(super) fn endpoint(&self) -> &str {
+    pub(crate) fn endpoint(&self) -> &str {
         self.agent_endpoint.as_deref().unwrap_or(LOCAL_ENDPOINT)
     }
-    pub(super) fn model(&self) -> &str {
+    pub(crate) fn model(&self) -> &str {
         self.agent_model.as_deref().unwrap_or("default_model")
     }
 }
@@ -217,6 +224,7 @@ impl Workspace {
             "Saisissez une demande de 4 Kio maximum"
         );
         let (documents, targets) = self.agent_inputs(edit, cx)?;
+        let namespace = self.agent_scope();
         let tab = self
             .tabs
             .get_mut(self.active)
@@ -225,6 +233,22 @@ impl Workspace {
             tab.thread.pending.is_none() && tab.thread.proposal.is_none(),
             "Terminez la demande précédente"
         );
+        ensure!(
+            !tab.thread.record.archived && tab.thread.library.is_none() && tab.thread.writing == 0,
+            "Conversation en lecture seule ou en cours d’enregistrement"
+        );
+        ensure!(
+            tab.thread.record.turns.len() < crate::thread_store::MAX_TURNS,
+            "Limite de 100 échanges. Créez une nouvelle conversation."
+        );
+        if !tab.thread.private {
+            let scope = namespace?;
+            ensure!(
+                tab.thread.namespace.as_ref().is_none_or(|s| s == &scope),
+                "Le contexte a changé. Créez une conversation."
+            );
+            tab.thread.namespace = Some(scope);
+        }
         let url = endpoint(self.settings.endpoint())?;
         let id = uuid::Uuid::new_v4();
         let input = Request {
@@ -232,7 +256,7 @@ impl Workspace {
             model: self.settings.model().to_owned(),
             documents,
             prompt: prompt.clone(),
-            turns: tab.thread.messages.iter().cloned().collect(),
+            turns: tab.thread.record.context(),
             edit,
         };
         tab.thread.picking = false;
@@ -263,10 +287,10 @@ impl Workspace {
                         } else {
                             answer
                         };
-                        tab.thread.messages.push_back((prompt, summary));
-                        while tab.thread.messages.len() > 4 {
-                            tab.thread.messages.pop_front();
-                        }
+                        tab.thread.record.push(&tab.path, prompt, summary);
+                        tab.thread.shown = 0;
+                        let owner = tab.editor.entity_id();
+                        workspace.save_thread(owner, cx);
                     }
                     Err(error) => tab.thread.error = error.to_string(),
                 }
@@ -367,9 +391,10 @@ impl Workspace {
         }
         let thread = &mut self.tabs[self.active].thread;
         thread.proposal = None;
-        if let Some((_, answer)) = thread.messages.back_mut() {
+        if let Some((_, answer)) = thread.record.turns.last_mut() {
             *answer = format!("Blocs appliqués aux brouillons · {selected}/{total}");
         }
+        self.save_thread(self.tabs[self.active].editor.entity_id(), cx);
         self.compact_panel = false;
         self.focus(window, cx);
         self.message("Brouillons modifiés · Annuler par fichier", false, cx);
@@ -550,7 +575,8 @@ pub(super) fn preview_fixture(
         review,
         targets,
     });
-    thread.messages.push_back((
+    thread.private = true;
+    thread.record.turns.push((
         "Passe la limite à 40 et active le thème sombre.".into(),
         "Modification proposée".into(),
     ));

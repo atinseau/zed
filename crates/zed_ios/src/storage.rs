@@ -225,6 +225,34 @@ impl Project {
         self
     }
 
+    // Never use a display label alone as the history namespace. Local opens pin
+    // the directory identity. A paired Mac may renew its listener and host key.
+    pub fn agent_scope(&self, settings: &Settings) -> Result<String> {
+        let identity = match self {
+            Self::Local(p) => serde_json::to_string(&(
+                "local",
+                &p.name,
+                p.identity.get().context("Projet local non vérifié")?,
+            ))?,
+            Self::Server(r) => {
+                if let Some(pair) = &r.paired_project {
+                    serde_json::to_string(&("paired", &pair.id))?
+                } else {
+                    let pin = pin(r, settings)
+                        .filter(|p| !p.is_empty())
+                        .context("Clé du serveur indisponible")?;
+                    let root = r.canonical_root.get().context("Dossier SSH non vérifié")?;
+                    serde_json::to_string(&("ssh", &r.user, r.endpoint(), root, pin))?
+                }
+            }
+        };
+        Ok(crate::thread_store::scope(
+            &identity,
+            settings.endpoint(),
+            settings.model(),
+        ))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Local(project) => &project.name,

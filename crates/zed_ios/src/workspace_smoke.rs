@@ -1692,6 +1692,7 @@ async fn save_and_close_on_disk(
             clone_buttons(&view, &project, &base, cx).await?;
         }
         agent_buttons(&view, cx).await?;
+        thread_buttons(&view, &directory, cx).await?;
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
         symbol_navigation(&view, &directory, cx).await?;
@@ -5244,7 +5245,7 @@ async fn sync_buttons(
     base: String,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    dispatch_git_action(view, zed_actions::git::CreateRemote, cx).await?;
+    dispatch_editor_action(view, zed_actions::git::CreateRemote, cx).await?;
     for _ in 0..400 {
         if view.read_with(cx, |w, _| matches!(w.form, Some(Form::RemoteName)))? {
             break;
@@ -5306,7 +5307,7 @@ async fn sync_buttons(
         cx.notify();
         Ok(())
     })??;
-    tap_git(view, &SYNC_POINT, cx).await?;
+    tap_control(view, &SYNC_POINT, cx).await?;
     view.update_in(cx, |w, window, cx| -> Result<()> {
         ensure!(
             matches!(w.form, Some(Form::GitTransfer(SyncMode::Fetch, ..))),
@@ -5363,7 +5364,7 @@ async fn sync_buttons(
     Ok(())
 }
 
-async fn dispatch_git_action(
+async fn dispatch_editor_action(
     view: &gpui::WeakEntity<Workspace>,
     action: impl gpui::Action + Clone,
     cx: &mut gpui::AsyncWindowContext,
@@ -5393,10 +5394,10 @@ async fn dispatch_git_action(
             .timer(std::time::Duration::from_millis(10))
             .await;
     }
-    anyhow::bail!("Git action unavailable")
+    anyhow::bail!("Editor action unavailable")
 }
 
-async fn tap_git(
+async fn tap_control(
     view: &gpui::WeakEntity<Workspace>,
     target: &'static std::thread::LocalKey<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     cx: &mut gpui::AsyncWindowContext,
@@ -5409,7 +5410,7 @@ async fn tap_git(
             .timer(std::time::Duration::from_millis(10))
             .await;
     }
-    let point = target.get().context("Git target")?;
+    let point = target.get().context("Touch target")?;
     let (tx, rx) = futures::channel::oneshot::channel();
     view.update_in(cx, |_, window, cx| {
         window.on_next_frame(move |window, cx| {
@@ -5441,7 +5442,7 @@ async fn clone_buttons(
     let path = storage::projects().join(project.name()).join("a.txt");
     let original = std::fs::read(&path)?;
     open_completion_file(view, "a.txt", cx).await?;
-    dispatch_git_action(view, git::Clone, cx).await?;
+    dispatch_editor_action(view, git::Clone, cx).await?;
     for _ in 0..300 {
         if view.read_with(cx, |w, _| matches!(w.form, Some(Form::CloneUrl)))? {
             break;
@@ -5465,7 +5466,7 @@ async fn clone_buttons(
         cx.notify();
         Ok(())
     })??;
-    tap_git(view, &CLONE_POINT, cx).await?;
+    tap_control(view, &CLONE_POINT, cx).await?;
     let name = format!("Atelier-{}", &uuid::Uuid::new_v4().to_string()[..6]);
     let destination = storage::projects().join(&name);
     view.update_in(cx, |w, window, cx| -> Result<()> {
@@ -5686,7 +5687,7 @@ async fn index_buttons(
             .await;
     }
     DIFF_SIDE.set(None);
-    dispatch_git_action(view, git::OpenFileDiff, cx).await?;
+    dispatch_editor_action(view, git::OpenFileDiff, cx).await?;
     wait_for_index(view, (2, 4), cx).await?;
     ensure!(
         view.read_with(cx, |w, _| w
@@ -5698,7 +5699,7 @@ async fn index_buttons(
                 && r.blocks[0].text.contains("saved later")))?,
         "Missing worktree diff"
     );
-    tap_git(view, &DIFF_SIDE, cx).await?;
+    tap_control(view, &DIFF_SIDE, cx).await?;
     wait_for_index(view, (2, 4), cx).await?;
     ensure!(
         view.read_with(cx, |w, _| w
@@ -5713,9 +5714,9 @@ async fn index_buttons(
     index_key(view, "cmd-shift-y", cx).await?;
     wait_for_index(view, (1, 3), cx).await?;
     RESET_ALL.set(None);
-    tap_git(view, &ADD_ALL, cx).await?;
+    tap_control(view, &ADD_ALL, cx).await?;
     wait_for_index(view, (3, 3), cx).await?;
-    tap_git(view, &RESET_ALL, cx).await?;
+    tap_control(view, &RESET_ALL, cx).await?;
     wait_for_index(view, (0, 3), cx).await?;
     index_key(view, "cmd-ctrl-y", cx).await?;
     wait_for_index(view, (3, 3), cx).await?;
@@ -5755,6 +5756,263 @@ async fn index_buttons(
     std::fs::remove_file(readme)?;
     eprintln!(
         "ZED_IOS_GIT_INDEX_TOUCH_OK GPUI · StageFile · OpenFileDiff · UnstageFile · StageAll · UnstageAll · 4 keys · diff switch · dirty blocked"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static HISTORY_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static THREAD_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_history(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| HISTORY_POINT.set(bounds.first().map(|b| b.center())))
+}
+pub(super) fn locate_thread(d: gpui::Div, index: usize) -> gpui::Div {
+    if index == 0 {
+        d.on_children_prepainted(|bounds, _, _| {
+            THREAD_POINT.set(bounds.first().map(|b| b.center()))
+        })
+    } else {
+        d
+    }
+}
+
+async fn wait_thread(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..2500 {
+        if view.read_with(cx, |w, _| {
+            w.panel == Panel::Agent
+                && w.tabs.get(w.active).is_some_and(|t| {
+                    let s = &t.thread;
+                    s.writing == 0
+                        && s.pending.is_none()
+                        && s.library.as_ref().is_none_or(|l| !l.loading)
+                })
+        })? {
+            return view.read_with(cx, |w, _| -> Result<()> {
+                let t = &w.tabs[w.active].thread;
+                ensure!(
+                    !t.failed && t.error.is_empty(),
+                    "Agent save · {} {}",
+                    w.notice,
+                    t.error
+                );
+                if let Some(l) = &t.library {
+                    ensure!(l.error.is_empty(), "Agent list {}", l.error);
+                }
+                Ok(())
+            })?;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Agent history timeout")
+}
+
+async fn thread_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let path = "calcul.py";
+    let file = directory.join(path);
+    std::fs::write(&file, "value = 9\n")?;
+    open_completion_file(view, path, cx).await?;
+    let old = view.update(cx, |w, _| {
+        (
+            w.settings.agent_endpoint.take(),
+            w.settings.agent_model.take(),
+        )
+    })?;
+    dispatch_editor_action(view, thread_history::NewThread, cx).await?;
+    wait_thread(view, cx).await?;
+    let real = std::env::var("ZED_IOS_MODEL_PORT").is_ok();
+    let first = view.update(cx, |w, cx| -> Result<_> {
+        let id = w.tabs[0].thread.record.id.clone();
+        let prompt = "What is the numeric value of value? Answer with only the digit.";
+        if real {
+            ensure!(std::env::var("ZED_IOS_MODEL_PORT")? == "18517");
+            w.ask_agent(prompt.into(), false, cx)?;
+        } else {
+            let scope = w.agent_scope()?;
+            let tab = &mut w.tabs[0];
+            tab.thread.namespace = Some(scope);
+            tab.thread.record.push(path, prompt.into(), "9".into());
+            w.save_thread(w.tabs[0].editor.entity_id(), cx);
+        }
+        Ok(id)
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let record = &w.tabs[0].thread.record;
+        ensure!(record.turns.len() == 1 && record.turns[0].1.contains('9') && record.revision == 1);
+        w.thread_command("thread-name", window, cx);
+        ensure!(matches!(w.form, Some(Form::ThreadName(..))));
+        w.input
+            .update(cx, |e, cx| e.set_text("Vérifier le calcul", window, cx));
+        w.apply(window, cx)
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.tabs[0].thread.record.title == "Vérifier le calcul");
+        w.thread_command("thread-new", window, cx);
+        let scope = w.agent_scope()?;
+        let t = &mut w.tabs[0].thread;
+        t.namespace = Some(scope);
+        t.record.push(
+            path,
+            "Expliquer la fonction".into(),
+            "Cette expression vaut 9.".into(),
+        );
+        for n in 1..6 {
+            t.record
+                .push(path, format!("Test {n}"), format!("Résultat {n}"));
+        }
+        ensure!(t.record.context().len() == 4 && t.record.context()[0].0 == "Test 2");
+        w.save_thread(w.tabs[0].editor.entity_id(), cx);
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        close_completion_file(w, window, cx)?;
+        w.panel = Panel::Files;
+        w.compact_panel = false;
+        w.sidebar = false;
+        Ok(())
+    })??;
+    open_completion_file(view, path, cx).await?;
+    HISTORY_POINT.set(None);
+    view.update_in(cx, |w, window, cx| {
+        w.toggle(Panel::Agent, window, cx);
+        window.dismiss_virtual_keyboard();
+    })?;
+    tap_control(view, &HISTORY_POINT, cx).await?;
+    wait_thread(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let l = w.tabs[0].thread.library.as_ref().context("History tap")?;
+        ensure!(
+            l.rows.len() == 2 && l.rows[0].count == 6 && l.rows[1].id == first,
+            "Lost thread after close"
+        );
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_THREADS_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_THREADS_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    THREAD_POINT.set(None);
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.thread_command("thread-filter", window, cx);
+        w.input
+            .update(cx, |e, cx| e.set_text("VÉRIFIER", window, cx));
+        w.apply(window, cx)?;
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    ensure!(view.read_with(cx, |w, _| {
+        w.tabs[0]
+            .thread
+            .library
+            .as_ref()
+            .is_some_and(|l| l.rows.len() == 1 && l.rows[0].id == first)
+    })?);
+    tap_control(view, &THREAD_POINT, cx).await?;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            t.record.id == first
+                && t.record.context()[0].1.contains('9')
+                && t.attachments.is_empty()
+                && t.proposal.is_none(),
+            "Wrong thread"
+        );
+        w.thread_command("thread-archive", window, cx);
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        ensure!(w.tabs[0].thread.record.archived);
+        w.browse_threads(
+            crate::thread_store::Filter {
+                archived: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update(cx, |w, cx| -> Result<()> {
+        let l = w.tabs[0].thread.library.as_ref().context("Archives")?;
+        ensure!(l.rows.len() == 1 && l.rows[0].id == first);
+        w.resume_thread(first.clone(), cx);
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        w.thread_command("thread-archive", window, cx)
+    })?;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.tabs[0].thread.record.archived);
+        w.thread_command("thread-delete", window, cx);
+        w.submit_return(window, cx);
+        ensure!(matches!(w.form, Some(Form::ThreadDelete(..))) && w.tabs[0].thread.writing == 0);
+        w.dismiss(window, cx);
+        ensure!(w.tabs[0].thread.record.id == first);
+        w.thread_command("thread-delete", window, cx);
+        w.apply(window, cx)
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.tabs[0].thread.record.turns.is_empty());
+        w.thread_command("thread-private", window, cx);
+        ensure!(w.tabs[0].thread.private);
+        w.tabs[0]
+            .thread
+            .record
+            .push(path, "privé".into(), "non persisté".into());
+        w.save_thread(w.tabs[0].editor.entity_id(), cx);
+        w.browse_threads(Default::default(), cx);
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let l = w.tabs[0].thread.library.as_ref().context("After removal")?;
+        ensure!(l.rows.len() == 1 && l.rows[0].count == 6);
+        w.settings.agent_model = Some("other-model".into());
+        w.browse_threads(Default::default(), cx);
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_thread(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs[0]
+                .thread
+                .library
+                .as_ref()
+                .is_some_and(|l| l.rows.is_empty())
+        );
+        (w.settings.agent_endpoint, w.settings.agent_model) = old;
+        close_completion_file(w, window, cx)?;
+        w.panel = Panel::Files;
+        w.compact_panel = false;
+        w.sidebar = false;
+        cx.notify();
+        Ok(())
+    })??;
+    ensure!(std::fs::read_to_string(&file)? == "value = 9\n");
+    std::fs::remove_file(file)?;
+    eprintln!(
+        "ZED_IOS_THREADS_OK rename · close · filter · tap · archive · restore · delete · private · model isolation · live={real}"
     );
     Ok(())
 }

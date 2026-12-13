@@ -1,4 +1,6 @@
 use super::*;
+#[path = "snippets_view.rs"]
+mod snippets_view;
 #[path = "tools_view.rs"]
 mod tools_view;
 const PANEL: u32 = 0x252930;
@@ -213,6 +215,7 @@ impl Workspace {
 
     fn file_visible(&self, window: &Window) -> bool {
         self.form.is_none()
+            && self.snippet_sheet.is_none()
             && self.tabs.get(self.active).is_some()
             && (self.wide_layout(window) || !self.compact_panel)
     }
@@ -328,6 +331,7 @@ impl Workspace {
                         name,
                         "copy-as"
                             | "save-all"
+                            | "snippets"
                             | "check"
                             | "go-line"
                             | "outline"
@@ -965,7 +969,9 @@ impl Workspace {
                 |workspace, window, cx| workspace.edit("redo", window, cx),
             ));
         let is_html = html::matches(&active.path) && self.market.html.is_some();
-        let keys = if is_html {
+        let keys = if active.editor.read(cx).in_snippet() {
+            ["⇥", "⇤", "{", "}", "[", "]", "(", ")", ";"]
+        } else if is_html {
             ["⇥", "<", ">", "/", "=", "\"", "{", "}", ";"]
         } else {
             ["⇥", "{", "}", "[", "]", "(", ")", ";", "="]
@@ -1171,6 +1177,7 @@ impl Workspace {
         {
             commands.push(("word-completion", "code", "Mots du fichier"));
         }
+        commands.push(("snippets", "code", "Extraits de code…"));
         if self.history.available(true) {
             commands.push(("back", "arrow_left", "Position précédente"));
         }
@@ -1205,6 +1212,7 @@ impl Workspace {
         }
         match command {
             "save" | "save-plain" => self.save(window, cx),
+            "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
             "save-all" => self.save_all(window, cx),
             "replace-project" => self.deploy_search(
@@ -1378,6 +1386,9 @@ impl Workspace {
             tab.editor.update(cx, |editor, cx| match action {
                 "undo" => editor.undo(&Undo, window, cx),
                 "redo" => editor.redo(&Redo, window, cx),
+                "⇤" => {
+                    editor.move_to_prev_snippet_tabstop(window, cx);
+                }
                 "⇥" => {
                     editor.unfold_ios_selections(cx);
                     editor.tab(&Tab, window, cx);
@@ -1686,6 +1697,18 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        if let Some(sheet) = &self.snippet_sheet {
+            if let Some(commands) = EditorCommands::for_window(window) {
+                commands.update(None, 0, cx);
+            }
+            let safe = window.insets().safe_area;
+            return self
+                .snippets_view(sheet, cx)
+                .pt(safe.top)
+                .pl(safe.left)
+                .pr(safe.right)
+                .pb(safe.bottom.max(keyboard_area(window)));
+        }
         self.prepare_palette(window, cx);
         let safe = window.insets().safe_area;
         let keyboard = keyboard_area(window);
@@ -1947,6 +1970,16 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .capture_action(
+                cx.listener(|w, _: &snippets::ConfigureSnippets, window, cx| {
+                    if w.accepts_editor_commands(window, cx) {
+                        cx.stop_propagation();
+                        w.show_snippets(window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }),
+            )
             .capture_action(cx.listener(|w, _: &editor::actions::Rename, window, cx| {
                 w.capture_navigation(Method::Rename, window, cx)
             }))
@@ -2245,6 +2278,7 @@ impl PanelAction {
             Self::File("forward") => "pane::GoForward".into(),
             Self::File("outline") => "outline::Toggle".into(),
             Self::File("project-symbols") => "project_symbols::Toggle".into(),
+            Self::File("snippets") => "snippets::ConfigureSnippets".into(),
             Self::File("word-completion") => "editor::ShowWordCompletions".into(),
             Self::File("go-line") => "go_to_line::Toggle".into(),
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),

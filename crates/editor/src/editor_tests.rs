@@ -19800,6 +19800,30 @@ async fn test_snippet_tabstop_navigation_with_placeholders(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_snippet_adjacent_final_stop(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("🍎 ˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.insert_snippet_at_selections(
+            &InsertSnippet {
+                snippet: Some("const ${1:nom} = ${2:42}; $1$0".into()),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+    });
+    cx.simulate_input("total");
+    cx.update_editor(|editor, window, cx| assert!(editor.move_to_next_snippet_tabstop(window, cx)));
+    cx.simulate_input("17");
+    cx.update_editor(|editor, window, cx| assert!(editor.move_to_next_snippet_tabstop(window, cx)));
+    cx.assert_editor_state("🍎 const total = 17; totalˇ");
+    cx.simulate_input(";");
+    cx.assert_editor_state("🍎 const total = 17; total;ˇ");
+}
+
+#[gpui::test]
 async fn test_snippets(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

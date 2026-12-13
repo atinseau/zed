@@ -35,6 +35,8 @@ pub(super) enum Command {
     PreviousDiagnostic = 25,
     Completions = 26,
     WordCompletions = 27,
+    NextPlaceholder = 28,
+    PreviousPlaceholder = 29,
 }
 
 unsafe extern "C" {
@@ -48,6 +50,7 @@ unsafe extern "C" {
         palette_id: u64,
         can_undo: bool,
         can_redo: bool,
+        in_snippet: bool,
     );
 
     #[cfg(target_env = "sim")]
@@ -87,19 +90,24 @@ impl EditorCommands {
     pub(super) fn update(&self, document: Option<&super::Document>, palette_id: u64, cx: &App) {
         // UIKit can validate commands during a GPUI update. Publish the buffer's
         // history at paint time so validation never has to reenter GPUI.
-        let (editor_id, can_undo, can_redo) = if let Some(tab) = document {
+        let (editor_id, can_undo, can_redo, in_snippet) = if let Some(tab) = document {
             let writable = !tab.editor.read(cx).read_only(cx);
             let buffer = tab.buffer.read(cx);
             (
                 tab.editor.entity_id().as_non_zero_u64().get(),
                 writable && buffer.peek_undo_stack().is_some(),
                 writable && buffer.peek_redo_stack().is_some(),
+                writable && tab.editor.read(cx).in_snippet(),
             )
         } else {
-            (0, false, false)
+            (0, false, false, false)
         };
         // SAFETY: Only scalar values are copied to the retained view's container.
-        unsafe { zed_update_editor_commands(&self.0, editor_id, palette_id, can_undo, can_redo) }
+        unsafe {
+            zed_update_editor_commands(
+                &self.0, editor_id, palette_id, can_undo, can_redo, in_snippet,
+            )
+        }
     }
 
     #[cfg(target_env = "sim")]
@@ -159,6 +167,8 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         25 => perform(Command::PreviousDiagnostic, editor_id),
         26 => perform(Command::Completions, editor_id),
         27 => perform(Command::WordCompletions, editor_id),
+        28 => perform(Command::NextPlaceholder, editor_id),
+        29 => perform(Command::PreviousPlaceholder, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -176,7 +186,7 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 255,
+        25, 26, 27, 28, 29, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -210,6 +220,8 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::PreviousDiagnostic, u64::MAX - 25),
             (Command::Completions, u64::MAX - 26),
             (Command::WordCompletions, u64::MAX - 27),
+            (Command::NextPlaceholder, u64::MAX - 28),
+            (Command::PreviousPlaceholder, u64::MAX - 29),
         ]
     );
 }

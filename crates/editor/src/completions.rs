@@ -1170,11 +1170,22 @@ fn snippet_completions(
             if snippets.is_empty() {
                 None
             } else {
-                Some((language.default_scope(), snippets))
+                Some(snippets)
             }
         })
         .collect();
 
+    match_snippets(scopes, buffer, buffer_anchor, classifier, cx)
+}
+
+// The iOS workspace supplies scoped snippets without a desktop Project.
+pub fn match_snippets(
+    scopes: Vec<Vec<Arc<project::snippet_provider::Snippet>>>,
+    buffer: &Entity<Buffer>,
+    buffer_anchor: text::Anchor,
+    classifier: CharClassifier,
+    cx: &mut App,
+) -> Task<Result<CompletionResponse>> {
     if scopes.is_empty() {
         return Task::ready(Ok(CompletionResponse {
             completions: vec![],
@@ -1209,7 +1220,7 @@ fn snippet_completions(
             });
         }
 
-        for (_scope, snippets) in scopes.into_iter() {
+        for snippets in scopes {
             // Sort snippets by word count to match longer snippet prefixes first.
             let mut sorted_snippet_candidates = snippets
                 .iter()

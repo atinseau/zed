@@ -81,6 +81,8 @@ pub use clipboard::ClipboardSelection;
 pub use code_actions::CodeActionProvider;
 use collections::TypeIdHashMap;
 pub use completions::CompletionProvider;
+#[cfg(target_os = "ios")]
+pub use completions::match_snippets;
 #[cfg(test)]
 pub(crate) use completions::snippet_candidate_suffixes;
 pub(crate) use completions::split_words;
@@ -5046,7 +5048,8 @@ impl Editor {
             snippet
                 .tabstops
                 .iter()
-                .map(|tabstop| {
+                .enumerate()
+                .map(|(index, tabstop)| {
                     let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
                         tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
                     });
@@ -5063,7 +5066,15 @@ impl Editor {
                                 let start =
                                     (insertion_start + tabstop_range.start).min(snapshot.len());
                                 let end = (insertion_start + tabstop_range.end).min(snapshot.len());
-                                snapshot.anchor_before(start)..snapshot.anchor_after(end)
+                                // An empty final stop immediately after a placeholder
+                                // (e.g. $1$0) must follow text inserted into that placeholder.
+                                let last = index + 1 == snippet.tabstops.len();
+                                let left = if last && start == end && is_end_tabstop {
+                                    snapshot.anchor_after(start)
+                                } else {
+                                    snapshot.anchor_before(start)
+                                };
+                                left..snapshot.anchor_after(end)
                             })
                         })
                         .collect::<Vec<_>>();
@@ -5170,6 +5181,11 @@ impl Editor {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn in_snippet(&self) -> bool {
+        !self.snippet_stack.is_empty()
     }
 
     pub fn move_to_next_snippet_tabstop(

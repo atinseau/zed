@@ -1694,6 +1694,7 @@ async fn save_and_close_on_disk(
         symbol_navigation(&view, &directory, cx).await?;
         batch_save_local(&view, &directory, cx).await?;
         word_completion(&view, &directory, cx).await?;
+        snippet_library(&view, &directory, cx).await?;
         if std::env::var_os("ZED_IOS_SSH_TEST").is_some() {
             remote_replacement(&view, cx).await?;
         }
@@ -4496,5 +4497,242 @@ async fn batch_save_local(
         std::fs::remove_file(directory.join(name))?
     }
     eprintln!("ZED_IOS_SAVE_ALL_OK local · conflict · concurrent edit · retry");
+    Ok(())
+}
+
+async fn snippet_library(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let path = "extraits.ts";
+    let source = "// 🍎\n";
+    std::fs::write(directory.join(path), source)?;
+    let (editor, commands) = open_completion_file(view, path, cx).await?;
+    let json = r#"{
+  // TypeScript
+  "Déclaration": {
+    "prefix": ["decl", "constante"],
+    "body": "const ${1:nom} = ${2:42}; $1$0",
+    "description": "Déclarer une constante"
+  },
+  "Niveau": {
+    "prefix": "niveau",
+    "body": "log.${1|info,warn,error|}($0)"
+  }
+}"#;
+    view.update_in(cx, |_, window, cx| {
+        window.dispatch_action(Box::new(snippets::ConfigureSnippets), cx);
+    })?;
+    view.update_in(cx, |w, window, cx| {
+        w.edit_snippets(false, window, cx);
+    })?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let field = w
+            .snippet_sheet
+            .as_ref()
+            .and_then(|s| s.draft.as_ref())
+            .context("Edit snippets")?
+            .editor
+            .clone();
+        field.update(cx, |e, cx| e.set_text("{", window, cx));
+        w.finish_snippets(true, window, cx);
+        ensure!(
+            w.snippet_sheet
+                .as_ref()
+                .is_some_and(|s| !s.error.is_empty() && s.draft.is_some()),
+            "Lost invalid JSON"
+        );
+        let oversized = serde_json::json!({"deep":{"body":"$1".repeat(129)}}).to_string();
+        field.update(cx, |e, cx| e.set_text(oversized, window, cx));
+        w.finish_snippets(true, window, cx);
+        ensure!(
+            w.snippet_sheet
+                .as_ref()
+                .is_some_and(|s| s.error.contains("128") && s.draft.is_some()),
+            "Oversized fields"
+        );
+        field.update(cx, |e, cx| e.set_text(json, window, cx));
+        w.finish_snippets(true, window, cx);
+        let sheet = w.snippet_sheet.as_ref().context("Library")?;
+        ensure!(
+            sheet.draft.is_none() && sheet.error.is_empty(),
+            "Save snippets {}",
+            sheet.error
+        );
+        ensure!(sheet.scope == "typescript", "Scope {}", sheet.scope);
+        w.edit_snippets(true, window, cx);
+        let field = w
+            .snippet_sheet
+            .as_ref()
+            .and_then(|s| s.draft.as_ref())
+            .context("Global snippets")?
+            .editor
+            .clone();
+        field.update(cx, |e, cx| {
+            e.set_text(
+                r#"{"Note":{"prefix":"note","body":["// ${1:TODO}$0"]}}"#,
+                window,
+                cx,
+            )
+        });
+        w.finish_snippets(true, window, cx);
+        let other = snippets::Library::default();
+        other.load("typescript")?;
+        other.load("rust")?;
+        ensure!(
+            other.entries("typescript").len() == 3 && other.entries("rust").len() == 1,
+            "Snippet scope leak"
+        );
+        cx.notify();
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_SNIPPET_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_SNIPPET_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| {
+        w.close_snippets(window, cx);
+        window.request_virtual_keyboard();
+    })?;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        for key in ["d", "e", "c"] {
+            w.edit(key, window, cx);
+        }
+        editor.update(cx, |e, cx| e.finalize_last_transaction(cx));
+    })?;
+    completion_menu(view, &editor, "decl", cx).await?;
+    commands.send(Command::Confirm)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "// 🍎\nconst nom = 42; " && editor.read(cx).in_snippet(),
+            "Expanded {text:?}"
+        );
+        w.edit("prix", window, cx);
+        let text = editor.read(cx).text(cx);
+        ensure!(text == "// 🍎\nconst prix = 42; prix", "Linked {text:?}");
+        Ok(())
+    })??;
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(100))
+        .await;
+    commands.send(Command::NextPlaceholder)?;
+    commands.send(Command::PreviousPlaceholder)?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.edit("total", window, cx);
+        w.edit("⇥", window, cx);
+        w.edit("17", window, cx);
+        w.edit("⇥", window, cx);
+        w.edit(";", window, cx);
+        let text = editor.read(cx).text(cx);
+        ensure!(
+            text == "// 🍎\nconst total = 17; total;" && !editor.read(cx).in_snippet(),
+            "Tabstop {text:?}"
+        );
+        editor.update(cx, |e, cx| {
+            e.set_text("foo + foo", window, cx);
+            e.set_selected_text_range(0..3, window, cx);
+            e.finalize_last_transaction(cx);
+        });
+        w.command(view::PanelAction::Editor("SelectNext"), window, cx);
+        Ok(())
+    })??;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let item = w
+            .snippets
+            .entries("typescript")
+            .into_iter()
+            .find(|i| i.name == "Note")
+            .context("Global note")?;
+        w.show_snippets(window, cx);
+        w.expand_snippet(&item, window, cx);
+        let text = editor.read(cx).text(cx);
+        ensure!(text == "// TODO + // TODO", "Multi {text:?}");
+        w.edit("undo", window, cx);
+        ensure!(editor.read(cx).text(cx) == "foo + foo", "Undo multi");
+        editor.update(cx, |e, cx| {
+            e.set_text("", window, cx);
+            e.finalize_last_transaction(cx);
+        });
+        SEARCH_HIT.set(None);
+        w.command(view::PanelAction::File("snippets"), window, cx);
+        let sheet = w.snippet_sheet.as_ref().context("Filter snippets")?;
+        sheet
+            .filter
+            .update(cx, |e, cx| e.set_text("NIV", window, cx));
+        ensure!(
+            w.snippets
+                .filtered("typescript", "déclarer constante")
+                .len()
+                == 1
+        );
+        Ok(())
+    })??;
+    for _ in 0..100 {
+        if SEARCH_HIT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let position = SEARCH_HIT.get().context("Snippet row missing")?;
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    ensure!(
+        editor.read_with(cx, |e, cx| e.text(cx)) == "log.info()",
+        "Choice insertion"
+    );
+    ensure!(
+        editor.read_with(cx, |e, _| e.has_visible_completions_menu()),
+        "No initial choice menu"
+    );
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    completion_menu(view, &editor, "warn", cx).await?;
+    commands.send(Command::Next)?;
+    commands.send(Command::Confirm)?;
+    let text = editor.read_with(cx, |e, cx| e.text(cx));
+    ensure!(text == "log.warn()", "Choice {text:?}");
+    view.update_in(cx, close_completion_file)??;
+    ensure!(std::fs::read_to_string(directory.join(path))? == source);
+    let path = ".zed/snippets/typescript.json";
+    std::fs::create_dir_all(directory.join(".zed/snippets"))?;
+    std::fs::write(directory.join(path), r#"{"Projet":{"body":"local"}}"#)?;
+    open_completion_file(view, path, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.show_snippets(window, cx);
+        w.toggle_project_snippets(cx);
+        ensure!(
+            w.snippets.entries("typescript").len() == 4 && w.snippets.entries("rust").len() == 1,
+            "Project activation"
+        );
+        w.toggle_project_snippets(cx);
+        ensure!(
+            w.snippets.entries("typescript").len() == 3,
+            "Project removal"
+        );
+        w.close_snippets(window, cx);
+        close_completion_file(w, window, cx)?;
+        w.snippets = Default::default();
+        Ok(())
+    })??;
+    for name in ["typescript.json", "snippets.json"] {
+        std::fs::remove_file(snippets::directory().join(name))?;
+    }
+    std::fs::remove_dir(snippets::directory())?;
+    eprintln!(
+        "ZED_IOS_SNIPPET_OK JSONC · language · global · project · reload · prefix · linked · tab · backtab · filter · touch · choice · multicursor · undo"
+    );
     Ok(())
 }

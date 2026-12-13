@@ -51,6 +51,8 @@ pub(crate) mod semantic;
 #[cfg(target_env = "sim")]
 #[path = "smoke.rs"]
 mod smoke;
+#[path = "snippets.rs"]
+mod snippets;
 #[path = "symbols.rs"]
 mod symbols;
 use semantic::{Method, diagnostics, rename};
@@ -345,6 +347,8 @@ struct Workspace {
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
     history: navigation::History,
+    snippets: snippets::Library,
+    snippet_sheet: Option<snippets::Sheet>,
     finder: finder::Finder,
     symbols: Option<symbols::Picker>,
     rename: Option<rename::Session>,
@@ -367,6 +371,8 @@ impl Workspace {
         });
         Self {
             previous_drafts,
+            snippets: Default::default(),
+            snippet_sheet: None,
             settings,
             git_report: None,
             git_error: String::new(),
@@ -977,6 +983,7 @@ impl Workspace {
                             this.rename_history.clear();
                             this.finder = Default::default();
                             this.history = Default::default();
+                            this.snippets.reset_project();
                             this.project = Some(project);
                             this.git_report = None;
                             this.git_error.clear();
@@ -1282,19 +1289,31 @@ impl Workspace {
             buffer
         });
         let owner = cx.weak_entity();
+        let scope = snippets::scope(language.as_deref());
+        if let Err(e) = self.snippets.load(&scope) {
+            self.message(format!("Extraits · {e:#}"), true, cx);
+        }
         let editor = cx.new(|cx| {
             let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
-            if !text.read_only
-                && semantic::server_name(&path).is_some()
-                && matches!(&self.project, Some(Project::Server(remote)) if remote.is_paired())
-            {
-                semantic::completion::attach(&mut editor, owner);
+            if !text.read_only {
+                let paired = semantic::server_name(&path).is_some()
+                    && matches!(&self.project, Some(Project::Server(remote)) if remote.is_paired());
+                semantic::completion::attach(
+                    &mut editor,
+                    owner,
+                    paired,
+                    self.snippets.clone(),
+                    scope,
+                );
             }
             editor
         });
-        let mut menu_visible = false;
+        let mut menu_visible = (false, false);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
-            let visible = editor.read(cx).has_visible_completions_menu();
+            let visible = (
+                editor.read(cx).has_visible_completions_menu(),
+                editor.read(cx).in_snippet(),
+            );
             if visible != menu_visible {
                 menu_visible = visible;
                 cx.notify();
@@ -1723,6 +1742,21 @@ async fn install_editor_commands(
                                     cx,
                                 );
                             }
+                            Command::NextPlaceholder | Command::PreviousPlaceholder => workspace
+                                .tabs[workspace.active]
+                                .editor
+                                .update(cx, |editor, cx| {
+                                    if !editor.in_snippet()
+                                        || editor.marked_text_range(window, cx).is_some()
+                                    {
+                                        return;
+                                    }
+                                    if matches!(command, Command::NextPlaceholder) {
+                                        editor.move_to_next_snippet_tabstop(window, cx);
+                                    } else {
+                                        editor.move_to_prev_snippet_tabstop(window, cx);
+                                    }
+                                }),
                             Command::WordCompletions => {
                                 workspace.show_completions(true, window, cx)
                             }

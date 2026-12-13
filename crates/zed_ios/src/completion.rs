@@ -19,14 +19,28 @@ pub(super) struct Suggestion {
     span: Option<Span>,
 }
 
-struct Paired {
+struct Provider {
+    paired: bool,
+    library: snippets::Library,
+    scope: String,
+    local_only: Cell<bool>,
     workspace: WeakEntity<Workspace>,
     automatic: Cell<bool>,
     queue: Arc<futures::lock::Mutex<()>>,
 }
 
-pub(in crate::ios) fn attach(editor: &mut Editor, workspace: WeakEntity<Workspace>) {
-    editor.set_completion_provider(Some(Rc::new(Paired {
+pub(in crate::ios) fn attach(
+    editor: &mut Editor,
+    workspace: WeakEntity<Workspace>,
+    paired: bool,
+    library: snippets::Library,
+    scope: String,
+) {
+    editor.set_completion_provider(Some(Rc::new(Provider {
+        paired,
+        library,
+        scope,
+        local_only: Cell::new(false),
         workspace,
         automatic: Cell::new(false),
         queue: Default::default(),
@@ -113,7 +127,7 @@ fn response(
     }])
 }
 
-impl CompletionProvider for Paired {
+impl CompletionProvider for Provider {
     fn is_completion_trigger(
         &self,
         buffer: &Entity<Buffer>,
@@ -139,8 +153,16 @@ impl CompletionProvider for Paired {
             Some(':') => previous.next() == Some(':'),
             _ => false,
         };
-        self.automatic.set(trigger);
-        trigger
+        let remote = self.paired && trigger;
+        let local = offset > start
+            && offset - start <= 128
+            && self.library.has_prefix(
+                &self.scope,
+                &snapshot.text_for_range(start..offset).collect::<String>(),
+            );
+        self.local_only.set(local && !remote);
+        self.automatic.set(remote || local);
+        remote || local
     }
 
     fn completions(
@@ -151,13 +173,40 @@ impl CompletionProvider for Paired {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
+        let entries = self.library.entries(&self.scope);
+        let templates = if entries.is_empty() {
+            None
+        } else {
+            let classifier = buffer
+                .read(cx)
+                .snapshot()
+                .char_classifier_at(position)
+                .scope_context(Some(CharScopeContext::Completion));
+            Some(editor::match_snippets(
+                vec![entries],
+                buffer,
+                position,
+                classifier,
+                cx,
+            ))
+        };
+        let local_only = self.local_only.replace(false);
         let owner = self.workspace.clone();
         let buffer = buffer.clone();
         let automatic = self.automatic.replace(false);
         let queue = self.queue.clone();
         let offset = language::ToOffset::to_offset(&position, buffer.read(cx));
         let version = buffer.read(cx).text_snapshot().version().clone();
+        let paired = self.paired;
         cx.spawn_in(window, async move |_, cx| {
+            let local = if let Some(task) = templates {
+                task.await.ok().filter(|r| !r.completions.is_empty())
+            } else {
+                None
+            };
+            if !paired || local_only {
+                return Ok(local.into_iter().collect());
+            }
             if automatic {
                 cx.background_executor()
                     .timer(Duration::from_millis(240))
@@ -229,6 +278,11 @@ impl CompletionProvider for Paired {
                     };
                     response(&w.tabs[w.active], offset, report, cx)
                 });
+                if let Some(local) = local {
+                    let mut responses = result.unwrap_or_default();
+                    responses.push(local);
+                    return Ok(responses);
+                }
                 if !automatic {
                     match &result {
                         Err(error) => w.message(error.to_string(), true, cx),
@@ -266,7 +320,12 @@ impl Workspace {
             return;
         }
         self.focus(window, cx);
-        let words = words || self.navigation_server().is_none();
+        let words = words
+            || (self.navigation_server().is_none()
+                && self
+                    .snippets
+                    .entries(&snippets::scope(tab.language.as_deref()))
+                    .is_empty());
         tab.editor.update(cx, |editor, cx| {
             if words {
                 editor.show_word_completions(&actions::ShowWordCompletions, window, cx);

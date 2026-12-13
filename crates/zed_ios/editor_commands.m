@@ -30,6 +30,8 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedPreviousDiagnostic = 25,
     ZedCompletions = 26,
     ZedWordCompletions = 27,
+    ZedNextPlaceholder = 28,
+    ZedPreviousPlaceholder = 29,
 };
 
 @class ZedEditorController;
@@ -49,6 +51,8 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 @property(nonatomic, strong) ZedUndoManager *editorHistory;
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *paletteCommands;
 @property(nonatomic) uint64_t paletteID;
+@property(nonatomic, copy) NSArray<UIKeyCommand *> *snippetCommands;
+@property(nonatomic) BOOL inSnippet;
 @end
 
 @implementation ZedEditorController
@@ -68,6 +72,20 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (BOOL)zedCanNavigate {
     return self.paletteID && [self zedActive];
+}
+
+- (void)setInSnippet:(BOOL)value {
+    if (_inSnippet == value) return;
+    _inSnippet = value;
+    for (UIKeyCommand *key in self.snippetCommands) {
+        if (value) [self addKeyCommand:key];
+        else [self removeKeyCommand:key];
+    }
+}
+
+- (void)zedPlaceholder:(UIKeyCommand *)sender {
+    if (!self.inSnippet || ![self zedCanEdit]) return;
+    self.performCommand((sender.modifierFlags & UIKeyModifierShift) ? ZedPreviousPlaceholder : ZedNextPlaceholder, self.editorHistory.editorID);
 }
 
 - (void)setPaletteID:(uint64_t)value {
@@ -114,6 +132,7 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
         action == @selector(zedBack:) || action == @selector(zedForward:)) {
         return [self zedCanEdit];
     }
+    if (action == @selector(zedPlaceholder:)) return self.inSnippet && [self zedCanEdit];
     if (action == @selector(zedSelectResult:)) return [self zedCanNavigate];
     return [super canPerformAction:action withSender:sender];
 }
@@ -283,6 +302,11 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
     ];
 
+    controller.snippetCommands = @[
+        editorCommand(@"Champ suivant", @selector(zedPlaceholder:), @"\t", 0),
+        editorCommand(@"Champ précédent", @selector(zedPlaceholder:), @"\t", UIKeyModifierShift),
+    ];
+
     // Order matches ZedPrevious through ZedDismiss.
     controller.paletteCommands = @[
         editorCommand(@"Résultat précédent", @selector(zedSelectResult:), UIKeyInputUpArrow, 0),
@@ -311,10 +335,11 @@ static ZedEditorController *editorController(UIView *view) {
     return (ZedEditorController *)root;
 }
 
-void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo) {
+void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet) {
     ZedEditorController *controller = editorController(view);
     if (!controller) return;
     controller.paletteID = paletteID;
+    controller.inSnippet = editorID && inSnippet;
     if (!editorID) {
         controller.editorHistory = nil;
         return;
@@ -373,6 +398,8 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
         case ZedNextDiagnostic: action = @selector(zedNextDiagnostic:); input = UIKeyInputF8; flags = 0; break;
         case ZedPreviousDiagnostic: action = @selector(zedPreviousDiagnostic:); input = UIKeyInputF8; flags = UIKeyModifierShift; break;
         case ZedCompletions: action = @selector(zedCompletions:); input = @" "; flags = UIKeyModifierControl; break;
+        case ZedNextPlaceholder: action = @selector(zedPlaceholder:); input = @"\t"; flags = 0; break;
+        case ZedPreviousPlaceholder: action = @selector(zedPlaceholder:); input = @"\t"; flags = UIKeyModifierShift; break;
         case ZedWordCompletions: action = @selector(zedWordCompletions:); input = @" "; flags = UIKeyModifierControl | UIKeyModifierShift; break;
         case ZedRename: action = @selector(zedRename:); input = UIKeyInputF2; flags = 0; break;
         case ZedDefinition: action = @selector(zedDefinition:); input = UIKeyInputF12; flags = 0; break;

@@ -6374,6 +6374,7 @@ async fn tool_buttons(
         eprintln!("ZED_IOS_TOOLS_MODEL_OK Qwen · read_file · preview · tap · answer");
     }
     test_tool_edit(view, directory, port, cx).await?;
+    test_tool_search(view, directory, port, cx).await?;
     view.update_in(cx, |w, window, cx| -> Result<()> {
         (
             w.settings.agent_endpoint,
@@ -6494,5 +6495,179 @@ async fn test_tool_edit(
     eprintln!(
         "ZED_IOS_TOOLS_EDIT_OK JSON · disabled refused · open buffer · deny tap · proposal · apply · undo · disk unchanged"
     );
+    Ok(())
+}
+
+thread_local! {
+    static TOOL_HIT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_tool_hit(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| TOOL_HIT.set(bounds.first().map(|b| b.center())))
+}
+
+async fn open_tool_preview(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<String> {
+    let id = wait_access(view, false, cx).await?.0;
+    PREVIEW_TOOL.set(None);
+    view.update(cx, |_, cx| cx.notify())?;
+    tap_control(view, &PREVIEW_TOOL, cx).await?;
+    let (shown, _, text) = wait_access(view, true, cx).await?;
+    ensure!(shown == id);
+    SHARE_TOOL.set(None);
+    view.update(cx, |_, cx| cx.notify())?;
+    Ok(text)
+}
+
+async fn test_tool_search(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    port: u16,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let folder = directory.join("duo_test");
+    std::fs::create_dir(&folder)?;
+    let path = "duo_test/test_syntax.rs";
+    let disk = "fn on_disk() { /* DISK_ONLY */ }\n";
+    // Same nested function and row numbers as Zed's test_grep_function_body.
+    let draft = r#"fn top_level_function() {
+    println!("This is at the top level");
+}
+
+mod feature_module {
+    pub mod nested_module {
+        pub fn nested_function(
+            first_arg: String,
+            second_arg: i32,
+        ) {
+            println!("Function in nested module");
+            println!("{first_arg}");
+            println!("{second_arg}");
+        }
+    }
+}
+"#;
+    let inputs = [
+        ("test_syntax.rs", disk),
+        ("info.txt", "DuoSample = 617\n"),
+        (".gitignore", "skip.rs\n"),
+        ("skip.rs", "IGNORE Function in nested module"),
+        (".hidden.rs", "HIDDEN Function in nested module"),
+        ("private.pem", "SECRET DuoSample"),
+    ];
+    for (name, content) in inputs {
+        std::fs::write(folder.join(name), content)?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.settings.agent_endpoint = Some(format!("http://127.0.0.1:{port}/v1/chat/completions"));
+        w.settings.agent_buffered = false;
+        w.tabs[0].thread = Default::default();
+        w.open_document(path.to_owned(), disk.to_owned(), window, cx);
+        w.tabs[1]
+            .editor
+            .update(cx, |e, cx| e.set_text(draft, window, cx));
+        w.activate(0, window, cx);
+        w.panel = Panel::Agent;
+        w.compact_panel = true;
+        w.sidebar = true;
+        window.dismiss_virtual_keyboard();
+        w.toggle_exploration(cx);
+        w.ask_agent("Cherche dans duo_test".into(), false, cx)
+    })??;
+    let files = open_tool_preview(view, cx).await?;
+    ensure!(
+        files.lines().skip(1).eq(["duo_test/info.txt", path]),
+        "Paths: {files}"
+    );
+    tap_control(view, &SHARE_TOOL, cx).await?;
+    let snippet = open_tool_preview(view, cx).await?;
+    ensure!(
+        snippet.contains("nested_function")
+            && snippet.contains("L10-14")
+            && snippet.contains("Function in nested module")
+            && !snippet.contains("DISK_ONLY"),
+        "Source context: {snippet}"
+    );
+    if std::env::var_os("ZED_IOS_AGENT_SEARCH_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_AGENT_SEARCH_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    tap_control(view, &SHARE_TOOL, cx).await?;
+    let private = open_tool_preview(view, cx).await?;
+    ensure!(private.contains("DuoSample = 617") && !private.contains("SECRET"));
+    ACTIVITY_TOOL.set(None);
+    permission_key(view, "cmd-alt-z", cx).await?;
+    wait_thread(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let t = &w.tabs[0].thread;
+        ensure!(
+            t.links.len() == 3
+                && t.activity.len() == 3
+                && t.record.turns[0].1 == "Dans nested_function."
+        );
+        Ok(())
+    })??;
+    TOOL_HIT.set(None);
+    tap_control(view, &ACTIVITY_TOOL, cx).await?;
+    tap_control(view, &TOOL_HIT, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 1 && w.tabs[1].path == path, "Tool link missed");
+        let range = w.tabs[1]
+            .editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Tool result selection")?
+            .range;
+        ensure!(&draft[range] == "Function in nested module");
+        w.tabs[1]
+            .editor
+            .update(cx, |e, cx| e.set_text(disk, window, cx));
+        w.close(1, window, cx);
+        if matches!(w.form, Some(Form::Close(..))) {
+            w.discard(window, cx);
+        }
+        ensure!(w.tabs.len() == 1 && w.active == 0);
+        Ok(())
+    })??;
+    ensure!(std::fs::read_to_string(directory.join(path))? == disk);
+    eprintln!(
+        "ZED_IOS_AGENT_SEARCH_OK find_path · grep · ignore · private · draft · syntax L10-14 · denied · touch link"
+    );
+    if std::env::var_os("ZED_IOS_MODEL_PORT").is_some() {
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            w.settings.agent_endpoint = None;
+            w.tabs[0].thread = Default::default();
+            w.panel = Panel::Agent;
+            w.compact_panel = true;
+            w.sidebar = true;
+            window.dismiss_virtual_keyboard();
+            w.toggle_exploration(cx);
+            w.ask_agent("grep DuoSample".into(), false, cx)
+        })??;
+        let result = open_tool_preview(view, cx).await?;
+        ensure!(
+            result.contains("DuoSample = 617") && !result.contains("SECRET"),
+            "Live search: {result}"
+        );
+        tap_control(view, &SHARE_TOOL, cx).await?;
+        wait_thread(view, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            let t = &w.tabs[0].thread;
+            ensure!(
+                t.links.len() == 1
+                    && t.links[0].path == "duo_test/info.txt"
+                    && t.record.turns[0].1.contains("617"),
+                "Qwen answer missing result"
+            );
+            Ok(())
+        })??;
+        eprintln!("ZED_IOS_AGENT_SEARCH_MODEL_OK Qwen · grep · approved · 617");
+    }
+    for (name, _) in inputs {
+        std::fs::remove_file(folder.join(name))?;
+    }
+    std::fs::remove_dir(folder)?;
     Ok(())
 }

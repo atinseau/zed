@@ -1,8 +1,23 @@
 //! One-shot read previews for an agent request. The model cannot invoke the
 //! storage layer directly. Approval sends the displayed snapshot without rereading.
 use super::*;
+use crate::agent_search::Search;
 use crate::agent_tools::{self, Query};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::oneshot;
+enum Preview {
+    Text(String, &'static str),
+    Matches(Search, crate::project_search::Report),
+}
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 use uuid::Uuid;
 
 actions!(agent, [AllowOnce, RejectOnce]);
@@ -12,6 +27,8 @@ pub(super) struct Permission {
     pub query: Query,
     pub state: State,
     reply: oneshot::Sender<Option<String>>,
+    cancel: Cancel,
+    links: Vec<crate::agent_search::Link>,
 }
 pub(super) enum State {
     Waiting,
@@ -28,6 +45,8 @@ impl Permission {
             id: Uuid::new_v4(),
             query,
             state: State::Waiting,
+            cancel: Cancel(Default::default()),
+            links: Vec::new(),
             reply,
         }
     }
@@ -46,6 +65,7 @@ pub(super) fn read(
         "Chemin non autorisé"
     );
     match query {
+        Query::Search(_) => anyhow::bail!("Recherche de projet attendue"),
         Query::List { .. } => {
             let Reply::Entries(entries) = storage::perform(project, path, &Operation::List, pin)?
             else {
@@ -119,6 +139,18 @@ impl Workspace {
             return;
         }
         let query = permission.query.clone();
+        let cancel = permission.cancel.0.clone();
+        let token = cancel.clone();
+        let buffers = if matches!(query, Query::Search(Search::Grep(_))) {
+            self.tabs
+                .iter()
+                .filter(|t| agent_tools::permitted(&t.path))
+                .map(|t| (t.path.clone(), t.editor.read(cx).text(cx)))
+                .collect()
+        } else {
+            Default::default()
+        };
+        let html = self.market.html.as_ref().map(|s| s.language.clone());
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -145,10 +177,33 @@ impl Workspace {
                 Project::Local(_) => None,
                 Project::Server(server) => storage::pin(server, &settings),
             };
-            read(&project, &query, pin, draft)
+            if let Query::Search(search) = query {
+                let plan = search.plan(project.name(), buffers, token)?;
+                let Reply::Matches(report) =
+                    storage::perform(&project, "", &Operation::Search(Arc::new(plan)), pin)?
+                else {
+                    anyhow::bail!("Projet ou connexion non vérifié");
+                };
+                Ok(Preview::Matches(search, report))
+            } else {
+                read(&project, &query, pin, draft).map(|(s, source)| Preview::Text(s, source))
+            }
         });
         cx.spawn(async move |view, cx| {
-            let result = task.await;
+            let result = match task.await {
+                Ok(Preview::Text(s, source)) => Ok((s, source, Vec::new())),
+                Ok(Preview::Matches(search, report)) => {
+                    let source = match &search {
+                        Search::Find(_) => "Chemins",
+                        Search::Grep(_) => "Code et onglets ouverts",
+                    };
+                    search
+                        .render(report, html, cancel, cx)
+                        .await
+                        .map(|(s, links)| (s, source, links))
+                }
+                Err(error) => Err(error),
+            };
             let _ = view.update(cx, |w, cx| {
                 if let Some(a) = w
                     .tabs
@@ -157,7 +212,10 @@ impl Workspace {
                     .find(|a| a.id == id)
                 {
                     a.state = match result {
-                        Ok((content, source)) => State::Ready { content, source },
+                        Ok((content, source, links)) => {
+                            a.links = links;
+                            State::Ready { content, source }
+                        }
                         Err(error) => State::Failed(error.to_string()),
                     };
                     cx.notify();
@@ -196,6 +254,9 @@ impl Workspace {
             .activity
             .push(format!("{verb} · {}", a.query.label()));
         if let Some(a) = p.permission.take() {
+            if share {
+                thread.links.extend(a.links);
+            }
             let _ = a.reply.send(decision);
         }
         cx.notify();

@@ -5,10 +5,14 @@ use serde_json::{Value, json};
 use std::fmt::Write;
 
 pub const MAX_CALLS: usize = 4;
-const MAX_RESULT: usize = 8192;
+pub const MAX_RESULT: usize = 8192;
 
 pub fn schemas() -> Value {
     json!([
+        {"type":"function","function":{"name":"find_path","description":"Find visible project files and directories by glob, e.g. **/*.rs. Up to 50 paths per page. Requires user approval.",
+            "parameters":{"type":"object","properties":{"glob":{"type":"string","maxLength":1024},"offset":{"type":"integer","minimum":0,"maximum":10000}},"required":["glob"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"grep","description":"Search visible project text by regex, including open buffers. Default case-insensitive. Up to 20 excerpts per page. Requires user approval.",
+            "parameters":{"type":"object","properties":{"regex":{"type":"string","maxLength":1024},"include_pattern":{"type":"string"},"offset":{"type":"integer","minimum":0,"maximum":500},"case_sensitive":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0,"maximum":100},"max_ancestor_lines":{"type":"integer","minimum":0,"maximum":100}},"required":["regex"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"list_directory","description":"List a directory relative to this project. Use . for its root. Requests require user approval.",
             "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"read_file","description":"Read project text by relative path, optionally selecting inclusive 1-based lines. Requires user approval.",
@@ -107,6 +111,7 @@ impl Call {
 
 #[derive(Debug, Clone)]
 pub enum Query {
+    Search(crate::agent_search::Search),
     List { path: String },
     Read { path: String, start: u32, end: u32 },
 }
@@ -125,7 +130,10 @@ struct ListArgs {
 
 pub fn permitted(path: &str) -> bool {
     !path.is_empty() && path.len()<=1024 && path.split('/').all(|name|{
-        !name.is_empty() && name.len()<=200 && !name.starts_with('.') && name.trim()==name
+        let lower=name.to_ascii_lowercase();
+        !matches!(lower.as_str(),"secrets.yml"|"thumbs.db"|"cvs")
+        && ![".pem",".key",".cert",".crt"].iter().any(|suffix|lower.ends_with(suffix))
+        && !name.is_empty() && name.len()<=200 && !name.starts_with('.') && name.trim()==name
         && !name.contains(['\\',':']) && !name.chars().any(|c|c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}'|'\u{feff}'))
     })
 }
@@ -133,6 +141,9 @@ pub fn permitted(path: &str) -> bool {
 impl Query {
     fn parse(name: &str, args: &str) -> Result<Self> {
         match name {
+            "grep" | "find_path" => Ok(Self::Search(crate::agent_search::Search::parse(
+                name, args,
+            )?)),
             "list_directory" => {
                 let ListArgs { path } = serde_json::from_str(args).context("Dossier invalide")?;
                 ensure!(path == "." || permitted(&path), "Dossier hors périmètre");
@@ -158,12 +169,14 @@ impl Query {
 
     pub fn path(&self) -> &str {
         match self {
+            Self::Search(_) => "",
             Self::List { path } | Self::Read { path, .. } => path,
         }
     }
 
     pub fn label(&self) -> String {
         match self {
+            Self::Search(search) => search.label(),
             Self::List { path } => format!(
                 "Lister {}",
                 if path.is_empty() { "la racine" } else { path }
@@ -220,14 +233,17 @@ mod tests {
     fn advertised_tools_and_preview_labels() -> Result<()> {
         let tools = schemas();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 4);
         // Initial turn with four earlier exchanges and two messages per call.
         assert!(10 + 2 * MAX_CALLS <= 18);
         for t in tools {
             let f = &t["function"];
             assert_eq!(f["parameters"]["additionalProperties"], false);
-            assert_eq!(f["parameters"]["required"], json!(["path"]));
-            let query = Query::parse(f["name"].as_str().unwrap(), r#"{"path":"src"}"#)?;
+            let key = f["parameters"]["required"][0].as_str().unwrap();
+            let query = Query::parse(
+                f["name"].as_str().unwrap(),
+                &json!({(key):"src"}).to_string(),
+            )?;
             assert!(query.label().contains("src"));
         }
         let query = Query::parse(

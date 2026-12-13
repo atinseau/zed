@@ -508,6 +508,55 @@ impl Workspace {
                     .py_2()
                     .child(note(tab.path.clone(), MUTED))
                     .child(note(pending.prompt.clone(), BLUE));
+                for (index, link) in thread.links.iter().enumerate().rev() {
+                    let name = if let Some(hit) = &link.hit {
+                        format!("{} · L{}", link.path, hit.line)
+                    } else {
+                        link.path.clone()
+                    };
+                    let owner = thread.record.id.clone();
+                    let target = link.clone();
+                    let entry = div().child(
+                        row()
+                            .id(("tool-link", index))
+                            .min_h(px(44.))
+                            .w_full()
+                            .px_3()
+                            .gap_1()
+                            .child(icon("file_code", BLUE))
+                            .child(label(name).text_color(rgb(BLUE)))
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                if w.busy
+                                    || w.form.is_some()
+                                    || !w.tabs.get(w.active).is_some_and(|t| {
+                                        t.thread.record.id == owner && t.thread.pending.is_none()
+                                    })
+                                {
+                                    return;
+                                }
+                                if let Some(hit) = &target.hit {
+                                    w.open_destination(
+                                        project_find::Destination {
+                                            path: target.path.clone(),
+                                            hash: hit.hash,
+                                            range: hit.range.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    w.choose(target.path.clone(), false, window, cx)
+                                }
+                            })),
+                    );
+                    #[cfg(target_env = "sim")]
+                    let entry = if link.hit.is_some() {
+                        workspace_smoke::locate_tool_hit(entry)
+                    } else {
+                        entry
+                    };
+                    list = list.child(entry);
+                }
                 for decision in &thread.activity {
                     body = body.child(note(decision.clone(), MUTED));
                 }
@@ -812,11 +861,97 @@ impl Workspace {
         let toggle = workspace_smoke::locate_activity(toggle);
         let mut list = list.child(toggle);
         if open {
+            for (index, link) in thread.links.iter().enumerate().rev() {
+                let name = if let Some(hit) = &link.hit {
+                    format!("{} · L{}", link.path, hit.line)
+                } else {
+                    link.path.clone()
+                };
+                let owner = thread.record.id.clone();
+                let target = link.clone();
+                let entry = div().child(
+                    row()
+                        .id(("tool-link", index))
+                        .min_h(px(44.))
+                        .w_full()
+                        .px_3()
+                        .gap_1()
+                        .child(icon("file_code", BLUE))
+                        .child(label(name).text_color(rgb(BLUE)))
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            if w.busy
+                                || w.form.is_some()
+                                || !w.tabs.get(w.active).is_some_and(|t| {
+                                    t.thread.record.id == owner && t.thread.pending.is_none()
+                                })
+                            {
+                                return;
+                            }
+                            if let Some(hit) = &target.hit {
+                                w.open_destination(
+                                    project_find::Destination {
+                                        path: target.path.clone(),
+                                        hash: hit.hash,
+                                        range: hit.range.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                w.choose(target.path.clone(), false, window, cx)
+                            }
+                        })),
+                );
+                #[cfg(target_env = "sim")]
+                let entry = if link.hit.is_some() {
+                    workspace_smoke::locate_tool_hit(entry)
+                } else {
+                    entry
+                };
+                list = list.child(entry);
+            }
             for decision in &thread.activity {
                 list = list.child(note(decision.clone(), MUTED));
             }
         }
         list
+    }
+
+    // Only the locally generated grep envelope is formatted. File content
+    // remains literal, including nested Markdown fences and apparent links.
+    fn grep_preview(text: &str) -> Option<gpui::Div> {
+        let mut lines = text.lines();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(note(lines.next()?.to_owned(), MUTED));
+        while let Some(header) = lines.next() {
+            let path = header.strip_prefix("## ")?;
+            let symbols = lines.next()?.strip_prefix("### ")?;
+            let fence = lines.next()?;
+            if fence.len() < 3 || !fence.bytes().all(|c| c == 96) {
+                return None;
+            }
+            let mut code = Vec::new();
+            loop {
+                let line = lines.next()?;
+                if line == fence {
+                    break;
+                }
+                code.push(line);
+            }
+            body = body
+                .child(note(path.to_owned(), BLUE))
+                .child(note(symbols.to_owned(), MUTED))
+                .child(
+                    note(code.join("\n"), TEXT)
+                        .font_family(".ZedMono")
+                        .bg(rgb(LINE))
+                        .py_2(),
+                );
+        }
+        Some(body)
     }
 
     fn permission_panel(
@@ -859,10 +994,12 @@ impl Workspace {
                 if let State::Failed(reason) = &permission.state {
                     content = content.child(note(reason.clone(), ORANGE));
                 }
-                content = content.child(note(
-                    "L’aperçu reste sur l’iPhone. Vérifiez le contenu avant de le partager.",
-                    TEXT,
-                ));
+                let hint = if matches!(&permission.query, crate::agent_tools::Query::Search(_)) {
+                    "L’aperçu recherche dans le projet et tient compte des onglets ouverts pour le code. Seul le partage envoie les résultats au modèle."
+                } else {
+                    "L’aperçu reste sur l’iPhone. Vérifiez le contenu avant de le partager."
+                };
+                content = content.child(note(hint, TEXT));
                 let preview = div().child(
                     button(
                         cx,
@@ -876,7 +1013,8 @@ impl Workspace {
                 );
                 #[cfg(target_env = "sim")]
                 let preview = workspace_smoke::locate_preview(preview);
-                controls = controls.child(preview).child(reject);
+                content = content.child(preview);
+                controls = controls.child(note("Accès unique", MUTED)).child(reject);
             }
             State::Loading => {
                 controls = controls.child(note("Lecture…", MUTED)).child(reject);
@@ -885,9 +1023,23 @@ impl Workspace {
                 content: text,
                 source,
             } => {
-                content=content.child(note(format!("{source} · {} octets",text.len()),BLUE))
-                    .child(note("Vérifiez les données sensibles. Le modèle pourra citer ce contenu dans le fil.",ORANGE))
-                    .child(note(text.clone(),TEXT).font_family(".ZedMono").bg(rgb(LINE)).py_2());
+                let rendered = if matches!(
+                    &permission.query,
+                    crate::agent_tools::Query::Search(crate::agent_search::Search::Grep(_))
+                ) {
+                    Self::grep_preview(text)
+                } else {
+                    None
+                };
+                content = content
+                    .child(note(format!("{source} · {} octets", text.len()), BLUE))
+                    .child(note("Le modèle pourra citer ce contenu.", ORANGE))
+                    .child(rendered.unwrap_or_else(|| {
+                        note(text.clone(), TEXT)
+                            .font_family(".ZedMono")
+                            .bg(rgb(LINE))
+                            .py_2()
+                    }));
                 let share = div().child(
                     button(
                         cx,
@@ -901,8 +1053,7 @@ impl Workspace {
                 );
                 #[cfg(target_env = "sim")]
                 let share = workspace_smoke::locate_share(share);
-                content = content.child(share);
-                controls = controls.child(note("Accès unique", MUTED)).child(reject);
+                controls = controls.child(share).child(reject);
             }
         }
         panel.child(content).child(controls)

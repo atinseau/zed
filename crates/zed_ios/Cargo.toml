@@ -71,6 +71,9 @@ tree-sitter-rust.workspace = true
 util = { workspace = true, features = ["debug-embed"] }
 zed_actions.workspace = true
 
+[dev-dependencies]
+util.workspace = true
+
 [build-dependencies]
 cc="1"
 

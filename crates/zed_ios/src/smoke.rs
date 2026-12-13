@@ -374,6 +374,32 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
         );
         if matches!(project, Project::Server(_)) {
             ensure!(agent_access::read(project, &read, Some("wrong".to_owned()), None).is_err());
+            use crate::agent_search::Search;
+            let file_pattern = format!("{directory}/**/*.rs");
+            let search = Search::parse(
+                "find_path",
+                &serde_json::json!({"glob":file_pattern}).to_string(),
+            )?;
+            let plan = search.plan(project.name(), Default::default(), Default::default())?;
+            let Reply::Matches(paths) = run("", Operation::Search(std::sync::Arc::new(plan)))?
+            else {
+                anyhow::bail!("SSH file lookup")
+            };
+            ensure!(paths.paths == vec![path.clone()]);
+            let search = Search::parse(
+                "grep",
+                &serde_json::json!({"regex":"ÉDITION","include_pattern":file_pattern}).to_string(),
+            )?;
+            let plan = search.plan(project.name(), Default::default(), Default::default())?;
+            let Reply::Matches(text) = run("", Operation::Search(std::sync::Arc::new(plan)))?
+            else {
+                anyhow::bail!("SSH grep")
+            };
+            ensure!(text.hits.len() == 1 && text.hits[0].line == 1 && text.sources[0].1 == source);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let plan = search.plan(project.name(), Default::default(), stop)?;
+            ensure!(run("", Operation::Search(std::sync::Arc::new(plan))).is_err());
+            eprintln!("ZED_IOS_AGENT_SEARCH_SSH_OK find_path · grep · UTF-8 · cancelled");
             eprintln!(
                 "ZED_IOS_TOOLS_SSH_OK list_directory · read_file · UTF-8 · wrong pin refused"
             );

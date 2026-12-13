@@ -23,6 +23,7 @@ pub(super) struct Thread {
     pub options: bool,
     pub explore: bool,
     pub activity: Vec<String>,
+    pub links: Vec<crate::agent_search::Link>,
     pub show_activity: bool,
     pub writing: usize,
     pub failed: bool,
@@ -390,6 +391,7 @@ impl Workspace {
             edit,
         };
         tab.thread.activity.clear();
+        tab.thread.links.clear();
         tab.thread.show_activity = false;
         tab.thread.picking = false;
         tab.thread.attachments.clear();

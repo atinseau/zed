@@ -24,7 +24,6 @@ pub struct Query {
 
 enum SearchMode {
     Text(Regex),
-    #[cfg(target_os = "ios")]
     Paths,
     #[cfg(target_os = "ios")]
     Sources {
@@ -36,6 +35,7 @@ pub struct Plan {
     mode: SearchMode,
     include: Gitignore,
     exclude: Gitignore,
+    agent_filter: Option<crate::agent_search::Filter>,
     pub query: Query,
     pub buffers: BTreeMap<String, String>,
     pub cancelled: Arc<AtomicBool>,
@@ -65,9 +65,9 @@ pub struct Hit {
 #[derive(Default)]
 pub struct Report {
     pub paths: Vec<String>,
-    #[cfg(target_os = "ios")]
     pub sources: Vec<(String, String)>,
     pub hits: Vec<Hit>,
+    source_bytes: usize,
     pub skipped: usize,
     pub scanned: usize,
     pub truncated: bool,
@@ -126,6 +126,7 @@ impl Query {
         }
         Ok(Plan {
             mode: SearchMode::Text(pattern),
+            agent_filter: None,
             include: include.build()?,
             exclude: exclude.build()?,
             query: self,
@@ -136,10 +137,10 @@ impl Query {
 }
 
 impl Plan {
-    #[cfg(target_os = "ios")]
     pub fn file_names(ignored: bool, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             mode: SearchMode::Paths,
+            agent_filter: None,
             include: Gitignore::empty(),
             exclude: Gitignore::empty(),
             query: Query {
@@ -159,7 +160,15 @@ impl Plan {
         }
     }
 
+    pub fn for_agent(mut self, filter: crate::agent_search::Filter) -> Self {
+        self.agent_filter = Some(filter);
+        self
+    }
+
     fn accepts(&self, path: &str, folder: bool) -> bool {
+        if let Some(filter) = &self.agent_filter {
+            return crate::agent_tools::permitted(path) && (folder || filter.matches(path));
+        }
         !self
             .exclude
             .matched_path_or_any_parents(path, folder)
@@ -173,6 +182,23 @@ impl Plan {
     }
 
     fn collect(&self, path: &str, text: &str, report: &mut Report) -> Result<()> {
+        let before = report.hits.len();
+        self.collect_hits(path, text, report)?;
+        // Keep exactly the snapshot searched, even if an SSH file changes
+        // before the user reviews the lines around a hit.
+        if self.agent_filter.is_some() && report.hits.len() > before {
+            if report.source_bytes + text.len() > 16 * 1024 * 1024 {
+                report.hits.truncate(before);
+                report.truncated = true;
+            } else {
+                report.sources.push((path.to_owned(), text.to_owned()));
+                report.source_bytes += text.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_hits(&self, path: &str, text: &str, report: &mut Report) -> Result<()> {
         report.scanned += 1;
         let pattern = match &self.mode {
             SearchMode::Text(pattern) => pattern,
@@ -181,7 +207,6 @@ impl Plan {
                 report.sources.push((path.to_owned(), text.to_owned()));
                 return Ok(());
             }
-            #[cfg(target_os = "ios")]
             SearchMode::Paths => anyhow::bail!("Recherche par nom sans lecture de fichier"),
         };
         let mut cursor = 0;
@@ -331,6 +356,11 @@ impl Plan {
                         report.skipped += 1;
                         continue;
                     }
+                    if matches!(self.mode, SearchMode::Paths)
+                        && self.agent_filter.as_ref().is_some_and(|f| f.matches(&path))
+                    {
+                        report.paths.push(format!("{path}/"));
+                    }
                     folders.push((path, rules.clone()));
                     continue;
                 }
@@ -451,6 +481,43 @@ mod tests {
         plan.collect("b", &"a42\nA22\n".repeat(501), &mut report)?;
         assert!(report.truncated && report.hits.len() == 500);
         assert_eq!(report.hits[1].line, 3);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tool_search_tests {
+    use super::*;
+    use crate::agent_search::Search;
+    #[test]
+    fn scopes_filter_before_collecting_snapshots() -> Result<()> {
+        let search = Search::parse(
+            "grep",
+            r#"{"regex":"résultat","include_pattern":"root/src/**/*.rs"}"#,
+        )?;
+        let plan = search.plan("root", Default::default(), Default::default())?;
+        assert!(plan.accepts("src/ui/lib.rs", false));
+        for p in [
+            "src/ui/.cache/lib.rs",
+            "src/a.ts",
+            "other/a.rs",
+            "src/keys.key",
+        ] {
+            assert!(!plan.accepts(p, false));
+        }
+        let mut report = Report::default();
+        plan.collect("src/a.rs", "RÉSULTAT", &mut report)?;
+        plan.collect("src/b.rs", "aucun", &mut report)?;
+        assert_eq!(report.sources, vec![("src/a.rs".into(), "RÉSULTAT".into())]);
+        let search = Search::parse("grep", r#"{"regex":"résultat","case_sensitive":true}"#)?;
+        let plan = search.plan("root", Default::default(), Default::default())?;
+        let mut report = Report::default();
+        plan.collect("src/a.rs", "RÉSULTAT", &mut report)?;
+        assert!(report.hits.is_empty());
+        let search = Search::parse("find_path", r#"{"glob":"**/*.{rs,py}"}"#)?;
+        let plan = search.plan("root", Default::default(), Default::default())?;
+        assert!(plan.accepts("src/a.rs", false) && plan.accepts("main.py", false));
+        assert!(!plan.accepts("src/a.md", false));
         Ok(())
     }
 }

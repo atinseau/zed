@@ -26,6 +26,13 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn with_local_project(name: &str, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    storage::new_project(name)?;
+    let result = check();
+    std::fs::remove_dir_all(storage::projects().join(name))?;
+    result
+}
+
 pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<()> {
     for (_, name) in view::COMMANDS {
         if !name.is_empty() {
@@ -66,11 +73,14 @@ pub(super) fn check(window: &mut Window, cx: &mut Context<Workspace>) -> Result<
     market::check_fixtures(cx)?;
     html::check_edits(window, cx)?;
     let name = format!("Local-{}", uuid::Uuid::new_v4());
-    storage::new_project(&name)?;
-    ensure!(storage::new_project(&name).is_err());
-    ensure!(storage::local_projects()?.contains(&name));
-    round_trip(&Project::Local(name.clone()), None)?;
-    std::fs::remove_dir_all(storage::projects().join(name))?;
+    let failure = with_local_project(&name, || anyhow::bail!("forced fixture failure"));
+    ensure!(failure.is_err_and(|error| error.to_string() == "forced fixture failure"));
+    ensure!(!storage::projects().join(&name).try_exists()?);
+    with_local_project(&name, || {
+        ensure!(storage::new_project(&name).is_err());
+        ensure!(storage::local_projects()?.contains(&name));
+        round_trip(&Project::Local(name.clone()), None)
+    })?;
     ensure!(storage::decode(vec![0]).is_err());
     ensure!(storage::decode(vec![1; storage::MAX as usize + 1]).is_err());
     ensure!(Remote::parse("user:pass@host").is_err());

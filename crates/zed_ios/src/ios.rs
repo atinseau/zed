@@ -1,3 +1,4 @@
+use crate::source_control::{self, Command as GitCommand};
 use crate::{
     languages, ssh,
     storage::{
@@ -5,6 +6,8 @@ use crate::{
         parent,
     },
 };
+#[path = "agent.rs"]
+mod agent;
 use anyhow::{Context as _, Result, ensure};
 use assets::Assets;
 use editor::{
@@ -77,6 +80,7 @@ impl LineEndings {
 }
 
 struct Document {
+    thread: agent::Thread,
     parent: DocumentParent,
     language: Option<std::sync::Arc<language::Language>>,
     path: String,
@@ -124,6 +128,8 @@ impl Document {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
+    Git,
+    Agent,
     Extensions,
     Files,
     Projects,
@@ -133,6 +139,11 @@ enum Panel {
 
 #[derive(Clone)]
 enum Form {
+    Commit,
+    Branch,
+    Prompt(bool),
+    Provider,
+    Model,
     ActionFilter,
     Extensions,
     Project,
@@ -264,6 +275,8 @@ impl Session {
 }
 
 struct Workspace {
+    git_report: Option<source_control::Report>,
+    git_error: String,
     html_items: Vec<html::Item>,
     html_generation: u64,
     menu_open: bool,
@@ -308,6 +321,8 @@ impl Workspace {
         let input = cx.new(|cx| Editor::single_line(window, cx));
         Self {
             settings,
+            git_report: None,
+            git_error: String::new(),
             profiles: Profiles::default(),
             market: market::Market::default(),
             html_items: vec![],
@@ -387,7 +402,19 @@ impl Workspace {
             return;
         }
         self.notice.clear();
+        let prefill = match form {
+            Form::Provider => Some(self.settings.endpoint()),
+            Form::Model => Some(self.settings.model()),
+            _ => None,
+        }
+        .map(str::to_owned);
         let hint = match &form {
+            Form::Commit => "Message du commit",
+            Form::Branch => "Nom de la nouvelle branche",
+            Form::Prompt(false) => "Question sur le fichier actif",
+            Form::Prompt(true) => "Modification souhaitée",
+            Form::Provider => "URL complète de chat/completions",
+            Form::Model => "Identifiant du modèle",
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
             Form::Extensions => "Nom ou identifiant de l’extension",
@@ -410,6 +437,9 @@ impl Workspace {
                 cx.new(|cx| {
                     let mut field = Editor::single_line(window, cx);
                     field.set_placeholder_text(hint, window, cx);
+                    if let Some(value) = prefill {
+                        field.set_text(value, window, cx);
+                    }
                     if let Some(tab) = target {
                         field.set_text(tab.query.clone(), window, cx);
                     }
@@ -521,6 +551,40 @@ impl Workspace {
             return Ok(());
         }
         match form {
+            Form::Branch | Form::Commit => {
+                ensure!(!text.is_empty(), "Saisissez un texte");
+                let action = if matches!(form, Form::Commit) {
+                    GitCommand::Commit(text)
+                } else {
+                    GitCommand::Branch(text)
+                };
+                self.dismiss(window, cx);
+                self.run_git(action, cx);
+            }
+            Form::Prompt(edit) => {
+                self.ask_agent(text, edit, cx)?;
+                self.dismiss(window, cx);
+            }
+            Form::Provider | Form::Model => {
+                self.settings.require_readable()?;
+                if matches!(form, Form::Provider) {
+                    agent::endpoint(&text)?;
+                    self.settings.agent_endpoint = Some(text);
+                } else {
+                    ensure!(
+                        !text.is_empty()
+                            && text.len() <= 160
+                            && !text.chars().any(char::is_control),
+                        "Modèle invalide"
+                    );
+                    self.settings.agent_model = Some(text);
+                }
+                for tab in &mut self.tabs {
+                    tab.thread = Default::default();
+                }
+                self.settings.checkpoint(cx);
+                self.dismiss(window, cx);
+            }
             Form::Extensions => {
                 self.dismiss(window, cx);
                 self.refresh_extensions(text, cx);
@@ -768,6 +832,8 @@ impl Workspace {
                             this.skipped.clear();
                             this.active = 0;
                             this.project = Some(project);
+                            this.git_report = None;
+                            this.git_error.clear();
                         }
                         this.directory = path;
                         this.entries = entries;
@@ -803,6 +869,7 @@ impl Workspace {
                             );
                         }
                     }
+                    Ok(Reply::Git(_)) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Operation::Save { text, .. } = operation
                             && let Some(saving) = saving
@@ -1076,6 +1143,7 @@ impl Workspace {
             },
         );
         Document {
+            thread: Default::default(),
             language,
             path,
             editor,
@@ -1123,6 +1191,9 @@ impl Workspace {
             self.message(notice, dirty, cx);
             if close && unchanged && !dirty {
                 self.close(index, window, cx);
+            } else if !dirty && self.panel == Panel::Git && self.sidebar && self.wide_layout(window)
+            {
+                self.run_git(GitCommand::Status, cx);
             }
         }
     }
@@ -1193,6 +1264,60 @@ impl Workspace {
         cx.notify();
     }
 
+    fn run_git(&mut self, command: GitCommand, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if let GitCommand::Stage(path) = &command
+            && self.tabs.iter().any(|tab| tab.path == *path && tab.dirty)
+        {
+            self.message("Enregistrez le fichier avant de l’indexer.", true, cx);
+            return;
+        }
+        let revision = self
+            .git_report
+            .as_ref()
+            .map(|report| report.revision.clone())
+            .unwrap_or_default();
+        let notice = match &command {
+            GitCommand::Commit(_) => Some("Commit créé"),
+            GitCommand::Branch(_) => Some("Branche créée et activée"),
+            _ => None,
+        };
+        self.busy = true;
+        self.git_error.clear();
+        self.message("Git…", false, cx);
+        let job = cx.background_spawn(async move {
+            storage::git(&project, source_control::Request { command, revision })
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            if let Err(error) = view.update(cx, |this, cx| {
+                this.busy = false;
+                this.notice.clear();
+                match result {
+                    Ok(report) => {
+                        this.git_report = Some(report);
+                        if let Some(notice) = notice {
+                            this.message(notice, false, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.git_report = None;
+                        this.git_error = format!("{error:#}");
+                    }
+                }
+                cx.notify();
+            }) {
+                eprintln!("Git: {error}");
+            }
+        })
+        .detach();
+    }
+
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         let wide = self.wide_layout(window);
         let browsing_actions =
@@ -1214,6 +1339,15 @@ impl Workspace {
             self.focus(window, cx);
         }
         self.panel = panel;
+        if panel == Panel::Git
+            && (if wide {
+                self.sidebar
+            } else {
+                self.compact_panel
+            } || self.tabs.is_empty())
+        {
+            self.run_git(GitCommand::Status, cx);
+        }
         if panel == Panel::Servers
             && (if wide {
                 self.sidebar

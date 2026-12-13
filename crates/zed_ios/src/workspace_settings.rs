@@ -108,6 +108,8 @@ impl WorkspaceSettings {
             recent: self.recent.clone(),
             open_tabs: self.open_tabs.clone(),
             editor_theme: self.editor_theme.clone(),
+            agent_endpoint: self.agent_endpoint.clone(),
+            agent_model: self.agent_model.clone(),
         }
     }
 

@@ -1,6 +1,62 @@
 use super::*;
 use storage::perform;
 
+fn check_git(project: &Project) -> Result<()> {
+    use crate::source_control::{Command::*, Request};
+    let run = |command, revision: &str| {
+        storage::git(
+            project,
+            Request {
+                command,
+                revision: revision.to_owned(),
+            },
+        )
+    };
+    ensure!(!run(Status, "")?.initialized);
+    let initial = run(Init, "")?;
+    ensure!(initial.branch == "main");
+    let path = initial
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("/été.rs"))
+        .context("Git fixture absent")?
+        .path
+        .clone();
+    let preview = run(
+        Diff {
+            path: path.clone(),
+            staged: false,
+        },
+        &initial.revision,
+    )?;
+    ensure!(
+        preview
+            .diff
+            .as_deref()
+            .is_some_and(|text| text.contains("édition depuis iOS"))
+    );
+    ensure!(run(Stage("../outside".into()), &initial.revision).is_err());
+    let staged = run(Stage(path.clone()), &initial.revision)?;
+    ensure!(staged.files.iter().filter(|file| file.staged).count() == 1);
+    ensure!(run(Commit("stale".into()), &initial.revision).is_err());
+    let unstaged = run(Unstage(path.clone()), &staged.revision)?;
+    ensure!(!unstaged.files.iter().any(|file| file.staged));
+    let staged = run(Stage(path.clone()), &unstaged.revision)?;
+    let saved = run(Commit("Premier commit".into()), &staged.revision)?;
+    ensure!(!saved.files.iter().any(|file| file.path == path));
+    ensure!(
+        saved
+            .history
+            .first()
+            .is_some_and(|message| message.ends_with("Premier commit"))
+    );
+    let branch = run(Branch("duo/test".into()), &saved.revision)?;
+    ensure!(branch.branch == "duo/test");
+    ensure!(run(Init, "").is_err());
+    ensure!(perform(project, ".git/config", &Operation::Read, None).is_err());
+    Ok(())
+}
+
 fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     let run = |path: &str, operation: Operation| perform(project, path, &operation, pin.clone());
     let directory = format!("test-{}", uuid::Uuid::new_v4());
@@ -85,6 +141,7 @@ pub(super) fn check(
     eprintln!("ZED_IOS_EDIT_UNDO_OK");
     market::check_fixtures(cx)?;
     html::check_edits(window, cx)?;
+    agent::check(workspace, window, cx)?;
     let name = format!("Local-{}", uuid::Uuid::new_v4());
     let failure = with_local_project(&name, || anyhow::bail!("forced fixture failure"));
     ensure!(failure.is_err_and(|error| error.to_string() == "forced fixture failure"));
@@ -107,7 +164,11 @@ pub(super) fn check(
         });
         ensure!(tab.contents(false, cx).is_err());
         ensure!(tab.contents(true, cx)? == "original");
-        round_trip(&Project::local(name.clone()), None)
+        let project = Project::local(name.clone());
+        round_trip(&project, None)?;
+        check_git(&project)?;
+        eprintln!("ZED_IOS_GIT_LOCAL_OK");
+        Ok(())
     })?;
     ensure!(storage::decode(vec![0]).is_err());
     ensure!(storage::decode(vec![1; storage::MAX as usize + 1]).is_err());
@@ -141,6 +202,8 @@ pub(super) fn check(
             "Unexpected pairing failure: {error:#}"
         );
         round_trip(&paired, Some(pair.pin))?;
+        check_git(&paired)?;
+        eprintln!("ZED_IOS_GIT_MAC_OK");
         eprintln!("ZED_IOS_SSH_OK");
     }
     Ok(())

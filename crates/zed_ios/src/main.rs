@@ -2,6 +2,8 @@
 mod ios;
 #[cfg(target_os = "ios")]
 mod languages;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod source_control;
 #[cfg(target_os = "ios")]
 mod ssh;
 #[cfg(target_os = "ios")]
@@ -12,7 +14,26 @@ fn main() -> anyhow::Result<()> {
     ios::run()
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    use std::io::Read;
+    if std::env::args().nth(1).as_deref() != Some("--paired-git") {
+        anyhow::bail!("Use the aarch64-apple-ios-sim target.");
+    }
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(".")?;
+    anyhow::ensure!(
+        std::env::var("ZED_PROJECT")? == format!("{}:{}", metadata.dev(), metadata.ino()),
+        "Projet modifié"
+    );
+    let request = serde_json::from_reader(std::io::stdin().take(16385))?;
+    let result = source_control::execute(std::path::Path::new("."), request)
+        .map_err(|error| error.to_string());
+    serde_json::to_writer(std::io::stdout(), &result)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
 fn main() {
     eprintln!("Use the aarch64-apple-ios-sim target.");
 }

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tools_view.rs"]
+mod tools_view;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
 const LINE: u32 = 0x1d2026;
@@ -150,6 +152,12 @@ impl Workspace {
         }
         if let Some(form) = &self.form {
             return match form {
+                Form::Commit => "Commit Git".into(),
+                Form::Branch => "Nouvelle branche".into(),
+                Form::Provider => "Serveur de l’agent".into(),
+                Form::Model => "Modèle".into(),
+                Form::Prompt(true) => "Proposer une modification".into(),
+                Form::Prompt(false) => "Interroger l’agent".into(),
                 Form::ActionFilter => "Actions".into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
                 Form::Extensions => "Rechercher une extension".into(),
@@ -230,7 +238,9 @@ impl Workspace {
         .detach();
     }
     fn panel_width(&self) -> gpui::Pixels {
-        px(if self.panel == Panel::Extensions {
+        px(if matches!(self.panel, Panel::Git | Panel::Agent) {
+            300.
+        } else if self.panel == Panel::Extensions {
             270.
         } else {
             214.
@@ -306,6 +316,8 @@ impl Workspace {
             .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
         match self.panel {
+            Panel::Git => return self.git_panel(panel, header, cx),
+            Panel::Agent => return self.agent_panel(panel, header, cx),
             Panel::Extensions => {
                 header = header.child(label("Extensions")).child(button(
                     cx,
@@ -601,7 +613,7 @@ impl Workspace {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
-                        Panel::Actions => {}
+                        Panel::Actions | Panel::Git | Panel::Agent => {}
                     }
                     cx.notify();
                 },
@@ -1167,6 +1179,17 @@ impl Workspace {
                     );
                 "Faire confiance"
             }
+            Form::Prompt(_) => {
+                prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                    format!(
+                        "Fichier actif et conversation envoyés à {}",
+                        self.settings.endpoint()
+                    ),
+                ));
+                "Envoyer"
+            }
+            Form::Commit => "Commit",
+            Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
             Form::Find => {
                 use theme::ActiveTheme;
@@ -1275,11 +1298,13 @@ impl Workspace {
         for (page, id, glyph, text) in [
             (Panel::Projects, "projects", "folder", "Projets"),
             (Panel::Files, "files", "file_tree", "Fichiers"),
+            (Panel::Git, "git", "git_branch", "Git"),
+            (Panel::Agent, "agent", "zed_agent", "Agent"),
             (Panel::Extensions, "extensions", "blocks", "Extensions"),
             (Panel::Servers, "servers", "server", "SSH"),
             (Panel::Actions, "actions", "command", "Actions"),
         ] {
-            if (page == Panel::Files && self.project.is_none())
+            if (matches!(page, Panel::Files | Panel::Git) && self.project.is_none())
                 || (page == Panel::Actions && self.tabs.is_empty())
             {
                 continue;
@@ -1295,13 +1320,13 @@ impl Workspace {
                     .rounded_lg()
                     .gap_1()
                     .min_w_0()
-                    .w(px(68.))
+                    .w(px(if width.is_none() { 60. } else { 68. }))
                     .h(px(if short { 48. } else { 54. }))
                     .text_size(px(11.))
                     .text_color(rgb(if selected { BLUE } else { MUTED }))
                     .when(selected, |element| element.bg(rgb(SELECT)))
                     .child(icon(glyph, if selected { BLUE } else { TEXT }))
-                    .child(text)
+                    .child(div().truncate().child(text))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
                         workspace.toggle(page, window, cx)
                     })),
@@ -1323,7 +1348,7 @@ impl Render for Workspace {
         } else {
             !closing && (self.compact_panel || self.tabs.is_empty())
         };
-        let rail = (safe.left.max(safe.right) >= px(70.)) && height >= px(425.);
+        let rail = (safe.left.max(safe.right) >= px(70.)) && height >= px(530.);
         let top_nav = !rail && safe.top >= px(64.) && width >= px(535.);
         if rail || top_nav {
             self.menu_open = false;
@@ -1551,7 +1576,7 @@ impl Render for Workspace {
                         .h(safe.top)
                         .flex_none()
                         .pl_4()
-                        .child(self.navigation(None, show_panel, false, cx).w(px(380.))),
+                        .child(self.navigation(None, show_panel, false, cx).w(px(465.))),
                 )
                 .child(surface);
         }
@@ -1614,13 +1639,13 @@ impl Render for Workspace {
                 }),
             )
             .child(if left_rail {
-                self.navigation(Some(safe.left), show_panel, height < px(470.), cx)
+                self.navigation(Some(safe.left), show_panel, height < px(600.), cx)
             } else {
                 div().w(safe.left).flex_none()
             })
             .child(surface)
             .child(if right_rail {
-                self.navigation(Some(safe.right), show_panel, height < px(470.), cx)
+                self.navigation(Some(safe.right), show_panel, height < px(600.), cx)
             } else {
                 div().w(safe.right).flex_none()
             })

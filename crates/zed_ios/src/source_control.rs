@@ -1,0 +1,503 @@
+use anyhow::{Context, Result, ensure};
+use git2::{Repository, Status};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Command {
+    Status,
+    Init,
+    Diff { path: String, staged: bool },
+    Stage(String),
+    Unstage(String),
+    Commit(String),
+    Branch(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub command: Command,
+    pub revision: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Report {
+    pub initialized: bool,
+    pub branch: String,
+    pub revision: String,
+    pub files: Vec<Change>,
+    pub history: Vec<String>,
+    pub diff: Option<String>,
+    pub branches: Vec<String>,
+    pub author: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub staged: bool,
+    pub kind: String,
+}
+
+const LIMIT: u64 = 2 * 1024 * 1024;
+
+// A paired project must not follow gitfiles, links or alternative object stores outside its root.
+fn inspect(path: &Path, depth: usize, remaining: &mut usize, internal: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(depth <= 48, "Arborescence Git trop profonde");
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let file = entry.path();
+        ensure!(*remaining > 0, "Projet trop volumineux pour Git mobile");
+        *remaining -= 1;
+        let meta = fs::symlink_metadata(&file)?;
+        let metadata = internal
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git");
+        if !metadata && meta.is_symlink() {
+            // A worktree may contain a symlink (e.g. Zed's license). Never descend into it.
+            continue;
+        }
+        ensure!(
+            !meta.is_symlink() && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+            "Git mobile refuse les liens et fichiers spéciaux"
+        );
+        if meta.is_dir() {
+            ensure!(
+                depth == 0
+                    || !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(".git"),
+                "Dépôt imbriqué non pris en charge"
+            );
+            inspect(&file, depth + 1, remaining, metadata)?;
+        }
+    }
+    Ok(())
+}
+
+fn open(root: &Path, init: bool) -> Result<Option<Repository>> {
+    ensure!(fs::symlink_metadata(root)?.is_dir(), "Projet inaccessible");
+    let metadata = root.join(".git");
+    let exists = metadata.try_exists()?;
+    if !exists && !init {
+        return Ok(None);
+    }
+    inspect(root, 0, &mut 30000, false)?;
+    if init {
+        ensure!(!exists, "Le dépôt existe déjà");
+        let mut options = git2::RepositoryInitOptions::new();
+        options
+            .initial_head("main")
+            .no_reinit(true)
+            .external_template(false);
+        return Ok(Some(Repository::init_opts(root, &options)?));
+    }
+    ensure!(
+        metadata.is_dir(),
+        "Les worktrees liés ne sont pas pris en charge"
+    );
+    for special in [
+        "commondir",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+    ] {
+        ensure!(
+            !metadata.join(special).try_exists()?,
+            "Dépôt partagé non pris en charge"
+        );
+    }
+    let repo = Repository::open_ext(
+        root,
+        git2::RepositoryOpenFlags::NO_SEARCH,
+        std::iter::empty::<&Path>(),
+    )?;
+    ensure!(
+        !repo.is_bare()
+            && repo.path().canonicalize()? == metadata.canonicalize()?
+            && repo
+                .workdir()
+                .context("Projet Git sans dossier de travail")?
+                .canonicalize()?
+                == root.canonicalize()?,
+        "Le dossier Git ne correspond pas au projet"
+    );
+    Ok(Some(repo))
+}
+
+fn snapshot(repo: &Repository) -> Result<Report> {
+    let mut report = Report {
+        initialized: true,
+        ..Default::default()
+    };
+    let reference = repo.find_reference("HEAD")?;
+    let head = match repo.head() {
+        Ok(head) => Some(head.peel_to_commit()?),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(error) => return Err(error.into()),
+    };
+    report.branch = reference
+        .symbolic_target()?
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .unwrap_or("HEAD détachée")
+        .to_owned();
+    for branch in repo.branches(Some(git2::BranchType::Local))?.take(64) {
+        let (branch, _) = branch?;
+        if let Some(name) = branch.name()? {
+            report.branches.push(name.to_owned());
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(report.branch.as_bytes());
+    if let Some(commit) = head {
+        hash.update(commit.id().as_bytes());
+        let mut walk = repo.revwalk()?;
+        walk.push(commit.id())?;
+        for id in walk.take(10) {
+            let commit = repo.find_commit(id?)?;
+            let summary = commit
+                .summary()?
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect::<String>();
+            report
+                .history
+                .push(format!("{:.7}  {summary}", commit.id().to_string()));
+        }
+    }
+    let author = signature(repo)?;
+    report.author = format!(
+        "{} <{}>",
+        author.name().unwrap_or_default(),
+        author.email().unwrap_or_default()
+    );
+    let index = repo.index()?;
+    ensure!(
+        !index.iter().any(|entry| entry.mode == 0o160000),
+        "Les sous-modules Git ne sont pas pris en charge."
+    );
+    hash.update(report.author.as_bytes());
+    let mut options = git2::StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .exclude_submodules(false)
+        .renames_head_to_index(false)
+        .renames_index_to_workdir(false);
+    let statuses = repo.statuses(Some(&mut options))?;
+    ensure!(statuses.len() <= 512, "Plus de 512 changements Git");
+    let root = repo.workdir().context("Dossier Git indisponible")?;
+    for entry in statuses.iter() {
+        let name = entry.path().context("Chemin Git non UTF-8")?;
+        ensure!(
+            !name.chars().any(char::is_control)
+                && name.len() <= 1024
+                && name
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")
+                        && !part.eq_ignore_ascii_case(".git")),
+            "Chemin Git invalide"
+        );
+        let status = entry.status();
+        if status == Status::WT_NEW && root.join(name).is_symlink() {
+            continue;
+        }
+        let path = Path::new(name);
+        hash.update(name.as_bytes());
+        hash.update(status.bits().to_be_bytes());
+        if let Some(item) = index.get_path(path, 0) {
+            hash.update(item.id.as_bytes());
+            hash.update(item.mode.to_be_bytes());
+        }
+        if let Ok(meta) = fs::symlink_metadata(root.join(path)) {
+            use std::os::unix::fs::MetadataExt;
+            hash.update(meta.ino().to_be_bytes());
+            hash.update(meta.len().to_be_bytes());
+            hash.update(meta.mtime().to_be_bytes());
+            hash.update(meta.mtime_nsec().to_be_bytes());
+        }
+        for (staged, new, modified, deleted, changed) in [
+            (
+                true,
+                Status::INDEX_NEW,
+                Status::INDEX_MODIFIED,
+                Status::INDEX_DELETED,
+                Status::INDEX_TYPECHANGE,
+            ),
+            (
+                false,
+                Status::WT_NEW,
+                Status::WT_MODIFIED,
+                Status::WT_DELETED,
+                Status::WT_TYPECHANGE,
+            ),
+        ] {
+            let kind = if status.is_conflicted() && !staged {
+                "!"
+            } else if status.contains(new) {
+                "A"
+            } else if status.contains(deleted) {
+                "D"
+            } else if status.intersects(modified | changed) {
+                "M"
+            } else {
+                continue;
+            };
+            report.files.push(Change {
+                path: name.to_owned(),
+                kind: kind.to_owned(),
+                staged,
+            });
+        }
+    }
+    report.revision = format!("{:x}", hash.finalize());
+    Ok(report)
+}
+
+fn signature(repo: &Repository) -> Result<git2::Signature<'static>> {
+    match repo.signature() {
+        Ok(signature) => Ok(signature),
+        Err(_) => Ok(git2::Signature::now("Zed Duo", "duo@localhost")?),
+    }
+}
+
+fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
+    let mut options = git2::DiffOptions::new();
+    options
+        .disable_pathspec_match(true)
+        .ignore_submodules(true)
+        .include_untracked(true)
+        .show_untracked_content(true)
+        .recurse_untracked_dirs(true)
+        .max_size(LIMIT as i64)
+        .pathspec(path);
+    let diff = if staged {
+        let tree = repo.head().and_then(|head| head.peel_to_tree()).ok();
+        repo.diff_tree_to_index(tree.as_ref(), None, Some(&mut options))?
+    } else {
+        repo.diff_index_to_workdir(None, Some(&mut options))?
+    };
+    let mut output = String::new();
+    let mut lines = 0;
+    diff.print(git2::DiffFormat::Patch, |_, _, line| {
+        if lines < 400 && output.len() < 60 * 1024 {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                output.push(line.origin());
+            }
+            let text = String::from_utf8_lossy(line.content());
+            output.extend(text.chars().take(600));
+            if text.chars().count() > 600 {
+                output.push_str("…\n");
+            }
+        } else if !output.ends_with("… extrait limité\n") {
+            output.push_str("… extrait limité\n");
+        }
+        lines += 1;
+        true
+    })?;
+    Ok(output)
+}
+
+pub fn execute(root: &Path, request: Request) -> Result<Report> {
+    use Command::*;
+    let Some(repo) = open(root, matches!(request.command, Init))? else {
+        ensure!(matches!(request.command, Status), "Dépôt Git introuvable");
+        return Ok(Report::default());
+    };
+    let mut current = snapshot(&repo)?;
+    if matches!(request.command, Status | Init) {
+        return Ok(current);
+    }
+    ensure!(
+        request.revision == current.revision,
+        "Le dépôt a changé. Actualisez Git."
+    );
+    let selected = |path: &str, staged: bool| {
+        current
+            .files
+            .iter()
+            .any(|change| change.staged == staged && change.path == path)
+    };
+    if let Diff { path, staged } = request.command {
+        ensure!(selected(&path, staged), "Fichier absent de cette vue Git");
+        current.diff = Some(patch(&repo, &path, staged)?);
+        return Ok(current);
+    }
+    ensure!(
+        repo.state() == git2::RepositoryState::Clean && !repo.head_detached()?,
+        "Terminez l’opération Git sur ordinateur"
+    );
+    let mut index = repo.index()?;
+    ensure!(!index.has_conflicts(), "Conflits à résoudre sur ordinateur");
+    match request.command {
+        Stage(name) => {
+            ensure!(selected(&name, false), "Fichier absent des modifications");
+            let path = Path::new(&name);
+            if root.join(path).try_exists()? || root.join(path).is_symlink() {
+                let meta = fs::symlink_metadata(root.join(path))?;
+                ensure!(
+                    meta.is_file() && meta.len() <= LIMIT,
+                    "Fichier trop volumineux ou non standard"
+                );
+                index.add_path(path)?;
+            } else {
+                index.remove_path(path)?;
+            }
+            index.write()?;
+        }
+        Unstage(name) => {
+            ensure!(selected(&name, true), "Fichier non indexé");
+            let path = Path::new(&name);
+            let mut original = git2::Index::new()?;
+            if !current.history.is_empty() {
+                original.read_tree(&repo.head()?.peel_to_tree()?)?;
+            }
+            if let Some(entry) = original.get_path(path, 0) {
+                index.add(&entry)?;
+            } else {
+                index.remove_path(path)?;
+            }
+            index.write()?;
+        }
+        Commit(message) => {
+            ensure!(
+                !message.trim().is_empty() && message.len() <= 1024,
+                "Message requis (1 024 octets maximum)"
+            );
+            ensure!(current.files.iter().any(|file| file.staged), "Index vide");
+            let signature = signature(&repo)?;
+            let tree = repo.find_tree(index.write_tree()?)?;
+            let parent = if current.history.is_empty() {
+                None
+            } else {
+                Some(repo.head()?.peel_to_commit()?)
+            };
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message.trim(),
+                &tree,
+                &parent.iter().collect::<Vec<_>>(),
+            )?;
+        }
+        Branch(name) => {
+            ensure!(
+                name.len() <= 128
+                    && !name.starts_with('-')
+                    && git2::Reference::is_valid_name(&format!("refs/heads/{name}")),
+                "Nom de branche invalide"
+            );
+            let target = repo
+                .head()
+                .and_then(|head| head.peel_to_commit())
+                .context("Créez un premier commit")?;
+            let branch = repo.branch(&name, &target, false)?;
+            repo.set_head(branch.get().name().context("Nom de branche incorrect")?)?;
+        }
+        _ => anyhow::bail!("Opération Git inconnue"),
+    }
+    snapshot(&repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Command::*;
+    struct Project(std::path::PathBuf);
+    impl Project {
+        fn new() -> Result<Self> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "zed-duo-git-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+        fn run(&self, command: Command, report: &Report) -> Result<Report> {
+            execute(
+                &self.0,
+                Request {
+                    command,
+                    revision: report.revision.clone(),
+                },
+            )
+        }
+    }
+    impl Drop for Project {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("Test cleanup: {error}");
+            }
+        }
+    }
+    #[test]
+    fn exact_path_and_stale_index() -> Result<()> {
+        let project = Project::new()?;
+        let path = project.0.join("a[1].py");
+        fs::write(&path, "value = 1\n")?;
+        fs::write(project.0.join("a1.py"), "unrelated\n")?;
+        let first = project.run(Init, &Report::default())?;
+        let name = String::from("a[1].py");
+        let index = project.run(Stage(name.clone()), &first)?;
+        let head = project.run(Commit("Base".into()), &index)?;
+        fs::write(&path, "value = 2\n")?;
+        ensure!(project.run(Stage(name.clone()), &head).is_err());
+        let modified = project.run(Status, &head)?;
+        let staged = project.run(Stage(name.clone()), &modified)?;
+        let patch = project
+            .run(
+                Diff {
+                    path: name.clone(),
+                    staged: true,
+                },
+                &staged,
+            )?
+            .diff
+            .context("diff")?;
+        ensure!(patch.contains("+value = 2") && !patch.contains("unrelated"));
+        fs::write(&path, "value = 3\n")?;
+        ensure!(project.run(Commit("stale".into()), &staged).is_err());
+        let fresh = project.run(Status, &staged)?;
+        let reset = project.run(Unstage(name.clone()), &fresh)?;
+        ensure!(reset.files.iter().all(|change| !change.staged));
+        ensure!(fs::read_to_string(&path)? == "value = 3\n");
+        fs::remove_file(&path)?;
+        let deleted = project.run(Status, &reset)?;
+        let staged = project.run(Stage(name.clone()), &deleted)?;
+        ensure!(
+            staged
+                .files
+                .iter()
+                .any(|change| change.kind == "D" && change.staged)
+        );
+        let reset = project.run(Unstage(name), &staged)?;
+        ensure!(reset.files.iter().all(|change| !change.staged));
+        ensure!(!path.exists());
+        Ok(())
+    }
+    #[test]
+    fn reject_git_directory_alias_and_redirect() -> Result<()> {
+        let project = Project::new()?;
+        let other = Project::new()?;
+        other.run(Init, &Report::default())?;
+        let link = project.0.join(".git");
+        std::os::unix::fs::symlink(other.0.join(".git"), &link)?;
+        ensure!(project.run(Status, &Report::default()).is_err());
+        fs::remove_file(&link)?;
+        fs::write(&link, format!("gitdir: {}/.git\n", other.0.display()))?;
+        ensure!(project.run(Status, &Report::default()).is_err());
+        Ok(())
+    }
+}

@@ -2,7 +2,7 @@
 mod coordinator;
 #[path = "storage_local.rs"]
 mod local;
-use crate::ssh;
+use crate::{source_control, ssh};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -241,6 +241,8 @@ pub struct Settings {
     pub recent: Option<(String, String)>,
     pub open_tabs: Vec<String>,
     pub editor_theme: Option<String>,
+    pub agent_endpoint: Option<String>,
+    pub agent_model: Option<String>,
 }
 
 fn container_path(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
@@ -284,6 +286,7 @@ fn reserved(name: &str) -> bool {
 
 pub fn valid(name: &str) -> bool {
     !name.is_empty()
+        && !name.eq_ignore_ascii_case(".git")
         && name != "."
         && name != ".."
         && !reserved(name)
@@ -419,6 +422,32 @@ pub enum Reply {
     Created(DocumentParent),
     Saved,
     Trust(String),
+    Git(source_control::Report),
+}
+
+pub fn git(project: &Project, request: source_control::Request) -> Result<source_control::Report> {
+    match project {
+        Project::Local(local) => {
+            perform(project, "", &Operation::List, None)?;
+            source_control::execute(&projects().join(&local.name), request)
+        }
+        Project::Server(server) => {
+            let paired_project = server.paired_project.as_ref().context(
+                "Git distant nécessite le profil Ce Mac. Ce serveur ne fournit que SFTP.",
+            )?;
+            let pair = paired().context("Relancez mac-ssh.sh")?;
+            ensure!(
+                paired_project.id == pair.project_id,
+                "Le dossier Ce Mac a changé"
+            );
+            let reply = paired_project
+                .request(server, pair, |remote, pin| ssh::git(remote, pin, request))?;
+            let Reply::Git(report) = reply else {
+                anyhow::bail!("Connexion Git non vérifiée")
+            };
+            Ok(report)
+        }
+    }
 }
 
 pub fn perform(

@@ -76,7 +76,7 @@ pub fn perform(
     operation: &Operation,
     pin: Option<String>,
 ) -> Result<Reply> {
-    run_request(request(server, path, operation, pin))
+    run_request(request(server, path, operation, pin, None))
 }
 
 fn run_request<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
@@ -184,11 +184,23 @@ async fn create(
         .await
 }
 
+pub fn git(server: &Remote, pin: String, command: crate::source_control::Request) -> Result<Reply> {
+    ensure!(server.is_paired(), "Profil Ce Mac requis");
+    run_request(request(
+        server,
+        "",
+        &Operation::List,
+        Some(pin),
+        Some(command),
+    ))
+}
+
 async fn request(
     server: &Remote,
     relative_path: &str,
     operation: &Operation,
     pin: Option<String>,
+    git: Option<crate::source_control::Request>,
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let observed = Arc::new(OnceLock::new());
@@ -227,12 +239,38 @@ async fn request(
             "Clé refusée. Autorisez la clé publique de cet iPhone."
         );
         let channel = ssh.channel_open_session().await?;
-        channel.request_subsystem(true, "sftp").await?;
+        if git.is_some() {
+            channel.request_subsystem(true, "zed-git").await?;
+        } else {
+            channel.request_subsystem(true, "sftp").await?;
+        }
         anyhow::Ok(channel.into_stream())
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = if matches!(
+    let result = if let Some(request) = git {
+        timeout_at(deadline, async {
+            let mut stream = stream;
+            let data = serde_json::to_vec(&request)?;
+            ensure!(data.len() <= 16384, "Requête Git trop longue");
+            stream.write_all(&(data.len() as u32).to_be_bytes()).await?;
+            stream.write_all(&data).await?;
+            stream.flush().await?;
+            let size = stream
+                .read_u32()
+                .await
+                .context("Git indisponible. Relancez le serveur Mac mis à jour.")?
+                as usize;
+            ensure!(size <= 2 * 1024 * 1024, "Réponse Git trop longue");
+            let mut data = vec![0; size];
+            stream.read_exact(&mut data).await?;
+            let response: std::result::Result<crate::source_control::Report, String> =
+                serde_json::from_slice(&data)?;
+            response.map(Reply::Git).map_err(anyhow::Error::msg)
+        })
+        .await
+        .context("Délai Git dépassé. Actualisez le dépôt.")?
+    } else if matches!(
         operation,
         Operation::List | Operation::NewFile | Operation::NewFolder
     ) {

@@ -1963,6 +1963,14 @@ impl Editor {
         Some(linked_edits)
     }
 
+    fn text_input_selection(&self, cx: &mut App) -> Selection<MultiBufferOffsetUtf16> {
+        #[cfg(any(target_os = "ios", test))]
+        if self.uses_ios_text_input() {
+            return self.ios_selection(&self.buffer.read(cx).read(cx));
+        }
+        self.selections.newest(&self.display_snapshot(cx))
+    }
+
     pub(super) fn marked_text_ranges(
         &self,
         cx: &App,
@@ -2865,6 +2873,25 @@ impl Editor {
         }
     }
 
+    fn uses_ios_text_input(&self) -> bool {
+        cfg!(target_os = "ios") || self.addon::<IosTextInput>().is_some()
+    }
+
+    fn ios_selection(&self, buffer: &MultiBufferSnapshot) -> Selection<MultiBufferOffsetUtf16> {
+        self.selections
+            .newest_anchor()
+            .map(|anchor| anchor.to_offset_utf16(buffer))
+    }
+
+    fn unfold_ios_selections(&mut self, cx: &mut Context<Self>) {
+        // Selection effects are deferred until the transaction ends. Reveal the
+        // exact buffer ranges before editing resolves them through the display.
+        if self.display_snapshot(cx).has_collapsed_content() {
+            let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
+            self.unfold_ranges(&ranges, false, false, cx);
+        }
+    }
+
     pub(super) fn replace_ios_text_in_range(
         &mut self,
         range: Range<usize>,
@@ -2874,7 +2901,7 @@ impl Editor {
     ) {
         let snapshot = self.display_snapshot(cx);
         let buffer = snapshot.buffer_snapshot();
-        let newest = self.selections.newest::<MultiBufferOffsetUtf16>(&snapshot);
+        let newest = self.ios_selection(buffer);
         let head = newest.head().0.0 as isize;
         let start = MultiBufferOffsetUtf16(OffsetUtf16(range.start));
         let end = MultiBufferOffsetUtf16(OffsetUtf16(range.end));
@@ -2901,7 +2928,9 @@ impl Editor {
             && newest.is_empty()
             && end == newest.end
             && start == previous_grapheme_start(buffer, end);
-        let mut selections = self.selections.all::<MultiBufferOffsetUtf16>(&snapshot);
+        let mut selections = self
+            .selections
+            .all_unexpanded::<MultiBufferOffsetUtf16>(&snapshot);
         if backspace || (start != end && (start..end) == newest.range()) {
             for selection in &mut selections {
                 if selection.id == newest.id {
@@ -2929,6 +2958,7 @@ impl Editor {
             this.change_selections(SelectionEffects::no_scroll(), window, cx, |collection| {
                 collection.select(selections);
             });
+            this.unfold_ios_selections(cx);
             this.replace_selections(text, None, window, cx, true);
         });
         if let Some(transaction) = self.ime_transaction {
@@ -3098,9 +3128,7 @@ impl EntityInputHandler for Editor {
             return None;
         }
 
-        let selection = self
-            .selections
-            .newest::<MultiBufferOffsetUtf16>(&self.display_snapshot(cx));
+        let selection = self.text_input_selection(cx);
         let range = selection.range();
 
         Some(UTF16Selection {
@@ -3142,8 +3170,10 @@ impl EntityInputHandler for Editor {
         #[cfg(any(target_os = "ios", test))]
         self.check_ios_composition_selection(window, cx);
 
-        #[cfg(target_os = "ios")]
-        if let Some(range) = range_utf16 {
+        #[cfg(any(target_os = "ios", test))]
+        if self.uses_ios_text_input()
+            && let Some(range) = range_utf16
+        {
             // Both deleteBackward and replaceRange supply absolute document offsets,
             // including during composition and for insertions at an empty range.
             self.replace_ios_text_in_range(range, text, window, cx);
@@ -3202,7 +3232,7 @@ impl EntityInputHandler for Editor {
                 text: text.into(),
             });
 
-            if let Some(new_selected_ranges) = new_selected_ranges {
+            let should_backspace = if let Some(new_selected_ranges) = new_selected_ranges {
                 // Only backspace if at least one range covers actual text. When all
                 // ranges are empty (e.g. a trailing-space insertion from Accessibility
                 // Keyboard sends replacementRange=cursor..cursor), backspace would
@@ -3211,9 +3241,17 @@ impl EntityInputHandler for Editor {
                 this.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
                     selections.select_ranges(new_selected_ranges)
                 });
-                if should_backspace {
-                    this.backspace(&Default::default(), window, cx);
-                }
+                should_backspace
+            } else {
+                false
+            };
+
+            #[cfg(any(target_os = "ios", test))]
+            if this.uses_ios_text_input() {
+                this.unfold_ios_selections(cx);
+            }
+            if should_backspace {
+                this.backspace(&Default::default(), window, cx);
             }
 
             this.handle_input(text, window, cx);
@@ -3292,6 +3330,11 @@ impl EntityInputHandler for Editor {
                 this.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
                     s.select_ranges(ranges)
                 });
+            }
+
+            #[cfg(any(target_os = "ios", test))]
+            if this.uses_ios_text_input() {
+                this.unfold_ios_selections(cx);
             }
 
             let marked_ranges = {

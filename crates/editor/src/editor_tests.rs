@@ -728,6 +728,47 @@ fn test_ios_explicit_replacement_ranges(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_folded_replacement(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("a\n  secret", cx);
+        let mut editor = build_editor(buffer, window, cx);
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+        editor.set_selected_text_range(10..10, window, cx);
+        editor.fold_all(&actions::FoldAll, window, cx);
+        assert_eq!(editor.display_snapshot(cx).fold_count(), 1);
+        editor.replace_ios_text_in_range(9..10, "", window, cx);
+        assert_eq!(editor.text(cx), "a\n  secre");
+        assert_eq!(editor.display_snapshot(cx).fold_count(), 0);
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), "a\n  secret");
+        assert_eq!(
+            editor
+                .selected_text_range(false, window, cx)
+                .expect("caret")
+                .range,
+            10..10
+        );
+        editor.set_selected_text_range(8..8, window, cx);
+        editor.fold_all(&actions::FoldAll, window, cx);
+        assert_eq!(editor.display_snapshot(cx).fold_count(), 1);
+        assert_eq!(
+            editor
+                .selected_text_range(false, window, cx)
+                .expect("caret")
+                .range,
+            8..8
+        );
+        editor.replace_text_in_range(None, "!", window, cx);
+        assert_eq!(editor.text(cx), "a\n  secr!et");
+        editor.undo(&Undo, window, cx);
+        assert_eq!(editor.text(cx), "a\n  secret");
+        editor
+    });
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

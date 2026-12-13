@@ -27,12 +27,29 @@ impl Document {
 
 impl Workspace {
     pub(super) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.format_on_save && tab.buffer.read(cx).is_dirty())
+        {
+            self.format_documents(
+                Method::Formatting,
+                semantic::formatting::After::All,
+                window,
+                cx,
+            );
+            return;
+        }
         if let Err(error) = self.start_batch(window, cx) {
             self.message(format!("{error:#}"), true, cx);
         }
     }
 
-    fn start_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn start_batch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         ensure!(
             !self.busy && !self.html_format_pending() && self.form.is_none(),
             "Terminez l’opération en cours avant d’enregistrer"

@@ -372,6 +372,7 @@ impl Pending {
                 offset,
                 method,
                 change: None,
+                formatting: None,
                 buffers: w
                     .tabs
                     .iter()

@@ -1783,12 +1783,30 @@ impl Workspace {
             for method in Method::ALL {
                 if matches!(
                     method,
-                    Method::Rename | Method::Completion | Method::CodeAction
+                    Method::Rename
+                        | Method::Completion
+                        | Method::CodeAction
+                        | Method::Formatting
+                        | Method::RangeFormatting
                 ) && self
                     .tabs
                     .get(self.active)
                     .is_some_and(|tab| tab.editor.read(cx).read_only(cx))
                 {
+                    continue;
+                }
+                if method == Method::Formatting {
+                    commands.push((
+                        "format-on-save",
+                        if self.tabs[self.active].format_on_save {
+                            "check"
+                        } else {
+                            "text_wrap"
+                        },
+                        "Formater à l’enregistrement",
+                    ));
+                }
+                if method == Method::RangeFormatting && server == "rust-analyzer" {
                     continue;
                 }
                 if method == Method::Implementation && server == "basedpyright" {
@@ -1975,7 +1993,25 @@ impl Workspace {
             "md-view" => self.open_markdown(preview::Mode::Single, "", window, cx),
             "md-side" => self.open_markdown(preview::Mode::Side, "", window, cx),
             "md-follow" => self.open_markdown(preview::Mode::Follow, "", window, cx),
-            "save" | "save-plain" => self.save(window, cx),
+            "save" => self.save(window, cx),
+            "save-plain" => self.save_unformatted(None, window, cx),
+            "format-on-save" => {
+                if self.navigation_server().is_some()
+                    && let Some(tab) = self.tabs.get_mut(self.active)
+                {
+                    tab.format_on_save = !tab.format_on_save;
+                    let on = tab.format_on_save;
+                    self.message(
+                        if on {
+                            "Formatage à l’enregistrement activé pour cet onglet"
+                        } else {
+                            "Formatage à l’enregistrement désactivé"
+                        },
+                        false,
+                        cx,
+                    );
+                }
+            }
             "blame" => self.blame_action(blame::Action::Gutter, window, cx),
             "inline-blame" => self.blame_action(blame::Action::Inline, window, cx),
             "blame-info" => self.blame_action(blame::Action::Inspect, window, cx),
@@ -3683,6 +3719,32 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .when(
+                self.navigation_server().is_some() || self.html_active(),
+                |root| {
+                    root.capture_action(cx.listener(
+                        |w, _: &editor::actions::Format, window, cx| {
+                            if w.accepts_editor_commands(window, cx) {
+                                cx.stop_propagation();
+                                w.navigate_symbol(Method::Formatting, window, cx);
+                            } else {
+                                cx.propagate();
+                            }
+                        },
+                    ))
+                },
+            )
+            .when(
+                self.navigation_server()
+                    .is_some_and(|s| s != "rust-analyzer"),
+                |root| {
+                    root.capture_action(cx.listener(
+                        |w, _: &editor::actions::FormatSelections, window, cx| {
+                            w.capture_navigation(Method::RangeFormatting, window, cx)
+                        },
+                    ))
+                },
+            )
             .when(self.navigation_server().is_some(), |root| {
                 root.on_action(cx.listener(
                     |w, _: &editor::actions::ToggleAutoSignatureHelp, window, cx| {
@@ -3774,10 +3836,10 @@ impl Render for Workspace {
                     return;
                 }
                 match action.save_intent {
-                    None
-                    | Some(
-                        workspace::SaveIntent::Save | workspace::SaveIntent::SaveWithoutFormat,
-                    ) => w.save(window, cx),
+                    None | Some(workspace::SaveIntent::Save) => w.save(window, cx),
+                    Some(workspace::SaveIntent::SaveWithoutFormat) => {
+                        w.save_unformatted(None, window, cx)
+                    }
                     Some(workspace::SaveIntent::SaveAs) => w.present(Form::Copy, window, cx),
                     Some(workspace::SaveIntent::SaveAll) => w.save_all(window, cx),
                     Some(workspace::SaveIntent::Skip) => {}
@@ -3792,7 +3854,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|w, _: &workspace::SaveWithoutFormat, window, cx| {
                     if w.form.is_none() {
-                        w.save(window, cx)
+                        w.save_unformatted(None, window, cx)
                     }
                 }),
             )
@@ -4185,7 +4247,9 @@ impl PanelAction {
             Self::File("forward") => Some("⌃⇧−"),
             Self::File(command) if command.contains("::") => command.into(),
             Self::File(command) if Method::from_command(command).is_some() => {
-                Method::from_command(command).map(|method| method.shortcut())
+                Method::from_command(command)
+                    .map(|method| method.shortcut())
+                    .filter(|key| !key.is_empty())
             }
             Self::File("word-completion") => Some("⌃⇧Espace"),
             Self::File("quick-open") => Some("⌘P"),

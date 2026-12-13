@@ -326,6 +326,7 @@ impl Workspace {
                     .filter(|doc| server_name(&doc.path) == Some(name))
                     .map(|doc| (doc.path.clone(), doc.editor.read(cx).text(cx)))
                     .collect(),
+                formatting: None,
                 change: Some(Change {
                     old: state.old.clone(),
                     new: input,

@@ -135,6 +135,7 @@ impl LineEndings {
 }
 
 struct Document {
+    format_on_save: bool,
     pinned: bool,
     blame: blame::State,
     journal: recovery::Journal,
@@ -1923,6 +1924,7 @@ impl Workspace {
         );
         Document {
             pinned: false,
+            format_on_save: false,
             blame: Default::default(),
             journal: Default::default(),
             thread: Default::default(),
@@ -1990,6 +1992,28 @@ impl Workspace {
     }
 
     fn save_document(
+        &mut self,
+        close: Option<tab_session::Batch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.format_on_save)
+        {
+            self.format_documents(
+                Method::Formatting,
+                semantic::formatting::After::Save(close),
+                window,
+                cx,
+            );
+        } else {
+            self.save_unformatted(close, window, cx)
+        }
+    }
+
+    fn save_unformatted(
         &mut self,
         close: Option<tab_session::Batch>,
         window: &mut Window,
@@ -2478,6 +2502,9 @@ async fn install_editor_commands(
                             Command::WordCompletions => {
                                 workspace.show_completions(true, window, cx)
                             }
+                            Command::Format => {
+                                workspace.navigate_symbol(Method::Formatting, window, cx)
+                            }
                             Command::InlayHints => {
                                 workspace.navigate_symbol(Method::InlayHint, window, cx)
                             }
@@ -2919,6 +2946,11 @@ pub fn run() -> Result<()> {
                         "shift-f12",
                         editor::actions::GoToImplementation::default(),
                         None,
+                    ),
+                    KeyBinding::new(
+                        "cmd-shift-i",
+                        editor::actions::Format,
+                        Some("Editor && mode == full"),
                     ),
                     KeyBinding::new(
                         "ctrl-:",

@@ -3,6 +3,8 @@ use super::*;
 pub(super) mod completion;
 #[path = "diagnostics.rs"]
 pub(super) mod diagnostics;
+#[path = "formatting.rs"]
+pub(super) mod formatting;
 #[path = "rename.rs"]
 pub(super) mod rename;
 use editor::ToOffset;
@@ -23,14 +25,18 @@ pub(super) enum Method {
     SignatureHelp,
     CodeAction,
     InlayHint,
+    Formatting,
+    RangeFormatting,
 }
 
 impl Method {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Completion,
         Self::SignatureHelp,
         Self::CodeAction,
         Self::InlayHint,
+        Self::Formatting,
+        Self::RangeFormatting,
         Self::Diagnostics,
         Self::Definition,
         Self::References,
@@ -52,6 +58,8 @@ impl Method {
             Self::CodeAction => "editor::ToggleCodeActions",
             Self::InlayHint => "editor::ToggleInlayHints",
             Self::Rename => "editor::Rename",
+            Self::Formatting => "editor::Format",
+            Self::RangeFormatting => "editor::FormatSelections",
         }
     }
     pub fn caption(self) -> &'static str {
@@ -67,6 +75,8 @@ impl Method {
             Self::CodeAction => "Corrections rapides",
             Self::InlayHint => "Indices de type et de paramètre",
             Self::Rename => "Renommer le symbole…",
+            Self::Formatting => "Formater le fichier",
+            Self::RangeFormatting => "Formater les sélections",
         }
     }
     pub fn shortcut(self) -> &'static str {
@@ -82,6 +92,8 @@ impl Method {
             Self::CodeAction => "⌘.",
             Self::InlayHint => "⌃:",
             Self::Rename => "F2",
+            Self::Formatting => "⇧⌘I",
+            Self::RangeFormatting => "",
         }
     }
     pub fn from_command(command: &str) -> Option<Self> {
@@ -97,6 +109,8 @@ pub(crate) struct Request {
     buffers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<rename::Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formatting: Option<formatting::Options>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +139,8 @@ pub(crate) struct Report {
     fixes: Vec<completion::Fix>,
     #[serde(default)]
     hints: Vec<lsp::InlayHint>,
+    #[serde(default)]
+    formatted: Option<formatting::Output>,
 }
 
 pub(super) struct Lookup {
@@ -233,6 +249,14 @@ impl Workspace {
         if self.busy || self.form.is_some() {
             return;
         }
+        if matches!(method, Method::Formatting | Method::RangeFormatting) {
+            if method == Method::Formatting && self.html_active() {
+                self.html_command("format", window, cx);
+            } else {
+                self.format_documents(method, formatting::After::Manual, window, cx);
+            }
+            return;
+        }
         if method == Method::Completion {
             self.show_completions(false, window, cx);
             return;
@@ -276,6 +300,7 @@ impl Workspace {
         let offset = cursor(tab, cx);
         let request = Request {
             change: None,
+            formatting: None,
             path: tab.path.clone(),
             method,
             offset,

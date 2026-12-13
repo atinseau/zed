@@ -821,6 +821,59 @@ fn folded_targets(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     use editor::MultiBufferOffset;
+    workspace.open_document(
+        "folded.txt".into(),
+        "a\n  foo\n  bar\nfoo".into(),
+        window,
+        cx,
+    );
+    let editor = workspace.tabs[workspace.active].editor.clone();
+    editor.update(cx, |editor, cx| {
+        editor.set_selected_text_range(5..5, window, cx)
+    });
+    for _ in 0..2 {
+        editor.update(cx, |editor, cx| {
+            editor.fold_ranges(
+                vec![MultiBufferOffset(1)..MultiBufferOffset(13)],
+                false,
+                window,
+                cx,
+            );
+        });
+        ensure!(
+            !editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("bar")
+        );
+        workspace.present(Form::Find, window, cx);
+        if workspace.input.read(cx).is_empty(cx) {
+            workspace
+                .input
+                .update(cx, |field, cx| field.set_text("foo", window, cx));
+            workspace.refresh_find(window, cx);
+        }
+        ensure!(
+            workspace
+                .search
+                .as_ref()
+                .context("missing folded count")?
+                .position()
+                == "1/2"
+        );
+        ensure!(
+            editor
+                .update(cx, |editor, cx| editor
+                    .selected_text_range(false, window, cx))
+                .map(|selection| selection.range)
+                == Some(4..7)
+        );
+        ensure!(
+            editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("bar")
+        );
+        workspace.dismiss(window, cx);
+    }
     workspace.open_document("fold.html".into(), "a <hidden> z".into(), window, cx);
     let editor = workspace.tabs[workspace.active].editor.clone();
     for diagnostic in [false, true] {

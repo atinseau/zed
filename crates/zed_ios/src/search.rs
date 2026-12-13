@@ -1,5 +1,5 @@
 use super::*;
-use editor::{HighlightKey, MultiBufferOffset, SelectionEffects};
+use editor::{HighlightKey, MultiBufferOffset, SelectionEffects, ToOffset};
 use theme::ActiveTheme;
 
 const HIGHLIGHT: HighlightKey = HighlightKey::BufferSearchHighlights;
@@ -75,11 +75,12 @@ impl Search {
         let mut select = navigate;
         // A queued step starts from the same match that typing alone would select.
         if self.current.is_none() && (immediate.is_none() || self.query == tab.query) {
-            let selection = self.editor.update(cx, |editor, cx| {
-                editor
-                    .selections
-                    .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
-            });
+            let editor = self.editor.read(cx);
+            let snapshot = editor.buffer().read(cx).read(cx);
+            let selection = editor
+                .selections
+                .newest_anchor()
+                .map(|anchor| anchor.to_offset(&snapshot));
             if self.query == tab.query && selection.end.0 - selection.start.0 == self.query.len() {
                 self.current = self.offsets.binary_search(&selection.start.0).ok();
             }
@@ -134,6 +135,9 @@ impl Search {
                     cx,
                     |selections| selections.select_ranges([range]),
                 );
+            } else {
+                // Reopening Find can retain an exact selection hidden since the last search.
+                editor.unfold_ranges(&[range], false, false, cx);
             }
         });
         Ok(())

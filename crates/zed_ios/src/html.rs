@@ -1,4 +1,5 @@
 use super::*;
+use editor::ToOffset;
 use language::{Language, LanguageQueries};
 use serde::Deserialize;
 use std::{
@@ -116,10 +117,12 @@ struct Selection {
 }
 
 impl Selection {
-    fn read(editor: &Editor, cx: &mut App) -> Self {
+    fn read(editor: &Editor, snapshot: &editor::MultiBufferSnapshot) -> Self {
+        // A display selection can span an entire fold even for a single caret.
         let selection = editor
             .selections
-            .newest::<editor::MultiBufferOffsetUtf16>(&editor.display_snapshot(cx));
+            .newest_anchor()
+            .map(|anchor| anchor.to_offset_utf16(snapshot));
         Self {
             head: selection.head().0.0,
             tail: selection.tail().0.0,
@@ -137,19 +140,18 @@ struct Origin {
 }
 
 impl Origin {
-    fn current(&self, workspace: &Workspace, cx: &mut App) -> bool {
+    fn current(&self, workspace: &Workspace, cx: &App) -> bool {
         let Some(tab) = workspace.tabs.get(workspace.active) else {
             return false;
         };
-        let revision = tab.editor.read(cx).buffer().read(cx).read(cx).edit_count();
+        let editor = tab.editor.read(cx);
+        let snapshot = editor.buffer().read(cx).read(cx);
         self.generation == workspace.html_generation
             && self.editor == tab.editor.entity_id()
-            && self.revision == revision
-            && self.selection.is_none_or(|selection| {
-                tab.editor
-                    .update(cx, |editor, cx| Selection::read(editor, cx))
-                    == selection
-            })
+            && self.revision == snapshot.edit_count()
+            && self
+                .selection
+                .is_none_or(|selection| Selection::read(editor, &snapshot) == selection)
     }
 }
 
@@ -177,6 +179,9 @@ fn edit_html(
     };
     let bytes = offset(range.start)?..offset(range.end)?;
     drop(snapshot);
+    if caret.is_some() {
+        editor.unfold_ranges(std::slice::from_ref(&bytes), false, false, cx);
+    }
     editor.finalize_last_transaction(cx);
     editor.transact(window, cx, |editor, window, cx| {
         editor.edit([(bytes, replacement)], cx);
@@ -270,7 +275,7 @@ impl Workspace {
             return;
         }
         let selection = matches!(operation, "auto" | "complete")
-            .then(|| editor.update(cx, |editor, cx| Selection::read(editor, cx)));
+            .then(|| Selection::read(editor.read(cx), &snapshot));
         if operation == "auto"
             && let Some(selection) = selection
         {
@@ -477,12 +482,12 @@ pub(super) fn check_selection(
     editor.update(cx, |editor, cx| {
         editor.set_selected_text_range(9..9, window, cx)
     });
-    let revision = editor.read(cx).buffer().read(cx).read(cx).edit_count();
+    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
     let origin = Origin {
         editor: editor.entity_id(),
         generation: workspace.html_generation,
-        revision,
-        selection: Some(editor.update(cx, |editor, cx| Selection::read(editor, cx))),
+        revision: snapshot.edit_count(),
+        selection: Some(Selection::read(editor.read(cx), &snapshot)),
     };
     workspace.market.service.running = true;
     for _ in 0..50 {
@@ -601,7 +606,13 @@ impl Workspace {
             "\u{feff}\u{a0}<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>";
         let fixture = cx.new(|cx| Workspace::new(window, cx));
         fixture.update(cx, |workspace, cx| {
-            for index in 0..9 {
+            workspace.open_document(
+                "folded.html".into(),
+                "<div>\n  <img sr>\n  <di".into(),
+                window,
+                cx,
+            );
+            for index in 1..9 {
                 workspace.open_document(
                     format!("page-{index}.html"),
                     "<p>Example</p>".repeat(100),
@@ -630,6 +641,7 @@ impl Workspace {
                         ensure!(*buffer.parse_status().borrow() == language::ParseStatus::Parsing);
                     }
                     check_selection(workspace, window, cx)?;
+                    workspace.check_folded_completion(window, cx)?;
                     workspace.open_document("unicode.html".into(), "🦀<di".into(), window, cx);
                     let editor = workspace
                         .tabs
@@ -650,7 +662,9 @@ impl Workspace {
                     workspace.apply_html(&item, window, cx);
                     ensure!(editor.read(cx).text(cx) == "🦀<div");
                     editor.update(cx, |editor, cx| {
-                        ensure!(Selection::read(editor, cx).head == 6);
+                        ensure!(
+                            Selection::read(editor, &editor.buffer().read(cx).read(cx)).head == 6
+                        );
                         editor.undo(&Undo, window, cx);
                         ensure!(editor.text(cx) == "🦀<di");
                         Ok::<_, anyhow::Error>(())
@@ -701,6 +715,56 @@ impl Workspace {
             }
             anyhow::bail!("HTML parse timeout")
         })
+    }
+
+    fn check_folded_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        use editor::MultiBufferOffset;
+        self.activate(0, window, cx);
+        let editor = self.tabs[0].editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(15..15, window, cx);
+            editor.fold_ranges(
+                vec![MultiBufferOffset(5)..MultiBufferOffset(22)],
+                false,
+                window,
+                cx,
+            );
+        });
+        ensure!(
+            !editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("img")
+        );
+        self.fixture_command("complete", window, cx)?;
+        let item = self
+            .html_items
+            .iter()
+            .find(|item| item.label == "src")
+            .context("missing src")?
+            .clone();
+        ensure!((item.start, item.end) == (13, 15));
+        for range in [20..20, 13..15] {
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_text_range(range, window, cx)
+            });
+            self.apply_html(&item, window, cx);
+            ensure!(editor.read(cx).text(cx) == "<div>\n  <img sr>\n  <di");
+        }
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(15..15, window, cx)
+        });
+        self.apply_html(&item, window, cx);
+        ensure!(editor.read(cx).text(cx) == "<div>\n  <img src=\"\">\n  <di");
+        ensure!(
+            editor
+                .update(cx, |editor, cx| editor.display_text(cx))
+                .contains("src=\"\"")
+        );
+        Ok(())
     }
 
     // Hold the worker busy so the test controls when the real service response

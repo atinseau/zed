@@ -1682,6 +1682,7 @@ async fn save_and_close_on_disk(
         reopen_after_parent_swap(&view, &directory, cx).await?;
         editor_shortcuts(&view, &directory, cx).await?;
         native_palette(&view, cx).await?;
+        git_block_buttons(&view, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -2070,5 +2071,107 @@ async fn native_palette(
     eprintln!(
         "ZED_IOS_PALETTE_OK 126 identifiers · fuzzy · UIKit · arrows · Return · Escape · groups · sort · uppercase · multi-cursor · undo"
     );
+    Ok(())
+}
+
+thread_local! {
+    static BLOCK_BUTTON: std::cell::Cell<Option<(bool, gpui::Point<gpui::Pixels>)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn locate_block(controls: gpui::Div, staged: bool) -> gpui::Div {
+    controls.on_children_prepainted(move |bounds, _, _| {
+        if let Some(button) = bounds.last() {
+            assert!(button.size.height >= px(44.) && button.size.width >= px(44.));
+            BLOCK_BUTTON.set(Some((staged, button.center())));
+        }
+    })
+}
+
+async fn git_block_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let name = format!("Git-{}", uuid::Uuid::new_v4());
+    storage::new_project(&name)?;
+    let directory = storage::projects().join(&name);
+    let project = Project::local(name);
+    let path = "settings.rs".to_owned();
+    let file = directory.join(&path);
+    let previous = view.read_with(cx, |workspace, _| workspace.project.clone())?;
+    let result = async {
+        let base = "const LIMIT: usize = 20;\n\nfn visible(count: usize) -> bool {\n    count < LIMIT\n}\n\nfn limit() -> usize {\n    LIMIT\n}\n\nconst THEME: &str = \"light\";\n";
+        let work = base.replace("20;", "40;").replace("light","dark");
+        std::fs::write(&file, base)?;
+        let run = |command, revision| storage::git(&project, source_control::Request{command, revision});
+        let start = run(GitCommand::Init, String::new())?;
+        let saved = run(GitCommand::Stage(path.clone()), start.revision)?;
+        run(GitCommand::Commit("Initial".into()), saved.revision)?;
+        std::fs::write(&file, &work)?;
+        let report = run(GitCommand::Status, String::new())?;
+        view.update(cx, |workspace,cx| {
+            workspace.project = Some(project.clone());
+            workspace.panel = Panel::Git;
+            workspace.sidebar = true;
+            workspace.compact_panel = true;
+            workspace.git_report = Some(report);
+            cx.notify();
+        })?;
+        for staged in [false, true] {
+            BLOCK_BUTTON.set(None);
+            view.update(cx, |workspace,cx| workspace.run_git(GitCommand::Diff {path:path.clone(),staged},cx))?;
+            wait_for_storage(view,cx).await?;
+            for _ in 0..200 {
+                if BLOCK_BUTTON.get().is_some_and(|(side,_)| side==staged) {break;}
+                cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+            }
+            let (side,position)=BLOCK_BUTTON.get().context("Missing Git button")?;
+            ensure!(staged == side);
+            view.read_with(cx, |workspace,_|->Result<()> {
+                let report = workspace.git_report.as_ref().context("Missing Git diff")?;
+                let review = report.review.as_ref().context("Missing Git blocks")?;
+                ensure!(review.blocks.len() == if staged {1} else {2});
+                ensure!(review.blocks[0].text.contains("40;"));
+                Ok(())
+            })??;
+            if !staged && std::env::var_os("ZED_IOS_BLOCK_CAPTURE").is_some() {
+                eprintln!("ZED_IOS_BLOCK_VISIBLE");
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+            }
+            let (sent, received) = futures::channel::oneshot::channel();
+            view.update_in(cx,|_,window,cx|{
+                window.on_next_frame(move |window,cx| {
+                    tap(position,window,cx);
+                    assert!(sent.send(()).is_ok());
+                });
+                cx.notify();
+            })?;
+            received.await?;
+            wait_for_storage(view,cx).await?;
+            view.read_with(cx, |workspace,_|->Result<()> {
+                let report = workspace.git_report.as_ref().context("Git button failed")?;
+                ensure!(report.files.iter().any(|change|change.staged) != staged);
+                if staged {
+                    ensure!(report.diff.is_none());
+                } else {
+                    let remaining = report.review.as_ref().context("Lost Git review")?;
+                    ensure!(remaining.blocks.len()==1 && remaining.blocks[0].text.contains("dark"));
+                }
+                Ok(())
+            })??;
+            ensure!(std::fs::read_to_string(&file)? == work);
+        }
+        Ok::<(),anyhow::Error>(())
+    }.await;
+    view.update(cx, |workspace, cx| {
+        workspace.project = previous;
+        workspace.git_report = None;
+        workspace.panel = Panel::Files;
+        workspace.compact_panel = false;
+        workspace.notice.clear();
+        cx.notify();
+    })?;
+    std::fs::remove_dir_all(directory)?;
+    result?;
+    eprintln!("ZED_IOS_GIT_TOUCH_OK stage · unstage · worktree unchanged");
     Ok(())
 }

@@ -4,11 +4,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
+#[path = "git_hunks.rs"]
+mod hunks;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Status,
     Init,
-    Diff { path: String, staged: bool },
+    Diff {
+        path: String,
+        staged: bool,
+    },
+    Hunk {
+        path: String,
+        staged: bool,
+        token: String,
+    },
     Stage(String),
     Unstage(String),
     Commit(String),
@@ -29,6 +40,8 @@ pub struct Report {
     pub files: Vec<Change>,
     pub history: Vec<String>,
     pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<hunks::Review>,
     pub branches: Vec<String>,
     pub author: String,
 }
@@ -266,7 +279,11 @@ fn signature(repo: &Repository) -> Result<git2::Signature<'static>> {
     }
 }
 
-fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
+fn file_diff<'repo>(
+    repo: &'repo Repository,
+    path: &str,
+    staged: bool,
+) -> Result<git2::Diff<'repo>> {
     let mut options = git2::DiffOptions::new();
     options
         .disable_pathspec_match(true)
@@ -282,6 +299,11 @@ fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
     } else {
         repo.diff_index_to_workdir(None, Some(&mut options))?
     };
+    Ok(diff)
+}
+
+fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
+    let diff = file_diff(repo, path, staged)?;
     let mut output = String::new();
     let mut lines = 0;
     diff.print(git2::DiffFormat::Patch, |_, _, line| {
@@ -301,6 +323,21 @@ fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
         true
     })?;
     Ok(output)
+}
+
+fn show_diff(repo: &Repository, report: &mut Report, path: &str, staged: bool) -> Result<()> {
+    report.review = hunks::review(repo, path, staged)?;
+    report.diff = Some(if let Some(review) = &report.review {
+        // Older clients consume only the plain-text diff.
+        let mut text = format!("--- a/{path}\n+++ b/{path}\n");
+        for block in &review.blocks {
+            text.push_str(&block.text);
+        }
+        text
+    } else {
+        patch(repo, path, staged)?
+    });
+    Ok(())
 }
 
 pub fn execute(root: &Path, request: Request) -> Result<Report> {
@@ -325,7 +362,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     };
     if let Diff { path, staged } = request.command {
         ensure!(selected(&path, staged), "Fichier absent de cette vue Git");
-        current.diff = Some(patch(&repo, &path, staged)?);
+        show_diff(&repo, &mut current, &path, staged)?;
         return Ok(current);
     }
     ensure!(
@@ -335,6 +372,23 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     let mut index = repo.index()?;
     ensure!(!index.has_conflicts(), "Conflits à résoudre sur ordinateur");
     match request.command {
+        Hunk {
+            path,
+            staged,
+            token,
+        } => {
+            ensure!(selected(&path, staged), "Fichier absent de cette vue Git");
+            hunks::apply(&repo, &current.revision, &path, staged, &token)?;
+            let mut updated = snapshot(&repo)?;
+            if updated
+                .files
+                .iter()
+                .any(|change| change.path == path && change.staged == staged)
+            {
+                show_diff(&repo, &mut updated, &path, staged)?;
+            }
+            return Ok(updated);
+        }
         Stage(name) => {
             ensure!(selected(&name, false), "Fichier absent des modifications");
             let path = Path::new(&name);

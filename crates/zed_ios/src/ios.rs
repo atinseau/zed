@@ -1291,7 +1291,12 @@ impl Workspace {
         let Some(project) = self.project.clone() else {
             return;
         };
-        if let GitCommand::Stage(path) = &command
+        if let GitCommand::Stage(path)
+        | GitCommand::Hunk {
+            path,
+            staged: false,
+            ..
+        } = &command
             && self.tabs.iter().any(|tab| tab.path == *path && tab.dirty)
         {
             self.message("Enregistrez le fichier avant de l’indexer.", true, cx);
@@ -1303,6 +1308,8 @@ impl Workspace {
             .map(|report| report.revision.clone())
             .unwrap_or_default();
         let notice = match &command {
+            GitCommand::Hunk { staged: true, .. } => Some("Bloc retiré de l’index"),
+            GitCommand::Hunk { staged: false, .. } => Some("Bloc indexé"),
             GitCommand::Commit(_) => Some("Commit créé"),
             GitCommand::Branch(_) => Some("Branche créée et activée"),
             _ => None,

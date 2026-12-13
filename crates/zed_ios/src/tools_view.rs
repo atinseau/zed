@@ -11,7 +11,11 @@ fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
 }
 
 fn changes(diff: &str) -> gpui::Div {
-    let mut body = div().py_1().bg(rgb(LINE)).text_size(px(12.));
+    let mut body = div()
+        .py_1()
+        .bg(rgb(LINE))
+        .font_family(".ZedMono")
+        .text_size(px(12.));
     for line in diff.lines() {
         let color = match line.as_bytes().first() {
             Some(b'+') => GREEN,
@@ -32,17 +36,42 @@ fn changes(diff: &str) -> gpui::Div {
 
 impl Workspace {
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
-        let header = header
-            .child(icon("git_branch", BLUE))
-            .child(label("Git"))
-            .child(button(
-                cx,
-                "git-refresh",
-                "refresh_title",
-                "",
-                TEXT,
-                |this, _, cx| this.run_git(GitCommand::Status, cx),
-            ));
+        let header = if let Some(report) = self
+            .git_report
+            .as_ref()
+            .filter(|report| report.diff.is_some())
+        {
+            let title = match &report.review {
+                Some(review) if review.staged => "Index",
+                Some(_) => "Modifications",
+                None => "Diff",
+            };
+            header
+                .pl_1()
+                .child(
+                    button(cx, "git-back", "arrow_left", "Git", BLUE, |this, _, cx| {
+                        if !this.busy
+                            && let Some(report) = &mut this.git_report
+                        {
+                            report.diff = None;
+                            report.review = None;
+                        }
+                        cx.notify();
+                    })
+                    .h(px(44.)),
+                )
+                .child(label(title))
+        } else {
+            header.child(icon("git_branch", BLUE)).child(label("Git"))
+        };
+        let header = header.child(button(
+            cx,
+            "git-refresh",
+            "refresh_title",
+            "",
+            TEXT,
+            |this, _, cx| this.run_git(GitCommand::Status, cx),
+        ));
         let mut list = div()
             .id("git-files")
             .flex_1()
@@ -74,28 +103,76 @@ impl Workspace {
         }
         let mut panel = panel.child(header);
         if let Some(diff) = &report.diff {
-            return panel
-                .child(button(
-                    cx,
-                    "git-back",
-                    "arrow_left",
-                    "Modifications",
-                    BLUE,
-                    |this, _, cx| {
-                        if let Some(report) = &mut this.git_report {
-                            report.diff = None;
-                        }
-                        cx.notify();
-                    },
-                ))
-                .child(
-                    div()
-                        .id("git-diff")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(changes(diff)),
-                );
+            let mut body = div().id("git-diff").flex_1().min_h_0().overflow_y_scroll();
+            if let Some(review) = &report.review {
+                let staged = review.staged;
+                let dirty = !staged
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.path == review.path && tab.dirty);
+                let count = review.blocks.len();
+                panel = panel.child(note(review.path.clone(), TEXT));
+                if dirty {
+                    panel = panel.child(note("Enregistrez avant d’indexer les blocs.", ORANGE));
+                }
+                for (index, block) in review.blocks.iter().enumerate() {
+                    let command = GitCommand::Hunk {
+                        path: review.path.clone(),
+                        staged,
+                        token: block.token.clone(),
+                    };
+                    let controls = row()
+                        .px_2()
+                        .min_h(px(48.))
+                        .gap_1()
+                        .child(label(format!("Bloc {}/{count}", index + 1)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(GREEN))
+                                .child(format!("+{}", block.added)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xffb3ae))
+                                .child(format!("−{}", block.removed)),
+                        )
+                        .when(!dirty, |line| {
+                            line.child(
+                                button(
+                                    cx,
+                                    ("git-block", index),
+                                    if staged {
+                                        "square_minus"
+                                    } else {
+                                        "square_plus"
+                                    },
+                                    if staged { "Retirer" } else { "Indexer" },
+                                    if self.busy { MUTED } else { BLUE },
+                                    move |workspace, _, cx| workspace.run_git(command.clone(), cx),
+                                )
+                                .h(px(44.)),
+                            )
+                        });
+                    #[cfg(target_env = "sim")]
+                    let controls = if self.touch_test && !dirty && !self.busy && index == 0 {
+                        workspace_smoke::locate_block(controls, staged)
+                    } else {
+                        controls
+                    };
+                    body = body.child(controls).child(changes(&block.text));
+                }
+            } else {
+                body = body
+                    .child(note(
+                        "Aperçu seul · Indexation par fichier depuis la liste.",
+                        MUTED,
+                    ))
+                    .child(changes(diff));
+            }
+            return panel.child(body);
         }
         list = list.child(
             row()

@@ -1,7 +1,7 @@
 use super::*;
 use storage::perform;
 
-fn check_git(project: &Project) -> Result<()> {
+fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
     use crate::source_control::{Command::*, Request};
     let run = |command, revision: &str| {
         storage::git(
@@ -52,6 +52,101 @@ fn check_git(project: &Project) -> Result<()> {
     );
     let branch = run(Branch("duo/test".into()), &saved.revision)?;
     ensure!(branch.branch == "duo/test");
+    let Reply::Document(base, parent, _) = perform(project, &path, &Operation::Read, pin.clone())?
+    else {
+        anyhow::bail!("Git fixture read")
+    };
+    let text = base
+        .replace("édition depuis iOS", "premier bloc")
+        .replace("fn main()", "fn run()");
+    ensure!(matches!(
+        perform(
+            project,
+            &path,
+            &Operation::Save {
+                base,
+                parent,
+                text: text.clone()
+            },
+            pin.clone()
+        )?,
+        Reply::Saved
+    ));
+    let status = run(Status, "")?;
+    let preview = run(
+        Diff {
+            path: path.clone(),
+            staged: false,
+        },
+        &status.revision,
+    )?;
+    let blocks = &preview
+        .review
+        .as_ref()
+        .context("Missing block preview")?
+        .blocks;
+    ensure!(blocks.len() == 2);
+    let add = Hunk {
+        path: path.clone(),
+        staged: false,
+        token: blocks[1].token.clone(),
+    };
+    let partial = run(add.clone(), &preview.revision)?;
+    ensure!(
+        partial
+            .files
+            .iter()
+            .filter(|file| file.path == path)
+            .count()
+            == 2
+    );
+    ensure!(
+        partial
+            .diff
+            .as_ref()
+            .is_some_and(|text| text.contains("premier bloc") && !text.contains("fn run"))
+    );
+    ensure!(run(add, &preview.revision).is_err());
+    let indexed = run(
+        Diff {
+            path: path.clone(),
+            staged: true,
+        },
+        &partial.revision,
+    )?;
+    ensure!(
+        indexed
+            .diff
+            .as_ref()
+            .is_some_and(|text| text.contains("fn run") && !text.contains("premier bloc"))
+    );
+    let first = indexed
+        .review
+        .context("Missing staged preview")?
+        .blocks
+        .into_iter()
+        .next()
+        .context("Missing staged block")?;
+    let undone = run(
+        Hunk {
+            path: path.clone(),
+            staged: true,
+            token: first.token,
+        },
+        &indexed.revision,
+    )?;
+    ensure!(!undone.files.iter().any(|file| file.staged));
+    ensure!(
+        matches!(perform(project,&path,&Operation::Read,pin)?,Reply::Document(work,..) if work == text)
+    );
+    eprintln!(
+        "ZED_IOS_GIT_BLOCKS_OK {}",
+        if matches!(project, Project::Server(_)) {
+            "SSH"
+        } else {
+            "local"
+        }
+    );
     ensure!(run(Init, "").is_err());
     ensure!(perform(project, ".git/config", &Operation::Read, None).is_err());
     Ok(())
@@ -62,7 +157,10 @@ fn round_trip(project: &Project, pin: Option<String>) -> Result<()> {
     let directory = format!("test-{}", uuid::Uuid::new_v4());
     run(&directory, Operation::NewFolder)?;
     let path = join(&directory, "été.rs");
-    let source = "// édition depuis iOS 🦀\nfn main() {}\n".to_string();
+    let source = format!(
+        "// édition depuis iOS 🦀\n{}fn main() {{}}\n",
+        "// code\n".repeat(12)
+    );
     let Reply::Created(parent) = run(&path, Operation::NewFile)? else {
         anyhow::bail!("missing file creation")
     };
@@ -176,7 +274,7 @@ pub(super) fn check(
         ensure!(tab.contents(true, cx)? == "original");
         let project = Project::local(name.clone());
         round_trip(&project, None)?;
-        check_git(&project)?;
+        check_git(&project, None)?;
         eprintln!("ZED_IOS_GIT_LOCAL_OK");
         Ok(())
     })?;
@@ -211,8 +309,8 @@ pub(super) fn check(
                 == "Clé du serveur modifiée. Connexion refusée. Réessayez.",
             "Unexpected pairing failure: {error:#}"
         );
-        round_trip(&paired, Some(pair.pin))?;
-        check_git(&paired)?;
+        round_trip(&paired, Some(pair.pin.clone()))?;
+        check_git(&paired, Some(pair.pin))?;
         eprintln!("ZED_IOS_GIT_MAC_OK");
         eprintln!("ZED_IOS_SSH_OK");
     }

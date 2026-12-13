@@ -158,6 +158,18 @@ pub(super) fn finish(repo: &Repository, report: &Report, message: &str) -> Resul
                 "Opération composée à terminer sur ordinateur"
             );
         }
+        // Git's ort strategy records the pre-resolution tree. Some versions
+        // of libgit2 leave this pseudoref behind after cleanup_state.
+        let auto_merge = match repo.find_reference("AUTO_MERGE") {
+            Ok(reference) => {
+                let tree = reference.target().context("AUTO_MERGE indirect")?;
+                repo.find_tree(tree)
+                    .context("Arbre AUTO_MERGE introuvable")?;
+                Some(reference)
+            }
+            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let first = repo.find_commit(report.head.context("Branche sans commit")?)?;
         let second = repo.find_commit(git2::Oid::from_str(other)?)?;
         ensure!(first.id() != second.id(), "Parents identiques");
@@ -177,6 +189,14 @@ pub(super) fn finish(repo: &Repository, report: &Report, message: &str) -> Resul
         )?;
         repo.cleanup_state()
             .context("Commit créé. Terminez le nettoyage Git sur ordinateur.")?;
+        // Delete through the captured direct reference so a concurrent
+        // replacement cannot be removed as part of this merge.
+        if let Some(mut reference) = auto_merge
+            && let Err(error) = reference.delete()
+            && error.code() != git2::ErrorCode::NotFound
+        {
+            return Err(error).context("Commit créé. Vérifiez AUTO_MERGE sur ordinateur.");
+        }
         Ok(())
     })();
     drop(guard);

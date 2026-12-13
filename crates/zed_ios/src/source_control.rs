@@ -4,12 +4,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
+#[path = "git_history.rs"]
+pub mod history;
 #[path = "git_hunks.rs"]
 mod hunks;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Status,
+    History(history::Query),
     Init,
     Diff {
         path: String,
@@ -39,6 +42,10 @@ pub struct Report {
     pub revision: String,
     pub files: Vec<Change>,
     pub history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<history::Page>,
+    #[serde(skip)]
+    head: Option<git2::Oid>,
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<hunks::Review>,
@@ -167,6 +174,7 @@ fn snapshot(repo: &Repository) -> Result<Report> {
     let mut hash = Sha256::new();
     hash.update(report.branch.as_bytes());
     if let Some(commit) = head {
+        report.head = Some(commit.id());
         hash.update(commit.id().as_bytes());
         let mut walk = repo.revwalk()?;
         walk.push(commit.id())?;
@@ -304,6 +312,10 @@ fn file_diff<'repo>(
 
 fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
     let diff = file_diff(repo, path, staged)?;
+    render_patch(&diff)
+}
+
+fn render_patch(diff: &git2::Diff<'_>) -> Result<String> {
     let mut output = String::new();
     let mut lines = 0;
     diff.print(git2::DiffFormat::Patch, |_, _, line| {
@@ -348,6 +360,16 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     };
     let mut current = snapshot(&repo)?;
     if matches!(request.command, Status | Init) {
+        return Ok(current);
+    }
+    if let History(query) = request.command {
+        ensure!(
+            request.revision == current.revision
+                || (request.revision.is_empty() && query.page == 0 && query.selected.is_none()),
+            "Le dépôt a changé. Actualisez Git."
+        );
+        let head = current.head.context("Aucun commit dans ce dépôt")?;
+        current.log = Some(history::browse(&repo, head, query)?);
         return Ok(current);
     }
     ensure!(
@@ -496,6 +518,196 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn history_exact_paths_and_unpublished_changes() -> Result<()> {
+        use history::Query;
+        let p = Project::new()?;
+        let initial = p.run(Init, &Report::default())?;
+        let name = "[a]é.rs";
+        let target = p.0.join(name);
+        fs::write(&target, "avant\n")?;
+        let first = p.run(
+            Commit("Racine".into()),
+            &p.run(Stage(name.into()), &p.run(Status, &initial)?)?,
+        )?;
+        fs::write(p.0.join("aé.rs"), "autre\n")?;
+        let unrelated = p.run(
+            Commit("Autre".into()),
+            &p.run(Stage("aé.rs".into()), &p.run(Status, &first)?)?,
+        )?;
+        fs::remove_file(&target)?;
+        let deleted = p.run(
+            Commit("Suppression\n\nCorps du commit".into()),
+            &p.run(Stage(name.into()), &p.run(Status, &unrelated)?)?,
+        )?;
+        fs::write(&target, "index\n")?;
+        p.run(Stage(name.into()), &p.run(Status, &deleted)?)?;
+        fs::write(&target, "brouillon\n")?;
+        let now = p.run(Status, &deleted)?;
+        let index = fs::read(p.0.join(".git/index"))?;
+        let q = Query {
+            path: Some(name.into()),
+            ..Default::default()
+        };
+        let log = p.run(History(q.clone()), &now)?.log.unwrap();
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries[0].subject, "Suppression");
+        assert!(p.run(History(q.clone()), &first).is_err());
+        for (i, needle) in [(0, "-avant"), (1, "+avant")] {
+            let read = Query {
+                selected: Some(log.entries[i].id.clone()),
+                file: q.path.clone(),
+                ..q.clone()
+            };
+            let detail = p
+                .run(History(read.clone()), &now)?
+                .log
+                .unwrap()
+                .detail
+                .unwrap();
+            assert!(detail.patch.unwrap().contains(needle));
+            if i == 0 {
+                assert!(detail.message.contains("Corps du commit"));
+            }
+            assert!(
+                p.run(
+                    History(Query {
+                        file: Some("aé.rs".into()),
+                        ..read
+                    }),
+                    &now
+                )
+                .is_err()
+            );
+        }
+        for bad in ["../a", "a//b", ".Git/config", "/etc", "a\0b"] {
+            assert!(
+                p.run(
+                    History(Query {
+                        path: Some(bad.into()),
+                        ..Default::default()
+                    }),
+                    &now
+                )
+                .is_err()
+            );
+        }
+        let hidden = unrelated.head.unwrap().to_string();
+        assert!(
+            p.run(
+                History(Query {
+                    selected: Some(hidden),
+                    ..q
+                }),
+                &now
+            )
+            .is_err()
+        );
+        assert_eq!(index, fs::read(p.0.join(".git/index"))?);
+        assert_eq!(fs::read_to_string(target)?, "brouillon\n");
+        Ok(())
+    }
+
+    #[test]
+    fn history_pages_and_merge_parents() -> Result<()> {
+        use history::Query;
+        let p = Project::new()?;
+        p.run(Init, &Report::default())?;
+        let repo = Repository::open(&p.0)?;
+        let sig = signature(&repo)?;
+        let make_tree = |text: &str| -> Result<_> {
+            let mut builder = repo.treebuilder(None)?;
+            builder.insert("x", repo.blob(text.as_bytes())?, 0o100644)?;
+            Ok(repo.find_tree(builder.write()?)?)
+        };
+        let empty = make_tree("base\n")?;
+        let mut id = repo.commit(Some("HEAD"), &sig, &sig, "base", &empty, &[])?;
+        for n in 0..24 {
+            id = repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &format!("commit {n}"),
+                &empty,
+                &[&repo.find_commit(id)?],
+            )?;
+        }
+        let other = repo.commit(
+            None,
+            &sig,
+            &sig,
+            "branche",
+            &make_tree("second\n")?,
+            &[&repo.find_commit(id)?],
+        )?;
+        let merged = repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "fusion",
+            &make_tree("final\n")?,
+            &[&repo.find_commit(id)?, &repo.find_commit(other)?],
+        )?;
+        let hidden = repo.commit(None, &sig, &sig, "isolé", &empty, &[])?;
+        let status = p.run(Status, &Report::default())?;
+        let log = |query| p.run(History(query), &status).map(|r| r.log.unwrap());
+        let first = log(Query::default())?;
+        let next = log(Query {
+            page: 1,
+            ..Default::default()
+        })?;
+        assert!(first.more && !next.more);
+        assert_eq!(first.entries.len() + next.entries.len(), 27);
+        assert_eq!(first.entries[0].parents.len(), 2);
+        let merge = first.entries[0].graph.as_ref().unwrap();
+        assert_eq!(merge.outgoing, vec![0, 1]);
+        assert!(!merge.incoming);
+        assert!(next.entries[0].graph.as_ref().unwrap().incoming);
+        assert!(
+            next.entries
+                .last()
+                .unwrap()
+                .graph
+                .as_ref()
+                .unwrap()
+                .outgoing
+                .is_empty()
+        );
+        for (parent, before) in [(0, "-base"), (1, "-second")] {
+            let item = log(Query {
+                parent,
+                selected: Some(merged.to_string()),
+                file: Some("x".into()),
+                ..Default::default()
+            })?;
+            let patch = item.detail.unwrap().patch.unwrap();
+            assert!(patch.contains(before) && patch.contains("+final"));
+        }
+        assert!(
+            log(Query {
+                selected: Some(hidden.to_string()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            log(Query {
+                page: usize::MAX,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            log(Query {
+                parent: 2,
+                selected: Some(merged.to_string()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn exact_path_and_stale_index() -> Result<()> {
         let project = Project::new()?;

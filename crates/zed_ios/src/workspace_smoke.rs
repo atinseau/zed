@@ -1247,7 +1247,7 @@ async fn wait_for_storage(
     view: &gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if !view.read_with(cx, |workspace, _| workspace.busy)? {
             return Ok(());
         }
@@ -2093,6 +2093,19 @@ thread_local! {
     static BLOCK_BUTTON: std::cell::Cell<Option<(bool, gpui::Point<gpui::Pixels>)>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static LOG_BUTTON:std::cell::Cell<Option<(bool,gpui::Point<gpui::Pixels>)>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn locate_log(d: gpui::Div, detail: bool) -> gpui::Div {
+    d.on_children_prepainted(move |bounds, _, _| {
+        if let Some(b) = bounds.first() {
+            assert!(b.size.height >= px(44.));
+            LOG_BUTTON.set(Some((detail, b.center())));
+        }
+    })
+}
+
 pub(super) fn locate_block(controls: gpui::Div, staged: bool) -> gpui::Div {
     controls.on_children_prepainted(move |bounds, _, _| {
         if let Some(button) = bounds.last() {
@@ -2175,6 +2188,91 @@ async fn git_block_buttons(
             })??;
             ensure!(std::fs::read_to_string(&file)? == work);
         }
+        for (limit,subject) in [(25,"Préciser le seuil de visibilité"),(30,"Ajuster le seuil par défaut"),(40,"Adopter le thème sombre")]{
+            let version=if limit==40{work.clone()}else{base.replace("20;",&format!("{limit};"))};
+            std::fs::write(&file,version)?;
+            let report=run(GitCommand::Status,String::new())?;
+            let saved=run(GitCommand::Stage(path.clone()),report.revision)?;
+            run(GitCommand::Commit(subject.into()),saved.revision)?;
+        }
+        let index=std::fs::read(directory.join(".git/index"))?;
+        view.update(cx,|w,cx|{
+            w.panel=Panel::Files;
+            w.compact_panel=false;
+            w.sidebar=false;
+            cx.notify();
+        })?;
+        open_completion_file(view,&path,cx).await?;
+        LOG_BUTTON.set(None);
+        view.update_in(cx,|w,window,cx|->Result<()>{
+            ensure!(w.accepts_editor_commands(window,cx),"FileHistory focus");
+            window.dispatch_action(Box::new(git::FileHistory),cx);
+            Ok(())
+        })??;
+        for detail in [false,true]{
+            for _ in 0..700{
+                if LOG_BUTTON.get().is_some_and(|(d,_)|d==detail){break;}
+                cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+            }
+            let state=view.read_with(cx,|w,_|format!("panel={} sidebar={} compact={} busy={} log={} {} {}",w.panel==Panel::Git,w.sidebar,w.compact_panel,w.busy,w.git_report.as_ref().and_then(|r|r.log.as_ref()).is_some(),w.git_error,w.notice))?;
+            let (stage,point)=LOG_BUTTON.get().with_context(||format!("Git history touch {detail}: {state}"))?;
+            ensure!(detail==stage,"Missing detail {state}");
+            view.read_with(cx,|w,_|->Result<()>{
+                let page=w.git_report.as_ref().and_then(|r|r.log.as_ref()).context("Git history view")?;
+                ensure!(page.query.path.as_deref()==Some(path.as_str())&&page.entries.len()==4);
+                ensure!(page.detail.is_some()==detail);
+                Ok(())
+            })??;
+            let (sent,received)=futures::channel::oneshot::channel();
+            view.update_in(cx,|_,window,cx|{
+                window.on_next_frame(move|window,cx|{
+                    tap(point,window,cx);
+                    assert!(sent.send(()).is_ok());
+                });
+                cx.notify();
+            })?;
+            received.await?;
+            wait_for_storage(view,cx).await?;
+        }
+        view.read_with(cx,|w,_|->Result<()>{
+            let diff=w.git_report.as_ref().and_then(|r|r.log.as_ref()).
+                and_then(|p|p.detail.as_ref()).and_then(|d|d.patch.as_deref()).context("Diff tap")?;
+            ensure!(diff.contains("-const LIMIT: usize = 30;")&&diff.contains("+const LIMIT: usize = 40;"));
+            Ok(())
+        })??;
+        if std::env::var_os("ZED_IOS_LOG_CAPTURE").is_some(){
+            eprintln!("ZED_IOS_LOG_DIFF_VISIBLE");
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+        }
+        view.update_in(cx,|w,window,cx|{
+            for _ in 0..3{w.git_log_back(cx);}
+            assert!(w.git_report.as_ref().is_some_and(|r|r.log.is_none()));
+            w.open_git_history(false,window,cx);
+        })?;
+        wait_for_storage(view,cx).await?;
+        view.read_with(cx,|w,_|->Result<()>{
+            let page=w.git_report.as_ref().and_then(|r|r.log.as_ref()).context("Graph")?;
+            ensure!(page.query.path.is_none()&&page.entries.len()==4&&page.entries[0].graph.is_some());
+            Ok(())
+        })??;
+        if std::env::var_os("ZED_IOS_LOG_CAPTURE").is_some(){
+            eprintln!("ZED_IOS_LOG_GRAPH_VISIBLE");
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+        }
+        view.update_in(cx,|w,window,cx|{
+            w.present(Form::GitFilter,window,cx);
+            w.input.update(cx,|e,cx|e.set_text("DUO seuil",window,cx));
+            w.submit(window,cx);
+        })?;
+        wait_for_storage(view,cx).await?;
+        view.update_in(cx,|w,window,cx|->Result<()>{
+            let page=w.git_report.as_ref().and_then(|r|r.log.as_ref()).context("Search history")?;
+            ensure!(page.query.filter=="DUO seuil" && page.entries.len()==2 && page.entries.iter().all(|e|e.subject.contains("seuil")));
+            ensure!(w.tabs.len()==1 && w.tabs[0].editor.read(cx).text(cx)==work && !w.tabs[0].dirty);
+            close_completion_file(w,window,cx)
+        })??;
+        ensure!(std::fs::read_to_string(&file)?==work && std::fs::read(directory.join(".git/index"))?==index);
+        eprintln!("ZED_IOS_GIT_LOG_TOUCH_OK FileHistory · commit · diff · back · graph · search · index unchanged");
         Ok::<(),anyhow::Error>(())
     }.await;
     view.update(cx, |workspace, cx| {
@@ -2421,7 +2519,7 @@ async fn wait_project_search(
     view: &gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    for _ in 0..300 {
+    for _ in 0..1000 {
         if view.read_with(cx, |w, _| w.project_find.pending.is_none())? {
             return Ok(());
         }

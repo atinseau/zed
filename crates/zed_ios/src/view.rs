@@ -155,6 +155,7 @@ impl Workspace {
         if let Some(form) = &self.form {
             return match form {
                 Form::Commit => "Commit Git".into(),
+                Form::GitFilter => "Chercher un commit".into(),
                 Form::Branch => "Nouvelle branche".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
@@ -331,6 +332,7 @@ impl Workspace {
                         name,
                         "copy-as"
                             | "save-all"
+                            | "git-history"
                             | "snippets"
                             | "check"
                             | "go-line"
@@ -368,6 +370,9 @@ impl Workspace {
                     PanelAction::Navigate(Panel::Search),
                 );
                 push("Git", PanelAction::Navigate(Panel::Git));
+                if self.git_supported() {
+                    push("Historique du dépôt", PanelAction::File("git-log"));
+                }
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Extensions", PanelAction::Navigate(Panel::Extensions));
@@ -1177,6 +1182,9 @@ impl Workspace {
         {
             commands.push(("word-completion", "code", "Mots du fichier"));
         }
+        if self.git_supported() {
+            commands.push(("git-history", "git_graph", "Historique du fichier"));
+        }
         commands.push(("snippets", "code", "Extraits de code…"));
         if self.history.available(true) {
             commands.push(("back", "arrow_left", "Position précédente"));
@@ -1212,6 +1220,8 @@ impl Workspace {
         }
         match command {
             "save" | "save-plain" => self.save(window, cx),
+            "git-history" => self.open_git_history(true, window, cx),
+            "git-log" => self.open_git_history(false, window, cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
             "save-all" => self.save_all(window, cx),
@@ -1530,6 +1540,7 @@ impl Workspace {
                 "Envoyer"
             }
             Form::GoToLine => "Aller",
+            Form::GitFilter => "Chercher",
             Form::Commit => "Commit",
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
@@ -1970,6 +1981,67 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .when(self.git_supported(), |d| {
+                d.capture_action(cx.listener(|w, _: &git::FileHistory, window, cx| {
+                    if w.accepts_editor_commands(window, cx) {
+                        cx.stop_propagation();
+                        w.open_git_history(true, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(
+                    |w, _: &tools_view::git_log_view::Open, window, cx| {
+                        if w.accepts_editor_commands(window, cx) {
+                            cx.stop_propagation();
+                            w.open_git_history(false, window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+            })
+            .when(
+                self.panel == Panel::Git
+                    && self.form.is_none()
+                    && (if wide {
+                        self.sidebar
+                    } else {
+                        self.compact_panel
+                    })
+                    && self
+                        .git_report
+                        .as_ref()
+                        .is_some_and(|r| r.log.as_ref().is_some_and(|p| p.detail.is_none())),
+                |d| {
+                    d.capture_action(cx.listener(
+                        |w, _: &tools_view::git_log_view::FocusSearch, window, cx| {
+                            cx.stop_propagation();
+                            w.present(Form::GitFilter, window, cx);
+                        },
+                    ))
+                },
+            )
+            .when(
+                self.panel == Panel::Git
+                    && (if wide {
+                        self.sidebar
+                    } else {
+                        self.compact_panel
+                    })
+                    && self
+                        .git_report
+                        .as_ref()
+                        .is_some_and(|r| r.log.as_ref().is_some_and(|p| p.detail.is_some())),
+                |d| {
+                    d.capture_action(cx.listener(
+                        |w, _: &tools_view::git_log_view::CopyCommitSha, _, cx| {
+                            cx.stop_propagation();
+                            w.copy_git_sha(cx);
+                        },
+                    ))
+                },
+            )
             .capture_action(
                 cx.listener(|w, _: &snippets::ConfigureSnippets, window, cx| {
                     if w.accepts_editor_commands(window, cx) {
@@ -2278,6 +2350,8 @@ impl PanelAction {
             Self::File("forward") => "pane::GoForward".into(),
             Self::File("outline") => "outline::Toggle".into(),
             Self::File("project-symbols") => "project_symbols::Toggle".into(),
+            Self::File("git-log") => "git_graph::Open".into(),
+            Self::File("git-history") => "git::FileHistory".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),
             Self::File("word-completion") => "editor::ShowWordCompletions".into(),
             Self::File("go-line") => "go_to_line::Toggle".into(),

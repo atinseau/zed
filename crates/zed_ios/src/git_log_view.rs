@@ -1,0 +1,456 @@
+use super::*;
+use gpui::{PathBuilder, canvas, point};
+use source_control::history::{GraphRow, Page, Query};
+
+actions!(git_graph, [Open, CopyCommitSha, FocusSearch]);
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn lines(row: &GraphRow, cols: usize) -> gpui::Div {
+    let (lane, incoming, through, outgoing) = (
+        row.lane,
+        row.incoming,
+        row.through.clone(),
+        row.outgoing.clone(),
+    );
+    let tint = |i: usize| [BLUE, GREEN, ORANGE, 0xc9a4ff, 0xe68c9e, 0x71d2ce][i % 6];
+    div()
+        .relative()
+        .flex_none()
+        .w(px(10. + cols as f32 * 10.))
+        .h(px(64.))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let pos = |n: usize, y: f32| {
+                        point(
+                            bounds.left() + px(10. + n as f32 * 10.),
+                            bounds.top() + px(y),
+                        )
+                    };
+                    let mut draw = |a, from, b, to| {
+                        let mut line = PathBuilder::stroke(px(1.6));
+                        line.move_to(pos(a, from));
+                        line.line_to(pos(b, to));
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, rgb(tint(b)));
+                        }
+                    };
+                    for i in through {
+                        draw(i, 0., i, 64.);
+                    }
+                    if incoming {
+                        draw(lane, 0., lane, 32.);
+                    }
+                    for i in outgoing {
+                        draw(lane, 32., i, 64.);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(28.))
+                .left(px(6. + 10. * lane as f32))
+                .size(px(8.))
+                .rounded_full()
+                .bg(rgb(tint(lane))),
+        )
+}
+
+fn pages(query: &Query, more: bool, cx: &Cx) -> gpui::Div {
+    let files = query.selected.is_some();
+    let n = if files { query.part } else { query.page };
+    let mut bar = row().px_1();
+    if n > 0 {
+        let mut prev = query.clone();
+        if files {
+            prev.part -= 1;
+        } else {
+            prev.page -= 1;
+        }
+        bar = bar.child(
+            button(cx, "git-newer", "arrow_left", "", BLUE, move |w, _, cx| {
+                w.run_git(GitCommand::History(prev.clone()), cx)
+            })
+            .size(px(44.)),
+        );
+    }
+    bar = bar.child(
+        label(format!("Page {}", n + 1))
+            .text_center()
+            .text_color(rgb(MUTED))
+            .text_size(px(12.)),
+    );
+    if more {
+        let mut next = query.clone();
+        if files {
+            next.part += 1;
+        } else {
+            next.page += 1;
+        }
+        bar = bar.child(
+            button(cx, "git-older", "arrow_right", "", BLUE, move |w, _, cx| {
+                w.run_git(GitCommand::History(next.clone()), cx)
+            })
+            .size(px(44.)),
+        );
+    }
+    bar
+}
+
+impl Workspace {
+    pub(in crate::ios) fn git_supported(&self) -> bool {
+        match &self.project {
+            Some(Project::Local(_)) => true,
+            Some(Project::Server(remote)) => remote.is_paired(),
+            None => false,
+        }
+    }
+
+    pub(in crate::ios) fn open_git_history(
+        &mut self,
+        file: bool,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.busy || !self.git_supported() {
+            return;
+        }
+        let path = if file {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            Some(tab.path.clone())
+        } else {
+            None
+        };
+        self.menu_open = false;
+        self.file_menu_open = false;
+        self.panel = Panel::Git;
+        if self.wide_layout(window) {
+            self.sidebar = true;
+        } else {
+            self.compact_panel = true;
+        }
+        self.focus(window, cx);
+        window.dismiss_virtual_keyboard();
+        self.git_report = None;
+        self.run_git(
+            GitCommand::History(Query {
+                path,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    pub(in crate::ios) fn copy_git_sha(&mut self, cx: &mut Cx) {
+        let Some(id) = self
+            .git_report
+            .as_ref()
+            .and_then(|r| r.log.as_ref())
+            .and_then(|log| log.query.selected.clone())
+        else {
+            cx.propagate();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(id));
+        self.message("Identifiant du commit copié", false, cx);
+    }
+
+    pub(in crate::ios) fn git_log_back(&mut self, cx: &mut Cx) {
+        if self.busy {
+            return;
+        }
+        let Some(report) = &mut self.git_report else {
+            return;
+        };
+        let Some(page) = &mut report.log else { return };
+        if let Some(detail) = &mut page.detail {
+            if detail.patch.take().is_some() {
+                page.query.file = None;
+            } else {
+                page.detail = None;
+                page.query = Query {
+                    path: page.query.path.clone(),
+                    page: page.query.page,
+                    filter: page.query.filter.clone(),
+                    ..Default::default()
+                };
+            }
+        } else {
+            report.log = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn git_log(
+        &self,
+        panel: gpui::Div,
+        header: gpui::Div,
+        page: &Page,
+        cx: &Cx,
+    ) -> gpui::Div {
+        let q = &page.query;
+        let title = if q.file.is_some() {
+            "Diff du commit"
+        } else if q.selected.is_some() {
+            "Commit"
+        } else if q.path.is_some() {
+            "Historique du fichier"
+        } else {
+            "Historique Git"
+        };
+        let mut panel = panel.child(
+            header
+                .pl_1()
+                .child(
+                    button(cx, "log-back", "arrow_left", "", BLUE, |w, _, cx| {
+                        w.git_log_back(cx)
+                    })
+                    .size(px(44.)),
+                )
+                .child(label(title))
+                .when(q.selected.is_none(), |h| {
+                    h.child(
+                        button(
+                            cx,
+                            "log-search",
+                            "magnifying_glass",
+                            "",
+                            BLUE,
+                            |w, window, cx| w.present(Form::GitFilter, window, cx),
+                        )
+                        .size(px(44.)),
+                    )
+                })
+                .when(q.selected.is_some(), |h| {
+                    h.child(
+                        button(cx, "log-copy", "copy", "SHA", BLUE, |w, _, cx| {
+                            w.copy_git_sha(cx)
+                        })
+                        .h(px(44.)),
+                    )
+                }),
+        );
+        if let Some(detail) = &page.detail {
+            let Some(item) = page
+                .entries
+                .iter()
+                .find(|e| Some(&e.id) == q.selected.as_ref())
+            else {
+                return panel;
+            };
+            if let Some(diff) = &detail.patch {
+                return panel
+                    .child(note(
+                        format!(
+                            "{} · {}",
+                            short(&item.id),
+                            q.file.as_deref().unwrap_or_default()
+                        ),
+                        BLUE,
+                    ))
+                    .child(
+                        div()
+                            .id("log-patch")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(changes(diff)),
+                    );
+            }
+            let mut list = div()
+                .id(("log-detail", q.part))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(note(format!("{} · {}", short(&item.id), item.author), BLUE))
+                .child(note(detail.message.clone(), TEXT));
+            if item.parents.len() > 1 {
+                list = list.child(note("Comparer avec", MUTED));
+                for (i, id) in item.parents.iter().enumerate() {
+                    let next = Query {
+                        parent: i,
+                        part: 0,
+                        ..q.clone()
+                    };
+                    list = list.child(
+                        row()
+                            .id(("log-parent", i))
+                            .px_3()
+                            .gap_1()
+                            .h(px(44.))
+                            .child(icon(
+                                if q.parent == i { "check" } else { "git_commit" },
+                                BLUE,
+                            ))
+                            .child(label(format!("Parent {} · {}", i + 1, short(id))))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                w.run_git(GitCommand::History(next.clone()), cx)
+                            })),
+                    );
+                }
+            } else {
+                list = list.child(note(
+                    item.parents.first().map_or_else(
+                        || "Commit initial".to_owned(),
+                        |id| format!("Parent · {}", short(id)),
+                    ),
+                    MUTED,
+                ));
+            }
+            list = list.child(note(format!("Fichiers modifiés · {}", detail.total), BLUE));
+            for (i, file) in detail.files.iter().enumerate() {
+                let next = Query {
+                    file: Some(file.path.clone()),
+                    ..q.clone()
+                };
+                let selected = q.path.as_ref() == Some(&file.path);
+                let control = row()
+                    .id(("log-delta", i))
+                    .gap_2()
+                    .px_3()
+                    .min_h(px(48.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .when(selected, |d| d.bg(rgb(SELECT)))
+                    .child(
+                        div()
+                            .text_color(rgb(match file.kind.as_str() {
+                                "A" => GREEN,
+                                "D" => 0xffb3ae,
+                                _ => ORANGE,
+                            }))
+                            .child(file.kind.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_size(px(12.))
+                            .child(file.path.clone()),
+                    )
+                    .child(icon("chevron_right", MUTED))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.run_git(GitCommand::History(next.clone()), cx)
+                    }));
+                let wrapper = div().child(control);
+                #[cfg(target_env = "sim")]
+                let wrapper = if self.touch_test && i == 0 {
+                    workspace_smoke::locate_log(wrapper, true)
+                } else {
+                    wrapper
+                };
+                list = list.child(wrapper);
+            }
+            if q.part > 0 || detail.more {
+                panel = panel.child(pages(q, detail.more, cx));
+            }
+            return panel.child(list);
+        }
+        let branch = self
+            .git_report
+            .as_ref()
+            .map(|r| r.branch.as_str())
+            .unwrap_or_default();
+        panel = panel.child(note(q.path.as_deref().unwrap_or(branch).to_owned(), BLUE));
+        if !q.filter.is_empty() {
+            let query = Query {
+                path: q.path.clone(),
+                ..Default::default()
+            };
+            panel = panel.child(
+                row().pl_3().child(label(q.filter.clone())).child(
+                    button(cx, "log-clear", "", "Effacer", BLUE, move |w, _, cx| {
+                        w.run_git(GitCommand::History(query.clone()), cx)
+                    })
+                    .h(px(44.)),
+                ),
+            );
+        }
+        let mut list = div()
+            .id(("log-page", q.page))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        if page.entries.is_empty() {
+            list = list.child(note("Aucun commit correspondant.", MUTED));
+        }
+        let cols = page
+            .entries
+            .iter()
+            .filter_map(|e| e.graph.as_ref())
+            .flat_map(|g| g.outgoing.iter().chain(&g.through).chain([&g.lane]))
+            .max()
+            .map_or(0, |n| n + 1);
+        for (i, e) in page.entries.iter().enumerate() {
+            let next = Query {
+                selected: Some(e.id.clone()),
+                ..q.clone()
+            };
+            let date = chrono::DateTime::from_timestamp(e.timestamp, 0)
+                .map(|t| t.format("%d/%m/%y").to_string())
+                .unwrap_or_default();
+            let meta = row()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .child(div().text_color(rgb(BLUE)).child(short(&e.id)))
+                .child(label(e.author.clone()))
+                .child(date);
+            let mut entry = row()
+                .id(("log-entry", i))
+                .h(px(64.))
+                .pr_2()
+                .hover(|d| d.bg(rgb(SELECT)));
+            if let Some(graph) = &e.graph {
+                entry = entry.child(lines(graph, cols));
+            } else {
+                entry = entry.pl_2();
+            }
+            let control =
+                entry
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().text_size(px(13.)).child(e.subject.clone()))
+                            .child(meta),
+                    )
+                    .child(icon("chevron_right", MUTED))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.run_git(GitCommand::History(next.clone()), cx)
+                    }));
+            let wrapper = div().child(control);
+            #[cfg(target_env = "sim")]
+            let wrapper = if self.touch_test && i == 0 {
+                workspace_smoke::locate_log(wrapper, false)
+            } else {
+                wrapper
+            };
+            list = list.child(wrapper);
+        }
+        if page.limited {
+            list = list.child(note(
+                "Historique limité aux 4 096 premiers commits parcourus.",
+                ORANGE,
+            ));
+        }
+        panel = panel.child(list);
+        if q.page > 0 || page.more {
+            panel = panel.child(pages(q, page.more, cx));
+        }
+        panel
+    }
+}

@@ -120,6 +120,49 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
             .as_ref()
             .is_some_and(|text| text.contains("fn run") && !text.contains("premier bloc"))
     );
+    let query = source_control::history::Query {
+        path: Some(path.clone()),
+        ..Default::default()
+    };
+    let log = run(History(query.clone()), &indexed.revision)?
+        .log
+        .context("Log absent")?;
+    ensure!(log.entries.len() == 1 && log.entries[0].subject == "Premier commit");
+    let selection = source_control::history::Query {
+        selected: Some(log.entries[0].id.clone()),
+        file: Some(path.clone()),
+        ..query
+    };
+    let history = run(History(selection.clone()), &indexed.revision)?;
+    let detail = history.log.context("Log")?.detail.context("Commit")?;
+    let patch = detail.patch.context("Patch")?;
+    ensure!(detail.files.len() == 1 && detail.files[0].path == path);
+    ensure!(
+        patch.contains("édition depuis iOS")
+            && patch.contains("fn main")
+            && !patch.contains("fn run")
+            && !patch.contains("premier bloc")
+    );
+    ensure!(run(History(selection.clone()), &preview.revision).is_err());
+    ensure!(
+        run(
+            History(source_control::history::Query {
+                selected: Some("0".repeat(40)),
+                ..selection
+            }),
+            &indexed.revision
+        )
+        .is_err()
+    );
+    ensure!(run(Status, "")?.revision == indexed.revision);
+    eprintln!(
+        "ZED_IOS_GIT_HISTORY_OK {} · UTF-8 · initial · stale · unknown · staged unchanged",
+        if matches!(project, Project::Server(_)) {
+            "SSH"
+        } else {
+            "local"
+        }
+    );
     let first = indexed
         .review
         .context("Missing staged preview")?

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "git_log_view.rs"]
+pub(super) mod git_log_view;
 
 fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div()
@@ -36,6 +38,13 @@ fn changes(diff: &str) -> gpui::Div {
 
 impl Workspace {
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if let Some(page) = self
+            .git_report
+            .as_ref()
+            .and_then(|report| report.log.as_ref())
+        {
+            return self.git_log(panel, header, page, cx);
+        }
         let header = if let Some(report) = self
             .git_report
             .as_ref()
@@ -192,6 +201,37 @@ impl Workspace {
                     ))
                 }),
         );
+        if !report.history.is_empty() {
+            list = list.child(
+                row()
+                    .pl_1()
+                    .gap_1()
+                    .child(
+                        button(
+                            cx,
+                            "log-project",
+                            "git_graph",
+                            "Historique",
+                            BLUE,
+                            |w, window, cx| w.open_git_history(false, window, cx),
+                        )
+                        .h(px(44.)),
+                    )
+                    .when(self.tabs.get(self.active).is_some(), |r| {
+                        r.child(
+                            button(
+                                cx,
+                                "log-current",
+                                "",
+                                "Ce fichier",
+                                BLUE,
+                                |w, window, cx| w.open_git_history(true, window, cx),
+                            )
+                            .h(px(44.)),
+                        )
+                    }),
+            );
+        }
         if self.tabs.iter().any(|tab| tab.dirty) {
             list = list.child(note("Git affiche les versions enregistrées.", ORANGE));
         }
@@ -294,12 +334,7 @@ impl Workspace {
                 .child(note("Branches locales", BLUE))
                 .child(note(report.branches.join(" · "), TEXT));
         }
-        if !report.history.is_empty() {
-            list = list.child(note("Historique", BLUE));
-            for message in &report.history {
-                list = list.child(note(message.clone(), TEXT));
-            }
-        }
+
         panel.child(list)
     }
 

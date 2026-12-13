@@ -175,6 +175,7 @@ enum Form {
     ProjectFind(workspace::DeploySearch),
     ProjectReplace,
     ProjectFilter,
+    GitFilter,
     Commit,
     Branch,
     Prompt(bool),
@@ -477,12 +478,18 @@ impl Workspace {
                     .unwrap_or(&self.project_find.query.text),
             ),
             Form::ProjectFilter => Some(self.project_find.query.filters.as_str()),
+            Form::GitFilter => self
+                .git_report
+                .as_ref()
+                .and_then(|r| r.log.as_ref())
+                .map(|page| page.query.filter.as_str()),
             Form::Provider => Some(self.settings.endpoint()),
             Form::Model => Some(self.settings.model()),
             _ => None,
         }
         .map(str::to_owned);
         let hint = match &form {
+            Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
             Form::Branch => "Nom de la nouvelle branche",
             Form::Prompt(false) => "Question sur le fichier actif",
@@ -668,6 +675,30 @@ impl Workspace {
             return Ok(());
         }
         match form {
+            Form::GitFilter => {
+                ensure!(
+                    text.len() <= 256 && !text.chars().any(char::is_control),
+                    "Filtre de 256 octets maximum"
+                );
+                let path = self
+                    .git_report
+                    .as_ref()
+                    .and_then(|r| r.log.as_ref())
+                    .context("Historique fermé")?
+                    .query
+                    .path
+                    .clone();
+                self.dismiss(window, cx);
+                window.dismiss_virtual_keyboard();
+                self.run_git(
+                    GitCommand::History(source_control::history::Query {
+                        path,
+                        filter: text,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
             Form::Branch | Form::Commit => {
                 ensure!(!text.is_empty(), "Saisissez un texte");
                 let action = if matches!(form, Form::Commit) {

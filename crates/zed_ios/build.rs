@@ -15,12 +15,15 @@ fn main() {
             .status()
             .expect("Node is required to build the HTML service");
         assert!(status.success(), "Run npm ci in crates/zed_ios/html");
+        println!("cargo:rerun-if-changed=editor_commands.m");
         cc::Build::new()
             .file("html/service.m")
+            .file("editor_commands.m")
             .flag("-fobjc-arc")
-            .compile("zed_html_service");
+            .compile("zed_ios_native");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=JavaScriptCore");
+        println!("cargo:rustc-link-lib=framework=UIKit");
     }
     if std::env::var("TARGET").is_ok_and(|target| target.ends_with("-ios-sim")) {
         let root = env!("CARGO_MANIFEST_DIR");

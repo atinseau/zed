@@ -16,6 +16,8 @@ futures.workspace = true
 flate2 = "1"
 reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots","blocking"]}
 raw-window-handle="0.6"
+block2 = "0.6.2"
+objc2 = "0.6.3"
 objc2-ui-kit = {version="0.3.2",default-features=false,features=["UIView","UILayoutGuide","UIKeyboardLayoutGuide","UITrackingLayoutGuide"]}
 assets.workspace = true
 editor.workspace = true

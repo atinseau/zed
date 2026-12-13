@@ -47,26 +47,47 @@ fn network_error(error: reqwest::Error) -> anyhow::Error {
     }
 }
 
-fn get(url: url::Url) -> Result<Vec<u8>> {
-    let response = reqwest::blocking::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(22))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .user_agent("Zed-iOS/1.0")
-        .build()
-        .map_err(network_error)?
-        .get(url)
+fn run_transfer<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(request);
+    // A cancelled DNS lookup can outlive the request.
+    runtime.shutdown_background();
+    result
+}
+
+async fn transfer(request: reqwest::RequestBuilder, timeout: Duration) -> Result<Vec<u8>> {
+    // The async request deadline covers the body, even if chunks keep arriving.
+    let mut response = request
+        .timeout(timeout)
         .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
+        .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(network_error)?;
     let mut bytes = Vec::new();
-    response
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("Téléchargement interrompu. Réessayez."))?;
-    ensure!(bytes.len() as u64 <= LIMIT, "Réponse trop volumineuse");
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        ensure!(
+            bytes.len() + chunk.len() <= LIMIT as usize,
+            "Réponse trop volumineuse"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
     Ok(bytes)
 }
+
+fn get(url: url::Url) -> Result<Vec<u8>> {
+    run_transfer(async move {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::limited(4))
+            .user_agent("Zed-iOS/1.0")
+            .build()
+            .map_err(network_error)?;
+        transfer(client.get(url), Duration::from_secs(22)).await
+    })
+}
+
 pub(super) fn supported(item: &ExtensionMetadata) -> bool {
     if item.id.as_ref() == "html" {
         return item.manifest.version.as_ref() == "0.3.2"
@@ -931,6 +952,51 @@ impl Workspace {
 }
 
 #[cfg(target_env = "sim")]
+fn check_transfer_deadline() -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut market = Market::default();
+    ensure!(market.submit_search("cat".into()).is_some());
+    ensure!(market.submit_search("html".into()).is_none());
+    run_transfer(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let request = reqwest::Client::builder().no_proxy().build()?.get(url);
+        let mut sent = 0;
+        let server = async {
+            let (mut socket, _) = listener.accept().await?;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .await?;
+            for _ in 0..100 {
+                socket.write_all(b"x").await?;
+                sent += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let response = tokio::select! {
+            result = transfer(request, Duration::from_millis(200)) => result,
+            result = server => {
+                result?;
+                anyhow::bail!("transfer exceeded deadline")
+            }
+        };
+        ensure!(sent > 1);
+        ensure!(
+            response
+                .err()
+                .is_some_and(|error| error.to_string().contains("Délai"))
+        );
+        Ok(())
+    })?;
+    let query = market.finish().context("missing queued search")?;
+    ensure!(!market.pending);
+    ensure!(market.submit_search(query).as_deref() == Some("html"));
+    Ok(())
+}
+
+#[cfg(target_env = "sim")]
 fn check_pending_search() -> Result<()> {
     for installing in [false, true] {
         let mut market = Market::default();
@@ -1053,6 +1119,7 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
     check_capacity()?;
     check_variant_limit()?;
     check_pending_search()?;
+    check_transfer_deadline()?;
     ensure!(unpack("html", vec![0]).is_err());
     ensure!(html_wasm::start(b"invalid component").is_err());
     ensure!(unpack("test", vec![0; LIMIT as usize + 1]).is_err());

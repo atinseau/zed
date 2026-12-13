@@ -816,6 +816,10 @@ pub(super) fn tap_editor(field: gpui::Div, editor: Entity<Editor>, finding: bool
                     .root::<Workspace>()
                     .flatten()
                     .expect("smoke workspace");
+                EditorCommands::for_window(window)
+                    .expect("UIKit view")
+                    .check_enabled(false)
+                    .expect("Find must disable editor shortcuts");
                 let input = workspace.read(cx).input.clone();
                 assert!(input.focus_handle(cx).is_focused(window));
                 input.update(cx, |field, cx| {
@@ -926,6 +930,126 @@ async fn background_find(
     })?
 }
 
+async fn wait_for_storage(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..200 {
+        if !view.read_with(cx, |workspace, _| workspace.busy)? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Storage did not finish")
+}
+
+async fn editor_shortcuts(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let path = directory.join("keys.txt");
+    std::fs::write(&path, "🦀 Lyon\r\n")?;
+    let commands = view
+        .update_in(cx, |workspace, window, cx| {
+            workspace.choose("keys.txt".into(), false, window, cx);
+            EditorCommands::for_window(window)
+        })?
+        .context("Missing UIKit view")?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        let tab = workspace.tabs.first().context("Missing shortcut fixture")?;
+        ensure!(tab.path == "keys.txt" && !tab.dirty);
+        let editor = tab.editor.clone();
+        let remote = Remote::parse("test@example.invalid")?;
+        for form in [
+            Form::Find,
+            Form::Trust(remote, "key".into()),
+            Form::Close(editor.clone(), tab.path.clone()),
+        ] {
+            workspace.present(form, window, cx);
+            workspace.focus(window, cx);
+            ensure!(!workspace.accepts_editor_commands(window, cx));
+            workspace.dismiss(window, cx);
+        }
+        workspace.compact_panel = true;
+        ensure!(!workspace.accepts_editor_commands(window, cx));
+        workspace.compact_panel = false;
+        window.blur(cx);
+        ensure!(!workspace.accepts_editor_commands(window, cx));
+        workspace.focus(window, cx);
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(3..7, window, cx);
+            editor.replace_text_in_range(None, "Nice", window, cx);
+            editor.finalize_last_transaction(cx);
+            editor.replace_text_in_range(None, " !", window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    // UIKit reconciles first responder eligibility after the editor paints.
+    for _ in 0..200 {
+        if commands.check_enabled(true).is_ok() && commands.responder_ready() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    commands.check_enabled(true)?;
+    ensure!(commands.responder_ready(), "Missing text responder");
+    let check = |cx: &mut gpui::AsyncWindowContext, expected: &str, dirty: bool| {
+        view.read_with(cx, |workspace, cx| -> Result<()> {
+            let tab = workspace.tabs.first().context("Lost shortcut fixture")?;
+            ensure!(
+                tab.editor.read(cx).text(cx) == expected,
+                "Expected {expected:?}"
+            );
+            ensure!(
+                tab.dirty == dirty,
+                "Expected dirty={dirty} for {expected:?}"
+            );
+            Ok(())
+        })?
+    };
+    check(cx, "🦀 Nice !\n", true)?;
+    // Send before the next paint to exercise the live guard on stale registration.
+    view.update_in(cx, |workspace, _, _| workspace.file_menu_open = true)?;
+    commands.send(Command::Undo)?;
+    check(cx, "🦀 Nice !\n", true)?;
+    view.update_in(cx, |workspace, _, _| workspace.file_menu_open = false)?;
+    for (command, expected, dirty) in [
+        (Command::Undo, "🦀 Nice\n", true),
+        (Command::Undo, "🦀 Lyon\n", false),
+        (Command::Redo, "🦀 Nice\n", true),
+        (Command::Redo, "🦀 Nice !\n", true),
+    ] {
+        commands.send(command)?;
+        check(cx, expected, dirty)?;
+    }
+    commands.send(Command::Save)?;
+    wait_for_storage(view, cx).await?;
+    ensure!(std::fs::read(&path)? == "🦀 Nice !\r\n".as_bytes());
+    check(cx, "🦀 Nice !\n", false)?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        workspace.close(0, window, cx);
+        ensure!(workspace.tabs.is_empty());
+        workspace.choose("keys.txt".into(), false, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    check(cx, "🦀 Nice !\n", false)?;
+    view.update_in(cx, |workspace, window, cx| {
+        workspace.close(0, window, cx);
+        window.dismiss_virtual_keyboard();
+    })?;
+    std::fs::remove_file(path)?;
+    eprintln!("ZED_IOS_SHORTCUTS_OK");
+    Ok(())
+}
+
 async fn save_and_close_on_disk(
     view: gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
@@ -961,14 +1085,7 @@ async fn save_and_close_on_disk(
                 }
                 Ok(())
             })??;
-            for _ in 0..200 {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(10))
-                    .await;
-                if !view.read_with(cx, |workspace, _| workspace.busy)? {
-                    break;
-                }
-            }
+            wait_for_storage(&view, cx).await?;
             ensure!(std::fs::read_to_string(&path)? == expected);
             view.read_with(cx, |workspace, cx| -> Result<()> {
                 ensure!(!workspace.busy);
@@ -982,6 +1099,7 @@ async fn save_and_close_on_disk(
                 Ok(())
             })??;
         }
+        editor_shortcuts(&view, &directory, cx).await?;
         background_find(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             workspace.present(Form::Project, window, cx);
@@ -992,14 +1110,7 @@ async fn save_and_close_on_disk(
             ensure!(workspace.busy && !workspace.error && !workspace.notice.is_empty());
             Ok(())
         })??;
-        for _ in 0..200 {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(10))
-                .await;
-            if !view.read_with(cx, |workspace, _| workspace.busy)? {
-                break;
-            }
-        }
+        wait_for_storage(&view, cx).await?;
         view.update_in(cx, |workspace, window, cx| -> Result<()> {
             ensure!(
                 !workspace.busy && workspace.error && matches!(workspace.form, Some(Form::Project))
@@ -1026,14 +1137,7 @@ async fn save_and_close_on_disk(
             view.update_in(cx, |workspace, window, cx| {
                 workspace.execute(path.into(), operation, window, cx);
             })?;
-            for _ in 0..200 {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(10))
-                    .await;
-                if !view.read_with(cx, |workspace, _| workspace.busy)? {
-                    break;
-                }
-            }
+            wait_for_storage(&view, cx).await?;
             view.update_in(cx, |workspace, window, cx| -> Result<()> {
                 ensure!(!workspace.busy && workspace.tabs.len() == 1);
                 ensure!(workspace.tabs[0].language_name().as_ref() == "Rust");
@@ -1071,14 +1175,7 @@ async fn save_and_close_on_disk(
             ensure!(workspace.busy && workspace.tabs.is_empty());
             Ok(())
         })??;
-        for _ in 0..200 {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(10))
-                .await;
-            if !view.read_with(cx, |workspace, _| workspace.busy)? {
-                break;
-            }
-        }
+        wait_for_storage(&view, cx).await?;
         view.update(cx, |workspace, cx| -> Result<()> {
             ensure!(!workspace.busy && workspace.active == 11);
             ensure!(workspace.settings.open_tabs == paths && workspace.session_paths() == paths);

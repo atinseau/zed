@@ -16,6 +16,9 @@ use gpui::{
 use language::Buffer;
 use std::collections::VecDeque;
 
+#[path = "editor_commands.rs"]
+mod editor_commands;
+use editor_commands::{Command, EditorCommands};
 #[path = "html.rs"]
 mod html;
 #[path = "html_wasm.rs"]
@@ -35,14 +38,7 @@ mod workspace_smoke;
 
 actions!(
     zed_mobile,
-    [
-        SaveFile,
-        FindText,
-        NewFile,
-        ShowProjects,
-        ShowServers,
-        ShowActions
-    ]
+    [FindText, NewFile, ShowProjects, ShowServers, ShowActions]
 );
 
 struct PendingSave {
@@ -1227,6 +1223,47 @@ impl Workspace {
         cx.notify();
     }
 }
+async fn install_editor_commands(
+    handle: gpui::WindowHandle<Workspace>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<()> {
+    // UIKit is still presenting the GPUI controller when open_window resolves.
+    // Wait for the first display frame before moving it into the container.
+    let (ready, frame) = futures::channel::oneshot::channel();
+    let (commands, workspace, context) = handle.update(cx, |_, window, cx| {
+        window.on_next_frame(move |_, _| {
+            if ready.send(()).is_err() {
+                eprintln!("Shortcut installation cancelled");
+            }
+        });
+        (
+            EditorCommands::for_window(window),
+            cx.weak_entity(),
+            window.to_async(cx),
+        )
+    })?;
+    frame.await?;
+    commands
+        .context("Missing UIKit view")?
+        .install(move |command| {
+            if let Err(error) =
+                workspace.update_in(&mut context.clone(), |workspace, window, cx| {
+                    // A menu or form may have opened since the last paint.
+                    if workspace.accepts_editor_commands(window, cx) {
+                        match command {
+                            Command::Save => workspace.save(window, cx),
+                            Command::Undo => workspace.edit("undo", window, cx),
+                            Command::Redo => workspace.edit("redo", window, cx),
+                        }
+                    }
+                })
+            {
+                eprintln!("Editor command {command:?}: {error:#}");
+            }
+        })?;
+    handle.update(cx, |_, _, cx| cx.notify())
+}
+
 pub fn run() -> Result<()> {
     gpui_platform::application()
         .with_assets(Assets)
@@ -1257,7 +1294,6 @@ pub fn run() -> Result<()> {
             }
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
-                    KeyBinding::new("cmd-s", SaveFile, None),
                     KeyBinding::new("cmd-f", FindText, None),
                     KeyBinding::new("cmd-n", NewFile, None),
                     KeyBinding::new("cmd-shift-o", ShowProjects, None),
@@ -1305,11 +1341,19 @@ pub fn run() -> Result<()> {
                 });
                 view
             });
-            cx.spawn(async move |_| match opening.await {
+            cx.spawn(async move |cx| {
+                let handle = match opening.await {
+                    Ok(handle) => handle,
+                    Err(error) => return eprintln!("Window failed: {error:#}"),
+                };
+                if let Err(error) = install_editor_commands(handle, cx).await {
+                    eprintln!("Editor shortcuts failed: {error:#}");
+                }
                 #[cfg(target_env = "sim")]
-                Ok(_) if std::env::var_os("ZED_IOS_SMOKE").is_some() => {}
-                Ok(_) => eprintln!("ZED_IOS_WINDOW_OK"),
-                Err(error) => eprintln!("Window failed: {error:#}"),
+                if std::env::var_os("ZED_IOS_SMOKE").is_some() {
+                    return;
+                }
+                eprintln!("ZED_IOS_WINDOW_OK");
             })
             .detach();
             cx.activate(true);

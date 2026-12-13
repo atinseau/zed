@@ -176,6 +176,30 @@ impl Workspace {
             - window.insets().safe_area.right
             >= px(650.)
     }
+    fn wide_layout(&self, window: &Window) -> bool {
+        #[cfg(target_env = "sim")]
+        if self.touch_test {
+            return false;
+        }
+        Self::wide(window)
+    }
+
+    fn file_visible(&self, window: &Window) -> bool {
+        self.form.is_none()
+            && self.tabs.get(self.active).is_some()
+            && (self.wide_layout(window) || !self.compact_panel)
+    }
+
+    pub(super) fn accepts_editor_commands(&self, window: &Window, cx: &App) -> bool {
+        self.file_visible(window)
+            && !self.menu_open
+            && !self.file_menu_open
+            && self.tabs[self.active]
+                .editor
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
     fn copy_key(&mut self, cx: &mut Cx) {
         if self.busy {
             return;
@@ -1152,9 +1176,7 @@ impl Render for Workspace {
         let keyboard = keyboard_area(window);
         let width = window.viewport_size().width - safe.left - safe.right;
         let height = window.viewport_size().height - safe.top - safe.bottom.max(keyboard);
-        let wide = Self::wide(window);
-        #[cfg(target_env = "sim")]
-        let wide = wide && !self.touch_test;
+        let wide = self.wide_layout(window);
         let closing = matches!(self.form, Some(Form::Close(..)));
         let show_panel = if wide {
             self.sidebar
@@ -1172,7 +1194,13 @@ impl Render for Workspace {
         let tabs_hidden = height < px(290.) || (self.form.is_some() && compact);
         let header_height = px(if compact { 40. } else { 46. });
         let show_keys = keyboard > safe.bottom + px(60.);
-        let file_visible = !self.tabs.is_empty() && (wide || !show_panel) && self.form.is_none();
+        let file_visible = self.file_visible(window);
+        if !file_visible {
+            self.file_menu_open = false;
+        }
+        if let Some(commands) = EditorCommands::for_window(window) {
+            commands.set_enabled(self.accepts_editor_commands(window, cx));
+        }
         let html_active = self.market.html.is_some()
             && self
                 .tabs
@@ -1193,9 +1221,6 @@ impl Render for Workspace {
                     focus.dispatch_action(action.as_ref(), window, cx);
                 }
             });
-        }
-        if !file_visible {
-            self.file_menu_open = false;
         }
         let mut top = row()
             .flex_none()
@@ -1395,9 +1420,6 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
-            .on_action(
-                cx.listener(|workspace, _: &SaveFile, window, cx| workspace.save(window, cx)),
-            )
             .on_action(cx.listener(|workspace, _: &FindText, window, cx| {
                 workspace.present(Form::Find, window, cx)
             }))

@@ -20,6 +20,8 @@ unsafe extern "C" {
     #[cfg(target_env = "sim")]
     fn zed_check_editor_commands(view: &UIView, enabled: bool) -> bool;
     #[cfg(target_env = "sim")]
+    fn zed_editor_responder_ready(view: &UIView) -> bool;
+    #[cfg(target_env = "sim")]
     fn zed_send_editor_command(view: &UIView, command: u8) -> bool;
 }
 
@@ -62,6 +64,12 @@ impl EditorCommands {
             "Unexpected UIKit command registration (expected enabled={enabled})"
         );
         Ok(())
+    }
+
+    #[cfg(target_env = "sim")]
+    pub(super) fn responder_ready(&self) -> bool {
+        // SAFETY: Only inspect the retained view's children on the main thread.
+        unsafe { zed_editor_responder_ready(&self.0) }
     }
 
     /// Dispatch synchronously outside GPUI updates, just like a hardware command.

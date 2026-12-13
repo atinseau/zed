@@ -401,6 +401,21 @@ pub(crate) fn check_regressions() -> Result<()> {
     ensure!(conflict.as_deref() == Some(CONFLICTING_PINS));
     ensure!(perform(&Project::Server(manual), "", &Operation::List, conflict).is_err());
     check_pairing()?;
+    let cache = br#"[
+        {"label":"first","host":"one","user":"bob","port":22,"root":"."},
+        {"label":3,"host":"two","user":"bob","port":22,"root":"."},
+        {"label":"last","host":"three","user":"bob","port":22,"root":"/code"}
+    ]"#;
+    let (profiles, incomplete) = parse_imported(cache)?;
+    ensure!(incomplete);
+    ensure!(
+        profiles
+            .iter()
+            .map(|remote| remote.label.as_str())
+            .eq(["first", "last"])
+    );
+    ensure!(!parse_imported(&serde_json::to_vec(&profiles)?)?.1);
+    ensure!(parse_imported(b"{").is_err());
     ssh::regressions::check()?;
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
     fs::create_dir(&root)?;
@@ -481,11 +496,37 @@ pub fn pin(remote: &Remote, settings: &Settings) -> Option<String> {
     }
     Some(first.clone())
 }
+fn parse_imported(bytes: &[u8]) -> Result<(Vec<Remote>, bool)> {
+    let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(bytes)?;
+    let mut profiles = Vec::new();
+    let mut incomplete = false;
+    for row in rows {
+        match serde_json::from_str(row.get()) {
+            Ok(profile) => profiles.push(profile),
+            Err(_) => incomplete = true,
+        }
+    }
+    Ok((profiles, incomplete))
+}
+
 pub fn imported() -> Vec<Remote> {
-    fs::read(data().join("imported.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let imported = match fs::read(data().join("imported.json")) {
+        Ok(bytes) => parse_imported(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => Err(error.into()),
+    };
+    match imported {
+        Ok((profiles, incomplete)) => {
+            if incomplete {
+                eprintln!("Import SSH incomplet. Certains profils sont illisibles.");
+            }
+            profiles
+        }
+        Err(_) => {
+            eprintln!("Import SSH indisponible. Vérifiez le fichier des profils.");
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(any(target_env = "sim", test))]

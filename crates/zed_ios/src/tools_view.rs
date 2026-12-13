@@ -1089,10 +1089,29 @@ impl Workspace {
                     "keyboard",
                     "",
                     MUTED,
-                    |_, window, _| window.dismiss_virtual_keyboard(),
+                    |w, window, cx| {
+                        if w.input.focus_handle(cx).is_focused(window) {
+                            window.blur(cx);
+                            window.dismiss_virtual_keyboard();
+                        } else {
+                            window.focus(&w.input.focus_handle(cx), cx);
+                            window.request_virtual_keyboard();
+                        }
+                    },
                 )
                 .size(px(44.)),
             );
+        #[cfg(target_env = "sim")]
+        let header = if self.touch_test
+            && state
+                .lookup
+                .as_ref()
+                .is_some_and(|l| l.method == Method::Diagnostics)
+        {
+            workspace_smoke::locate_diagnostic_filter(header)
+        } else {
+            header
+        };
         let mut panel = if state
             .lookup
             .as_ref()
@@ -1120,6 +1139,81 @@ impl Workspace {
                 panel = panel.child(note("Résultats partiels · Périmètre du projet", ORANGE))
             } else if report.server == "rust-analyzer" {
                 panel = panel.child(note("Modules locaux uniquement", MUTED))
+            }
+            if lookup.method == Method::Diagnostics {
+                if state.rows.is_empty() {
+                    return panel.child(note(
+                        if state.input.is_empty() {
+                            "Aucun diagnostic signalé pour ce fichier"
+                        } else {
+                            "Aucun diagnostic pour ce filtre"
+                        },
+                        MUTED,
+                    ));
+                }
+                let revision = state.revision;
+                let mut list = div()
+                    .id("document-diagnostics")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.action_scroll);
+                for (index, row) in state.rows.iter().enumerate() {
+                    let Some(problem) = report.problem(row.id) else {
+                        continue;
+                    };
+                    let color = match problem.severity {
+                        lsp::DiagnosticSeverity::ERROR => 0xef9494,
+                        lsp::DiagnosticSeverity::WARNING => ORANGE,
+                        _ => BLUE,
+                    };
+                    let entry = div()
+                        .id(("problem", index))
+                        .w_full()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .when(index == state.selected, |el| el.bg(rgb(SELECT)))
+                        .child(note(format!("L. {} · {}", row.line, row.label), color))
+                        .child(note(problem.message.clone(), TEXT))
+                        .when_some(
+                            report.excerpt(row.id).filter(|s| !s.is_empty()),
+                            |el, excerpt| {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .font_family(".ZedMono")
+                                        .text_size(px(11.))
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(excerpt.to_owned()),
+                                )
+                            },
+                        )
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.pick_symbol(revision, index, window, cx)
+                        }));
+                    #[cfg(target_env = "sim")]
+                    let entry =
+                        if self.touch_test && state.selected == index && !state.input.is_empty() {
+                            workspace_smoke::locate_hit(div().w_full().child(entry))
+                        } else {
+                            div().w_full().child(entry)
+                        };
+                    list = list.child(entry);
+                }
+                return panel
+                    .child(note(
+                        format!(
+                            "{} · {} diagnostic{}",
+                            report.server,
+                            state.rows.len(),
+                            if state.rows.len() > 1 { "s" } else { "" }
+                        ),
+                        MUTED,
+                    ))
+                    .child(list);
             }
             if lookup.method == Method::Hover {
                 return panel.child(note(report.server.clone(), BLUE)).child(

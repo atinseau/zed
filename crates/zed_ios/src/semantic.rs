@@ -1,4 +1,6 @@
 use super::*;
+#[path = "diagnostics.rs"]
+pub(super) mod diagnostics;
 #[path = "rename.rs"]
 pub(super) mod rename;
 use editor::ToOffset;
@@ -14,10 +16,12 @@ pub(super) enum Method {
     Implementation,
     Hover,
     Rename,
+    Diagnostics,
 }
 
 impl Method {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Diagnostics,
         Self::Definition,
         Self::References,
         Self::TypeDefinition,
@@ -32,6 +36,7 @@ impl Method {
             Self::TypeDefinition => "editor::GoToTypeDefinition",
             Self::Implementation => "editor::GoToImplementation",
             Self::Hover => "editor::Hover",
+            Self::Diagnostics => "diagnostics::DeployCurrentFile",
             Self::Rename => "editor::Rename",
         }
     }
@@ -42,6 +47,7 @@ impl Method {
             Self::TypeDefinition => "Définition du type",
             Self::Implementation => "Implémentations",
             Self::Hover => "Documentation",
+            Self::Diagnostics => "Diagnostics du fichier",
             Self::Rename => "Renommer le symbole…",
         }
     }
@@ -52,6 +58,7 @@ impl Method {
             Self::TypeDefinition => "⌘F12",
             Self::Implementation => "⇧F12",
             Self::Hover => "⌘K ⌘I",
+            Self::Diagnostics => "F8",
             Self::Rename => "F2",
         }
     }
@@ -79,6 +86,7 @@ struct Hit {
     line: u32,
     preview: String,
     edit: Option<crate::project_search::Edit>,
+    diagnostic: Option<diagnostics::Problem>,
 }
 
 #[derive(Deserialize)]
@@ -97,7 +105,7 @@ pub(super) struct Lookup {
 impl Lookup {
     pub fn destination(&self, id: usize) -> Option<project_find::Destination> {
         let hit = self.report.as_ref()?.hits.get(id)?;
-        let end = if self.method == Method::References {
+        let end = if matches!(self.method, Method::References | Method::Diagnostics) {
             hit.end
         } else {
             hit.start
@@ -122,11 +130,19 @@ impl Lookup {
                 if query.is_empty() {
                     return true;
                 }
-                let haystack = format!("{} {}", hit.path, hit.preview).to_lowercase();
+                let mut haystack = format!("{} {}", hit.path, hit.preview);
+                if let Some(problem) = &hit.diagnostic {
+                    haystack.push_str(&format!(" {} {}", problem.label(), problem.message));
+                }
+                let haystack = haystack.to_lowercase();
                 query.split_whitespace().all(|word| haystack.contains(word))
             })
             .map(|(id, hit)| symbols::Row {
-                label: hit.preview.clone().into(),
+                label: hit
+                    .diagnostic
+                    .as_ref()
+                    .map(|d| d.label().into())
+                    .unwrap_or_else(|| hit.preview.clone().into()),
                 path: hit.path.as_str().into(),
                 line: hit.line,
                 depth: 0,
@@ -137,7 +153,7 @@ impl Lookup {
     }
 }
 
-fn server_name(path: &str) -> Option<&'static str> {
+pub(super) fn server_name(path: &str) -> Option<&'static str> {
     match languages::name(path) {
         "TypeScript" | "JavaScript" | "TSX" => Some("vtsls"),
         "Rust" => Some("rust-analyzer"),
@@ -216,6 +232,7 @@ impl Workspace {
                 .collect(),
         };
         let digest = crate::project_search::hash(&tab.editor.read(cx).text(cx));
+        let inputs = (method == Method::Diagnostics).then(|| diagnostics::inputs(self, name, cx));
         if method == Method::Rename {
             if tab.editor.read(cx).read_only(cx) {
                 self.message(storage::READ_ONLY, true, cx);
@@ -257,6 +274,9 @@ impl Workspace {
                 if !matches!(w.form, Some(Form::Symbols)) || w.input.entity_id() != owner {
                     return;
                 }
+                let stale = inputs
+                    .as_ref()
+                    .is_some_and(|inputs| *inputs != diagnostics::inputs(w, name, cx));
                 let Some(state) = w.symbols.as_mut() else {
                     return;
                 };
@@ -265,18 +285,26 @@ impl Workspace {
                 };
                 state.pending = false;
                 cx.notify();
-                if !w.tabs.get(w.active).is_some_and(|tab| {
-                    tab.editor.entity_id() == editor_id
-                        && cursor(tab, cx) == offset
-                        && crate::project_search::hash(&tab.editor.read(cx).text(cx)) == digest
-                }) {
+                if stale
+                    || !w.tabs.get(w.active).is_some_and(|tab| {
+                        tab.editor.entity_id() == editor_id
+                            && cursor(tab, cx) == offset
+                            && crate::project_search::hash(&tab.editor.read(cx).text(cx)) == digest
+                    })
+                {
                     state.message = "Le document a changé · Relancez la recherche".into();
                     return;
                 }
                 match result {
                     Err(error) => state.message = error.to_string(),
                     Ok(report) => {
-                        let jump = method != Method::References
+                        if method == Method::Diagnostics
+                            && let Err(error) = diagnostics::install(&w.tabs[w.active], &report, cx)
+                        {
+                            state.message = error.to_string();
+                            return;
+                        }
+                        let jump = !matches!(method, Method::References | Method::Diagnostics)
                             && !report.partial
                             && report.hits.len() == 1
                             && w.input.read(cx).text(cx).is_empty();

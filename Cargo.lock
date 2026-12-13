@@ -23992,6 +23992,7 @@ dependencies = [
  "gpui_platform_ios",
  "ignore",
  "language",
+ "lsp",
  "objc2 0.6.3",
  "objc2-ui-kit",
  "rand 0.9.4",

@@ -53,7 +53,7 @@ pub(crate) mod semantic;
 mod smoke;
 #[path = "symbols.rs"]
 mod symbols;
-use semantic::{Method, rename};
+use semantic::{Method, diagnostics, rename};
 #[path = "view.rs"]
 mod view;
 #[cfg(target_env = "sim")]
@@ -566,10 +566,17 @@ impl Workspace {
                     }
                 },
             ));
-            window.focus(&self.input.focus_handle(cx), cx);
-            if matches!(form, Form::Symbols)
-                && self.symbols.as_ref().is_some_and(|s| s.lookup.is_some())
-            {
+            let lookup = matches!(form, Form::Symbols)
+                .then(|| self.symbols.as_ref()?.lookup.as_ref().map(|l| l.method))
+                .flatten();
+            // Focusing a new text field makes UIKit open its keyboard during paint.
+            // Keep the diagnostic list readable until the user taps the filter.
+            if lookup == Some(Method::Diagnostics) {
+                window.blur(cx);
+            } else {
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
+            if lookup.is_some() {
                 window.dismiss_virtual_keyboard();
             } else {
                 window.request_virtual_keyboard();
@@ -1284,6 +1291,7 @@ impl Workspace {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *editor) else {
                     return;
                 };
+                let family = semantic::server_name(&tab.path);
                 let buffer = tab.buffer.read(cx);
                 tab.dirty = buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
@@ -1293,6 +1301,9 @@ impl Workspace {
                     .get(this.active)
                     .filter(|tab| tab.editor == *editor);
                 let is_html = active.is_some_and(|tab| html::matches(&tab.path));
+                if let Some(server) = family {
+                    diagnostics::invalidate(this, server, cx);
+                }
                 if active.is_some() {
                     this.refresh_find(window, cx);
                 }
@@ -1684,6 +1695,13 @@ async fn install_editor_commands(
                             Command::ProjectSymbols => workspace.open_symbols(true, window, cx),
                             Command::Rename => {
                                 workspace.navigate_symbol(Method::Rename, window, cx)
+                            }
+                            Command::NextDiagnostic | Command::PreviousDiagnostic => {
+                                workspace.step_diagnostic(
+                                    command == Command::PreviousDiagnostic,
+                                    window,
+                                    cx,
+                                );
                             }
                             Command::Definition => {
                                 workspace.navigate_symbol(Method::Definition, window, cx)

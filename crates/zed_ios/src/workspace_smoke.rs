@@ -3499,6 +3499,7 @@ async fn semantic_navigation(
     eprintln!("ZED_IOS_SAVE_ALL_SSH_OK UIKit · 3 files · CRLF · homonym unchanged");
     typescript_navigation(view, cx).await?;
     rust_navigation(view, cx).await?;
+    file_diagnostics(view, cx).await?;
     eprintln!(
         "ZED_IOS_LSP_OK basedpyright · UIKit F12 · back · references · homonym · UTF-16 · CRLF · draft unchanged"
     );
@@ -3576,6 +3577,289 @@ async fn check_definition(
     commands.send(Command::References)?;
     wait_symbols(view, cx, "").await?;
     Ok((editor, commands))
+}
+
+thread_local! {
+    static DIAGNOSTIC_FILTER:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn locate_diagnostic_filter(header: gpui::Div) -> gpui::Div {
+    header.on_children_prepainted(|bounds, _, _| {
+        if let Some(field) = bounds.first() {
+            DIAGNOSTIC_FILTER.set(Some(field.center()));
+        }
+    })
+}
+
+async fn file_diagnostics(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let pair = storage::paired().context("Mac diagnostics")?;
+    let project = Project::Server(pair.server);
+    let path = "facture.ts";
+    let original = "export {};\r\n";
+    let draft =
+        "const fruit = \"🍎\"; const prix: number = \"quinze\";\nconst devise: string = 42;\n";
+    let source = original.replace("\r\n", "\n") + draft;
+    let creation = cx
+        .background_executor()
+        .spawn(async move {
+            storage::perform(
+                &project,
+                path,
+                &Operation::Copy(original.into()),
+                Some(pair.pin),
+            )
+        })
+        .await?;
+    ensure!(matches!(creation, Reply::Created(_)));
+    view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+    wait_for_storage(view, cx).await?;
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let tab = w.tabs.first().context("Diagnostics tab")?;
+        ensure!(tab.path == path && w.tabs.len() == 1);
+        let editor = tab.editor.clone();
+        editor.update(cx, |field, cx| {
+            let end = field.text(cx).encode_utf16().count();
+            field.set_selected_text_range(end..end, window, cx);
+            field.replace_text_in_range(None, draft, window, cx);
+            field.set_selected_text_range(0..0, window, cx);
+        });
+        ensure!(editor.read(cx).text(cx) == source);
+        window.request_virtual_keyboard();
+        Ok((
+            editor,
+            EditorCommands::for_window(window).context("UIKit diagnostics")?,
+        ))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::NextDiagnostic)?;
+    wait_symbols(view, cx, "").await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        let state = w.symbols.as_ref().context("Diagnostics panel")?;
+        ensure!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.label.contains("2322"))
+                .count()
+                == 2,
+            "Diagnostics {} {:?}",
+            state.message,
+            state.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        ensure!(
+            state
+                .rows
+                .iter()
+                .take(2)
+                .all(|row| row.label.contains("2322")),
+            "Severity ordering"
+        );
+        let entries = w.tabs[0].buffer.read(cx).buffer_diagnostics(None);
+        ensure!(
+            entries
+                .iter()
+                .filter(|entry| entry.diagnostic.severity == lsp::DiagnosticSeverity::ERROR)
+                .count()
+                == 2
+        );
+        ensure!(w.tabs[0].dirty && editor.read(cx).text(cx) == source);
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_DIAGNOSTICS_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_DIAGNOSTICS_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let filter = view.update_in(cx, |w, window, cx| -> Result<_> {
+        ensure!(
+            !w.input.focus_handle(cx).is_focused(window),
+            "Unexpected keyboard on diagnostics"
+        );
+        let center = DIAGNOSTIC_FILTER.get().context("Filter not painted")?;
+        window.on_next_frame(move |window, cx| tap(center, window, cx));
+        cx.notify();
+        Ok(w.input.entity_id())
+    })??;
+    wait_responder(&commands, filter, false, cx).await?;
+    SEARCH_HIT.set(None);
+    view.update_in(cx, |w, window, cx| {
+        w.input
+            .update(cx, |field, cx| field.set_text("prix 2322", window, cx));
+    })?;
+    wait_symbols(view, cx, "prix 2322").await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let state = w.symbols.as_ref().context("Diagnostics filter")?;
+        ensure!(state.rows.len() == 1 && state.rows[0].line == 2);
+        Ok(())
+    })??;
+    for _ in 0..200 {
+        if SEARCH_HIT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let position = SEARCH_HIT.get().context("Missing diagnostic row")?;
+    let (sent, received) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(position, window, cx);
+            assert!(sent.send(()).is_ok());
+        });
+        cx.notify();
+    })?;
+    received.await?;
+    wait_for_storage(view, cx).await?;
+    let expected = |name: &str| -> Result<usize> {
+        Ok(source
+            .split_once(name)
+            .context("Diagnostic target")?
+            .0
+            .encode_utf16()
+            .count())
+    };
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let range = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Diagnostic selection")?
+            .range;
+        let start = expected("prix")?;
+        ensure!(
+            w.form.is_none() && range == (start..start + 4),
+            "Tap {range:?} expected {start} {}",
+            w.notice
+        );
+        editor.update(cx, |e, cx| e.set_selected_text_range(0..0, window, cx));
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    for (command, target) in [
+        (Command::NextDiagnostic, "prix"),
+        (Command::NextDiagnostic, "devise"),
+        (Command::PreviousDiagnostic, "prix"),
+    ] {
+        wait_responder(&commands, editor.entity_id(), true, cx).await?;
+        commands.send(command)?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            let range = editor
+                .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .context("Diagnostic cursor")?
+                .range;
+            ensure!(
+                range.start == expected(target)?,
+                "F8 {range:?} {target} {}",
+                w.notice
+            );
+            Ok(())
+        })??;
+    }
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| {
+            e.replace_text_in_range(
+                Some(0..source.encode_utf16().count()),
+                "export {};\n",
+                window,
+                cx,
+            )
+        });
+    })?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs[0]
+                .buffer
+                .read(cx)
+                .buffer_diagnostics(None)
+                .is_empty(),
+            "Old diagnostics retained"
+        );
+        window.dispatch_action(Box::new(diagnostics::DeployCurrentFile), cx);
+        Ok(())
+    })??;
+    wait_symbols(view, cx, "").await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.symbols.as_ref().context("Diagnostics recheck")?;
+        ensure!(
+            state.rows.is_empty() && state.lookup.as_ref().is_some_and(|l| l.report.is_some()),
+            "Recheck failed {}",
+            state.message
+        );
+        w.dismiss(window, cx);
+        w.close(0, window, cx);
+        if matches!(w.form, Some(Form::Close(..))) {
+            w.discard(window, cx);
+        }
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    for (path, draft, code, target) in [
+        (
+            "pricing.py",
+            "\nprix: int = \"texte\"\n",
+            "reportAssignmentType",
+            "\"texte\"",
+        ),
+        (
+            "boutique/lib.rs",
+            "\npub fn facturer() { let _ = ; }\n",
+            "syntax-error",
+            ";",
+        ),
+    ] {
+        view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+        let source = view.update_in(cx, |w, window, cx| -> Result<_> {
+            let tab = w.tabs.first().context("Language diagnostics")?;
+            ensure!(tab.path == path);
+            let source = tab.editor.update(cx, |e, cx| {
+                let end = e.text(cx).encode_utf16().count();
+                e.set_selected_text_range(end..end, window, cx);
+                e.replace_text_in_range(None, draft, window, cx);
+                e.text(cx)
+            });
+            w.navigate_symbol(Method::Diagnostics, window, cx);
+            Ok(source)
+        })??;
+        wait_symbols(view, cx, "").await?;
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            let state = w.symbols.as_ref().context("Diagnostics panel")?;
+            ensure!(
+                state.rows.iter().any(|r| r.label.contains(code)),
+                "Missing {code} {}",
+                state.message
+            );
+            let tab = w.tabs.first().context("Diagnostic buffer")?;
+            let buffer = tab.buffer.read(cx);
+            let entries = buffer.buffer_diagnostics(None);
+            let entry = entries
+                .iter()
+                .find(|e| e.diagnostic.code == Some(lsp::NumberOrString::String(code.into())))
+                .context("Missing native diagnostic")?;
+            let start = buffer.offset_for_anchor(&entry.range.start);
+            let end = buffer.offset_for_anchor(&entry.range.end);
+            ensure!(
+                source.get(start..end) == Some(target) && Some(start) == source.rfind(target),
+                "Span {path} {start}..{end}"
+            );
+            w.dismiss(window, cx);
+            w.close(0, window, cx);
+            if matches!(w.form, Some(Form::Close(..))) {
+                w.discard(window, cx);
+            }
+            ensure!(w.tabs.is_empty());
+            window.dismiss_virtual_keyboard();
+            Ok(())
+        })??;
+    }
+    eprintln!(
+        "ZED_IOS_DIAGNOSTICS_OK vtsls · basedpyright · rust-analyzer · native buffer · filter · touch · UTF-16 · F8 · Shift-F8 · invalidate · recheck"
+    );
+    Ok(())
 }
 
 async fn rust_navigation(

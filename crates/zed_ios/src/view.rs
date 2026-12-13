@@ -339,6 +339,12 @@ impl Workspace {
                     push(caption, PanelAction::File(name));
                 }
             }
+            if self.navigation_server().is_some() {
+                push(
+                    "Afficher ou masquer les diagnostics en ligne",
+                    PanelAction::Editor("ToggleInlineDiagnostics"),
+                );
+            }
             push("Chercher dans le fichier", PanelAction::File("find"));
             if self.project.is_some() {
                 push("Ouvrir rapidement", PanelAction::File("quick-open"));
@@ -1980,6 +1986,11 @@ impl Render for Workspace {
                     w.capture_navigation(Method::Implementation, window, cx)
                 },
             ))
+            .capture_action(
+                cx.listener(|w, _: &diagnostics::DeployCurrentFile, window, cx| {
+                    w.capture_navigation(Method::Diagnostics, window, cx)
+                }),
+            )
             .capture_action(cx.listener(|w, _: &editor::actions::Hover, window, cx| {
                 w.capture_navigation(Method::Hover, window, cx)
             }))

@@ -493,26 +493,27 @@ impl Workspace {
                 self.settings.require_readable()?;
                 let remote = Remote::parse(&text)?;
                 if !self.settings.servers.contains(&remote) {
-                    self.settings.change(
+                    return self.change_profile(
                         |settings| settings.servers.push(remote.clone()),
-                        Settings::save,
-                    )?;
-                    self.refresh_profiles(cx);
+                        Some(remote.clone()),
+                        window,
+                        cx,
+                    );
                 }
                 self.dismiss(window, cx);
                 self.open_project(Project::Server(remote), window, cx);
             }
             Form::Close(..) => self.save_and_close(window, cx),
             Form::Trust(remote, key) => {
-                self.settings.require_readable()?;
-                self.settings.change(
+                let endpoint = remote.endpoint();
+                self.change_profile(
                     |settings| {
-                        settings.pins.insert(remote.endpoint(), key);
+                        settings.pins.insert(endpoint, key);
                     },
-                    Settings::save,
+                    Some(remote),
+                    window,
+                    cx,
                 )?;
-                self.dismiss(window, cx);
-                self.open_project(Project::Server(remote), window, cx);
             }
         }
         Ok(())
@@ -590,7 +591,10 @@ impl Workspace {
             return;
         }
         if matches!(project, Project::Server(_))
-            && let Err(error) = self.settings.require_readable()
+            && let Err(error) = self
+                .settings
+                .require_readable()
+                .and_then(|_| self.profiles.require_key_ready())
         {
             self.message(error.to_string(), true, cx);
             return;
@@ -1140,14 +1144,25 @@ pub fn run() -> Result<()> {
                     this.restore(window, cx);
                     #[cfg(target_env = "sim")]
                     smoke::market_test(window, cx);
-                    if let Err(error) = ssh::public_key().and_then(|public_key| {
+                    this.profiles.preparing_key = true;
+                    let job = cx.background_spawn(async {
                         storage::atomic(
                             &storage::data().join("id_ed25519.pub"),
-                            public_key.as_bytes(),
+                            ssh::public_key()?.as_bytes(),
                         )
-                    }) {
-                        this.message(format!("SSH : {error:#}"), true, cx);
-                    }
+                    });
+                    cx.spawn(async move |workspace, cx| {
+                        let result = job.await;
+                        if let Err(update_error) = workspace.update(cx, |workspace, cx| {
+                            workspace.profiles.preparing_key = false;
+                            if let Err(error) = result {
+                                workspace.message(format!("SSH : {error:#}"), true, cx);
+                            }
+                        }) {
+                            eprintln!("SSH: {update_error}");
+                        }
+                    })
+                    .detach();
                 });
                 view
             });

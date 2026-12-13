@@ -161,7 +161,11 @@ impl Workspace {
             >= px(650.)
     }
     fn copy_key(&mut self, cx: &mut Cx) {
-        match ssh::public_key() {
+        match self
+            .profiles
+            .require_key_ready()
+            .and_then(|_| ssh::public_key())
+        {
             Ok(key) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(key));
                 self.message("Clé publique copiée", false, cx);
@@ -322,7 +326,9 @@ impl Workspace {
                                     "close",
                                     "",
                                     MUTED,
-                                    move |workspace, _, cx| workspace.forget_profile(&saved, cx),
+                                    move |workspace, window, cx| {
+                                        workspace.forget_profile(&saved, window, cx)
+                                    },
                                 ))
                             }),
                     );

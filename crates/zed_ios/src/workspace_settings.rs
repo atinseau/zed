@@ -44,11 +44,25 @@ impl WriteTicket {
     }
 }
 
+pub(super) struct ProfileWrite {
+    ticket: WriteTicket,
+    candidate: Settings,
+}
+
+impl ProfileWrite {
+    pub(super) fn write(self, persist: impl FnOnce(&Settings) -> Result<()>) -> Result<Settings> {
+        self.ticket.write(|| persist(&self.candidate))?;
+        Ok(self.candidate)
+    }
+}
+
 // Keep the write barrier on the settings object so theme changes, session
 // checkpoints and profile updates all honor the same startup failure.
 #[derive(Default)]
 pub(super) struct WorkspaceSettings {
     writer: SettingsWriter,
+    changing_profile: bool,
+    checkpoint_deferred: bool,
     checkpoint: Option<gpui::Task<()>>,
     values: Settings,
     pub(super) readable: bool,
@@ -75,10 +89,9 @@ impl WorkspaceSettings {
             Err(error) => return Err(error.into()),
         }
         Ok(Self {
-            checkpoint: None,
-            writer: SettingsWriter::default(),
             values: Settings::load()?,
             readable: true,
+            ..Default::default()
         })
     }
     pub(super) fn require_readable(&self) -> Result<()> {
@@ -98,24 +111,44 @@ impl WorkspaceSettings {
         }
     }
 
-    pub(super) fn change(
+    pub(super) fn begin_change(
         &mut self,
         edit: impl FnOnce(&mut Settings),
-        persist: impl FnOnce(&Settings) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<ProfileWrite> {
         self.require_readable()?;
+        ensure!(!self.changing_profile, "Enregistrement SSH en cours");
         let mut candidate = self.snapshot();
         edit(&mut candidate);
-        self.writer.ticket().write(|| persist(&candidate))?;
-        self.values = candidate;
+        self.changing_profile = true;
+        Ok(ProfileWrite {
+            ticket: self.writer.ticket(),
+            candidate,
+        })
+    }
+
+    pub(super) fn finish_change(&mut self, result: Result<Settings>) -> Result<()> {
+        self.changing_profile = false;
+        let saved = result?;
+        // Session and theme changes can arrive while the profile is on disk.
+        self.values.servers = saved.servers;
+        self.values.pins = saved.pins;
         Ok(())
     }
 
-    pub(super) fn checkpoint(&mut self, cx: &mut Context<Workspace>) {
-        if !self.readable {
-            return;
+    fn checkpoint_ticket(&mut self) -> Option<WriteTicket> {
+        // A newer ticket with the old pins could supersede the pending decision.
+        if self.changing_profile {
+            self.checkpoint_deferred = true;
+            return None;
         }
-        let ticket = self.writer.ticket();
+        self.checkpoint_deferred = false;
+        self.readable.then(|| self.writer.ticket())
+    }
+
+    pub(super) fn checkpoint(&mut self, cx: &mut Context<Workspace>) {
+        let Some(ticket) = self.checkpoint_ticket() else {
+            return;
+        };
         self.checkpoint = Some(cx.spawn(async move |workspace, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
@@ -140,11 +173,21 @@ impl WorkspaceSettings {
 #[derive(Default)]
 pub(super) struct Profiles {
     pub(super) rows: Vec<(Remote, bool)>,
+    pub(super) preparing_key: bool,
     pending: Option<gpui::Task<()>>,
     expiry: Option<gpui::Task<()>>,
 }
 
 impl Profiles {
+    pub(super) fn require_key_ready(&self) -> Result<()> {
+        // Only one caller should generate the installation identity at first launch.
+        ensure!(
+            !self.preparing_key,
+            "Préparation de la clé SSH · Réessayez ensuite"
+        );
+        Ok(())
+    }
+
     fn collect(
         pair: Option<Remote>,
         saved: Vec<Remote>,
@@ -197,15 +240,61 @@ impl Workspace {
             }
         }));
     }
-    pub(super) fn forget_profile(&mut self, remote: &Remote, cx: &mut Context<Self>) {
-        if let Err(error) = self.settings.change(
+    pub(super) fn change_profile(
+        &mut self,
+        edit: impl FnOnce(&mut Settings),
+        connect: Option<Remote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(!self.busy, "Opération en cours");
+        let write = self.settings.begin_change(edit)?;
+        if connect.is_some() {
+            self.dismiss(window, cx);
+        }
+        self.busy = true;
+        self.message("Enregistrement SSH…", false, cx);
+        let job = cx.background_spawn(async move { write.write(Settings::save) });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = job.await;
+            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.busy = false;
+                let result = workspace.settings.finish_change(result);
+                if workspace.settings.checkpoint_deferred {
+                    workspace.settings.checkpoint(cx);
+                }
+                if let Err(error) = result {
+                    workspace.message(format!("Réglages SSH · {error:#}"), true, cx);
+                    return;
+                }
+                workspace.refresh_profiles(cx);
+                if let Some(remote) = connect {
+                    workspace.open_project(Project::Server(remote), window, cx);
+                } else {
+                    workspace.message("Serveur supprimé", false, cx);
+                }
+            }) {
+                eprintln!("SSH: {error}");
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    pub(super) fn forget_profile(
+        &mut self,
+        remote: &Remote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.change_profile(
             |settings| settings.servers.retain(|saved| saved != remote),
-            Settings::save,
+            None,
+            window,
+            cx,
         ) {
             self.message(error.to_string(), true, cx);
-            return;
         }
-        self.refresh_profiles(cx);
     }
 }
 
@@ -223,6 +312,26 @@ pub(super) fn check_ordering() -> Result<()> {
         Ok(())
     })?;
     ensure!(saved);
+    let mut settings = WorkspaceSettings {
+        readable: true,
+        ..Default::default()
+    };
+    let change = settings.begin_change(|candidate| {
+        candidate.pins.insert("host".into(), "trusted".into());
+    })?;
+    settings.open_tabs.push("later.txt".into());
+    ensure!(settings.checkpoint_ticket().is_none() && settings.checkpoint_deferred);
+    ensure!(settings.pins.is_empty());
+    settings.finish_change(change.write(|candidate| {
+        ensure!(candidate.open_tabs.is_empty());
+        Ok(())
+    }))?;
+    let ticket = settings.checkpoint_ticket().context("missing checkpoint")?;
+    let snapshot = settings.snapshot();
+    ticket.write(|| {
+        ensure!(snapshot.open_tabs == ["later.txt"] && snapshot.pins["host"] == "trusted");
+        Ok(())
+    })?;
     let server = Remote::parse("test@example.invalid")?;
     let mut alias = server.clone();
     alias.label = "Imported".into();

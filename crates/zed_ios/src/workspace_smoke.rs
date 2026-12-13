@@ -307,7 +307,7 @@ fn unreadable_settings(
     workspace.project = Some(Project::Local("fixture".into()));
     workspace.remember(cx);
     ensure!(workspace.settings.recent.is_none());
-    ensure!(workspace.settings.change(|_| {}, |_| Ok(())).is_err());
+    ensure!(workspace.settings.begin_change(|_| {}).is_err());
     let remote = Remote::parse("test@example.invalid")?;
     workspace.start(
         Project::Server(remote),
@@ -336,19 +336,20 @@ fn failed_profile_write(
         candidate.pins.insert(remote.endpoint(), "key".into());
     };
     let fail = |_: &Settings| anyhow::bail!("disk full");
-    ensure!(settings.change(add, fail).is_err());
+    let write = settings.begin_change(add)?;
+    ensure!(settings.finish_change(write.write(fail)).is_err());
     ensure!(settings.servers.is_empty() && settings.pins.is_empty());
     workspace.present(Form::Trust(remote.clone(), "key".into()), window, cx);
     workspace.dismiss(window, cx);
-    settings.change(add, |candidate| {
+    let write = settings.begin_change(add)?;
+    ensure!(settings.servers.is_empty() && settings.pins.is_empty());
+    ensure!(settings.begin_change(add).is_err());
+    settings.finish_change(write.write(|candidate| {
         ensure!(candidate.servers.len() == 1);
         Ok(())
-    })?;
-    ensure!(
-        settings
-            .change(|candidate| candidate.servers.clear(), fail)
-            .is_err()
-    );
+    }))?;
+    let write = settings.begin_change(|candidate| candidate.servers.clear())?;
+    ensure!(settings.finish_change(write.write(fail)).is_err());
     ensure!(settings.servers == [remote] && settings.pins.len() == 1);
     Ok(())
 }

@@ -1692,7 +1692,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("Copier", "Copy"),
     ("Coller", "Paste"),
     ("Commenter / décommenter", "ToggleComments"),
-    ("Indenter", "Tab"),
+    ("Indenter", "Indent"),
     ("Désindenter", "Outdent"),
     ("Dupliquer la ligne", "DuplicateLineDown"),
     ("Déplacer vers le haut", "MoveLineUp"),

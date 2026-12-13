@@ -1523,6 +1523,34 @@ async fn editor_shortcuts(
     Ok(())
 }
 
+fn palette_edits(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let editor = view.update_in(cx, |workspace, window, cx| -> Result<_> {
+        let editor = workspace.tabs[workspace.active].editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(4..4, window, cx);
+        });
+        let (_, indent) = workspace
+            .action_rows(cx)
+            .into_iter()
+            .find(|(title, _)| *title == "Indenter")
+            .context("Missing Indenter")?;
+        workspace.command(indent, window, cx);
+        Ok(editor)
+    })??;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
+        ensure!(editor.read(cx).text(cx) == "    🦀 text");
+        workspace.edit("undo", window, cx);
+        ensure!(editor.read(cx).text(cx) == "🦀 text");
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(3..7, window, cx);
+        });
+        Ok(())
+    })?
+}
+
 async fn save_and_close_on_disk(
     view: gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
@@ -1536,6 +1564,7 @@ async fn save_and_close_on_disk(
     let directory = storage::projects().join(project.name());
     let result = async {
         let path = directory.join("a.txt");
+        palette_edits(&view, cx)?;
         view.update_in(cx, |workspace, window, cx| {
             workspace.edit("draft", window, cx);
         })?;

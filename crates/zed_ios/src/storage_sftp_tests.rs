@@ -11,6 +11,12 @@ struct Files {
     remaining: Option<usize>,
     short_read_on: Option<usize>,
     source_opens: usize,
+    staging_open: Option<StageOpen>,
+}
+
+enum StageOpen {
+    Refuse,
+    Delay,
 }
 
 impl russh_sftp::server::Handler for Files {
@@ -74,7 +80,13 @@ impl russh_sftp::server::Handler for Files {
             if !flags.contains(OpenFlags::EXCLUDE) || self.files.contains_key(path.as_bytes()) {
                 return Err(StatusCode::Failure);
             }
+            if matches!(self.staging_open, Some(StageOpen::Refuse)) {
+                return Err(StatusCode::PermissionDenied);
+            }
             self.files.insert(path.as_bytes().to_vec(), Vec::new());
+            if matches!(self.staging_open, Some(StageOpen::Delay)) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         Ok(Handle {
             id,
@@ -306,6 +318,7 @@ pub(crate) fn check() -> Result<()> {
             let result = transfer_before(&session,&remote,"slow",&copy,deadline()).await;
             ensure!(matches!(finish(result, std::future::pending()).await?,Reply::Created));
             check_delayed_creates().await?;
+            check_staging_open().await?;
             check_short_reads().await?;
             check_descendants().await?;
             let mut alias = remote.clone();
@@ -376,6 +389,46 @@ async fn check_short_reads() -> Result<()> {
             .context("accepted short read")?;
         ensure!(error.to_string().contains("Lecture SFTP incomplète"));
         ensure!(read(&session, "/project/source").await? == "abcdef");
+        session.close().await?;
+        task.abort();
+    }
+    Ok(())
+}
+
+async fn check_staging_open() -> Result<()> {
+    let remote = Remote::parse("test@host")?;
+    let save = Operation::Save {
+        base: "original".into(),
+        text: "edited".into(),
+    };
+    for response in [StageOpen::Delay, StageOpen::Refuse] {
+        let delayed = matches!(response, StageOpen::Delay);
+        let (client, server) = tokio::io::duplex(65536);
+        let files = Files {
+            files: BTreeMap::from([(b"/project/source".to_vec(), b"original".to_vec())]),
+            staging_open: Some(response),
+            ..Default::default()
+        };
+        let task = tokio::spawn(russh_sftp::server::run(server, files));
+        let session = SftpSession::new(client).await?;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let error = transfer_before(&session, &remote, "source", &save, deadline)
+            .await
+            .err()
+            .context("unexpected staging acknowledgement")?;
+        let notice = error.to_string();
+        if delayed {
+            let path = notice
+                .strip_prefix("Création temporaire incertaine. Vérifiez sur le serveur : ")
+                .context("missing staging path")?;
+            ensure!(path.starts_with("/project/.zed-") && session.try_exists(path).await?);
+        } else {
+            ensure!(
+                matches!(error.downcast_ref::<SftpError>(), Some(SftpError::Status(status)) if status.status_code == StatusCode::PermissionDenied)
+            );
+            ensure!(!notice.contains("incertaine"));
+        }
+        ensure!(read(&session, "/project/source").await? == "original");
         session.close().await?;
         task.abort();
     }

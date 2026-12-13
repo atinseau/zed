@@ -132,16 +132,19 @@ async fn read(session: &SftpSession, path: &str) -> Result<String> {
     storage::decode(bytes)
 }
 
-async fn create(session: &SftpSession, path: &str) -> Result<russh_sftp::client::fs::File> {
+async fn create(
+    session: &SftpSession,
+    path: &str,
+) -> Result<russh_sftp::client::fs::File, SftpError> {
     let mut attributes = FileAttributes::empty();
     attributes.permissions = Some(0o600);
-    Ok(session
+    session
         .open_with_flags_and_attributes(
             path,
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
             attributes,
         )
-        .await?)
+        .await
 }
 
 async fn request(
@@ -274,9 +277,14 @@ fn home_relative(home: &str, configured: &str) -> String {
     }
 }
 
+enum Stage {
+    Opening(String),
+    Owned(String),
+}
+
 #[derive(Default)]
 struct PendingWrite {
-    staged: Option<String>,
+    staged: Option<Stage>,
     destination: Option<String>,
 }
 
@@ -297,12 +305,19 @@ async fn transfer_before(
     .await
     .context("Délai SSH dépassé")
     .and_then(|result| result);
-    let Some(staged) = pending.staged else {
-        return result;
-    };
     if result.is_ok() {
         return result;
     }
+    let staged = match pending.staged {
+        None => return result,
+        // A lost OPEN reply gives us no proof that we own this name.
+        Some(Stage::Opening(path)) => {
+            return result.with_context(|| {
+                format!("Création temporaire incertaine. Vérifiez sur le serveur : {path}")
+            });
+        }
+        Some(Stage::Owned(path)) => path,
+    };
 
     if let Some(destination) = pending.destination {
         let reconciliation = timeout(Duration::from_secs(2), async {
@@ -327,9 +342,11 @@ async fn transfer_before(
             }
         }
     }
-    match timeout(Duration::from_secs(1), session.remove_file(staged)).await {
+    match timeout(Duration::from_secs(1), session.remove_file(&staged)).await {
         Ok(Ok(())) => result,
-        _ => result.context("Nettoyage SFTP non confirmé. Vérifiez le dossier distant."),
+        _ => result.with_context(|| {
+            format!("Nettoyage SFTP non confirmé. Vérifiez sur le serveur : {staged}")
+        }),
     }
 }
 
@@ -533,8 +550,17 @@ async fn transfer(
                 None
             };
             let temporary = format!("{}/.zed-{}", storage::parent(&path), uuid::Uuid::new_v4());
-            let mut file = create(session, &temporary).await?;
-            pending.staged = Some(temporary.clone());
+            pending.staged = Some(Stage::Opening(temporary.clone()));
+            let mut file = match create(session, &temporary).await {
+                Ok(file) => file,
+                Err(error) => {
+                    if matches!(error, SftpError::Status(_)) {
+                        pending.staged = None;
+                    }
+                    return Err(error.into());
+                }
+            };
+            pending.staged = Some(Stage::Owned(temporary.clone()));
             file.write_all(text.as_bytes()).await?;
             file.flush().await?;
             if let Some(mode) = mode {

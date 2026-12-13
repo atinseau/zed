@@ -24,6 +24,10 @@ pub(super) enum Command {
     Forward = 14,
     Outline = 15,
     ProjectSymbols = 16,
+    Definition = 17,
+    References = 18,
+    TypeDefinition = 19,
+    Implementation = 20,
 }
 
 unsafe extern "C" {
@@ -137,6 +141,10 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         14 => perform(Command::Forward, editor_id),
         15 => perform(Command::Outline, editor_id),
         16 => perform(Command::ProjectSymbols, editor_id),
+        17 => perform(Command::Definition, editor_id),
+        18 => perform(Command::References, editor_id),
+        19 => perform(Command::TypeDefinition, editor_id),
+        20 => perform(Command::Implementation, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -153,7 +161,7 @@ fn copied_block_dispatches_each_editor_command_once() {
         original.copy()
     };
     for value in [
-        1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 255,
+        1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -175,7 +183,11 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::Back, u64::MAX - 13),
             (Command::Forward, u64::MAX - 14),
             (Command::Outline, u64::MAX - 15),
-            (Command::ProjectSymbols, u64::MAX - 16)
+            (Command::ProjectSymbols, u64::MAX - 16),
+            (Command::Definition, u64::MAX - 17),
+            (Command::References, u64::MAX - 18),
+            (Command::TypeDefinition, u64::MAX - 19),
+            (Command::Implementation, u64::MAX - 20),
         ]
     );
 }

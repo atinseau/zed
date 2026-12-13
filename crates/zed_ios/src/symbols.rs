@@ -68,7 +68,7 @@ pub(super) struct Row {
     pub depth: usize,
     pub line: u32,
     pub ancestor: bool,
-    id: usize,
+    pub id: usize,
 }
 
 pub(super) struct Picker {
@@ -83,7 +83,31 @@ pub(super) struct Picker {
     pub input: String,
     cancelled: Arc<AtomicBool>,
     index: Option<Arc<Index>>,
+    pub lookup: Option<semantic::Lookup>,
     cursor: Option<usize>,
+}
+
+impl Picker {
+    pub fn lookup(previous: (bool, bool), method: Method) -> Self {
+        Self {
+            previous,
+            project: true,
+            rows: Vec::new(),
+            selected: 0,
+            pending: true,
+            message: String::new(),
+            scroll: gpui::UniformListScrollHandle::new(),
+            revision: 0,
+            input: String::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            index: None,
+            cursor: None,
+            lookup: Some(semantic::Lookup {
+                method,
+                report: None,
+            }),
+        }
+    }
 }
 
 impl Drop for Picker {
@@ -227,6 +251,7 @@ impl Workspace {
             pending: true,
             message: String::new(),
             index: None,
+            lookup: None,
             revision: 0,
             scroll: gpui::UniformListScrollHandle::new(),
             cursor,
@@ -268,6 +293,17 @@ impl Workspace {
         let Some(state) = self.symbols.as_mut() else {
             return;
         };
+        if let Some(lookup) = &state.lookup {
+            state.input = self.input.read(cx).text(cx);
+            state.revision = state.revision.wrapping_add(1);
+            state.rows = lookup.rows(&state.input);
+            state.selected = 0;
+            state
+                .scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        }
         let Some(index) = state.index.clone() else {
             return;
         };
@@ -379,14 +415,21 @@ impl Workspace {
         if self.busy || revision != state.revision || state.input != self.input.read(cx).text(cx) {
             return;
         }
-        let (Some(row), Some(index)) = (state.rows.get(i), &state.index) else {
+        let Some(row) = state.rows.get(i) else { return };
+        let dest = if let Some(lookup) = &state.lookup {
+            let Some(dest) = lookup.destination(row.id) else {
+                return;
+            };
+            dest
+        } else if let Some(index) = &state.index {
+            let start = index.outline.items[row.id].range.start;
+            project_find::Destination {
+                path: row.path.to_string(),
+                hash: index.locations[row.id].hash,
+                range: start..start,
+            }
+        } else {
             return;
-        };
-        let start = index.outline.items[row.id].range.start;
-        let dest = project_find::Destination {
-            path: row.path.to_string(),
-            hash: index.locations[row.id].hash,
-            range: start..start,
         };
         self.dismiss(window, cx);
         self.open_destination(dest, window, cx);

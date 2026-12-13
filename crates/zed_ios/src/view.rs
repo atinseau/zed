@@ -159,7 +159,9 @@ impl Workspace {
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
                 Form::Symbols => {
-                    if self.symbols.as_ref().is_some_and(|s| s.project) {
+                    if let Some(lookup) = self.symbols.as_ref().and_then(|s| s.lookup.as_ref()) {
+                        lookup.method.caption().into()
+                    } else if self.symbols.as_ref().is_some_and(|s| s.project) {
                         "Symboles du projet".into()
                     } else {
                         "Plan du fichier".into()
@@ -317,6 +319,7 @@ impl Workspace {
             }
             for (name, _, caption) in self.file_commands(false) {
                 if !read_only
+                    || Method::from_command(name).is_some()
                     || matches!(
                         name,
                         "copy-as"
@@ -1119,6 +1122,22 @@ impl Workspace {
                 commands.push(("format", "text_wrap", "Formater"));
             }
         }
+        if let Some(server) = self.navigation_server() {
+            for method in Method::ALL {
+                if method == Method::Implementation && server == "basedpyright" {
+                    continue;
+                }
+                commands.push((
+                    method.command(),
+                    if method == Method::References {
+                        "magnifying_glass"
+                    } else {
+                        "code"
+                    },
+                    method.caption(),
+                ));
+            }
+        }
         if self.history.available(true) {
             commands.push(("back", "arrow_left", "Position précédente"));
         }
@@ -1146,6 +1165,10 @@ impl Workspace {
 
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
         self.file_menu_open = false;
+        if let Some(method) = Method::from_command(command) {
+            self.navigate_symbol(method, window, cx);
+            return;
+        }
         match command {
             "save" => self.save(window, cx),
             "replace-project" => self.deploy_search(
@@ -1883,6 +1906,29 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .capture_action(
+                cx.listener(|w, _: &editor::actions::GoToDefinition, window, cx| {
+                    w.capture_navigation(Method::Definition, window, cx)
+                }),
+            )
+            .capture_action(
+                cx.listener(|w, _: &editor::actions::FindAllReferences, window, cx| {
+                    w.capture_navigation(Method::References, window, cx)
+                }),
+            )
+            .capture_action(cx.listener(
+                |w, _: &editor::actions::GoToTypeDefinition, window, cx| {
+                    w.capture_navigation(Method::TypeDefinition, window, cx)
+                },
+            ))
+            .capture_action(cx.listener(
+                |w, _: &editor::actions::GoToImplementation, window, cx| {
+                    w.capture_navigation(Method::Implementation, window, cx)
+                },
+            ))
+            .capture_action(cx.listener(|w, _: &editor::actions::Hover, window, cx| {
+                w.capture_navigation(Method::Hover, window, cx)
+            }))
             .on_action(
                 cx.listener(|workspace, action: &workspace::DeploySearch, window, cx| {
                     workspace.deploy_search(action.clone(), window, cx)
@@ -2093,6 +2139,7 @@ impl PanelAction {
             Self::File("find") => "zed_mobile::FindText buffer_search::Deploy".into(),
             Self::File("new") => "workspace::NewFile".into(),
             Self::File("copy-as") => "workspace::SaveAs".into(),
+            Self::File(command) if Method::from_command(command).is_some() => command.into(),
             Self::File(command) => format!("workspace::{command}"),
             Self::Navigate(Panel::Git) => "git_panel::ToggleFocus source control".into(),
             Self::Navigate(Panel::Search) => "pane::DeploySearch project_search::Deploy".into(),
@@ -2111,6 +2158,9 @@ impl PanelAction {
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
             Self::File("forward") => Some("⌃⇧−"),
+            Self::File(command) if Method::from_command(command).is_some() => {
+                Method::from_command(command).map(|method| method.shortcut())
+            }
             Self::File("quick-open") => Some("⌘P"),
             Self::File("outline") => Some("⇧⌘O"),
             Self::File("project-symbols") => Some("⌘T"),

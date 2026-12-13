@@ -44,11 +44,14 @@ mod project_find;
 mod recovery;
 #[path = "search.rs"]
 mod search;
+#[path = "semantic.rs"]
+pub(crate) mod semantic;
 #[cfg(target_env = "sim")]
 #[path = "smoke.rs"]
 mod smoke;
 #[path = "symbols.rs"]
 mod symbols;
+use semantic::Method;
 #[path = "view.rs"]
 mod view;
 #[cfg(target_env = "sim")]
@@ -469,6 +472,9 @@ impl Workspace {
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
             Form::Model => "Identifiant du modèle",
+            Form::Symbols if self.symbols.as_ref().is_some_and(|s| s.lookup.is_some()) => {
+                "Filtrer les résultats"
+            }
             Form::Symbols => "Chercher un symbole",
             Form::QuickOpen => "Nom ou chemin:ligne",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
@@ -548,7 +554,13 @@ impl Workspace {
                 },
             ));
             window.focus(&self.input.focus_handle(cx), cx);
-            window.request_virtual_keyboard();
+            if matches!(form, Form::Symbols)
+                && self.symbols.as_ref().is_some_and(|s| s.lookup.is_some())
+            {
+                window.dismiss_virtual_keyboard();
+            } else {
+                window.request_virtual_keyboard();
+            }
         }
         self.menu_open = false;
         self.file_menu_open = false;
@@ -994,7 +1006,7 @@ impl Workspace {
                             );
                         }
                     }
-                    Ok(Reply::Git(_) | Reply::Matches(_)) => {
+                    Ok(Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_)) => {
                         this.message("Réponse inattendue", true, cx)
                     }
                     Ok(Reply::Saved) => {
@@ -1650,6 +1662,18 @@ async fn install_editor_commands(
                             Command::Forward => workspace.navigate_history(false, window, cx),
                             Command::Outline => workspace.open_symbols(false, window, cx),
                             Command::ProjectSymbols => workspace.open_symbols(true, window, cx),
+                            Command::Definition => {
+                                workspace.navigate_symbol(Method::Definition, window, cx)
+                            }
+                            Command::References => {
+                                workspace.navigate_symbol(Method::References, window, cx)
+                            }
+                            Command::TypeDefinition => {
+                                workspace.navigate_symbol(Method::TypeDefinition, window, cx)
+                            }
+                            Command::Implementation => {
+                                workspace.navigate_symbol(Method::Implementation, window, cx)
+                            }
                             Command::QuickOpen => {
                                 workspace.open_finder(&Default::default(), window, cx)
                             }
@@ -1720,6 +1744,23 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
                     KeyBinding::new("cmd-n", NewFile, None),
                     KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
+                    KeyBinding::new("f12", editor::actions::GoToDefinition::default(), None),
+                    KeyBinding::new(
+                        "alt-shift-f12",
+                        editor::actions::FindAllReferences::default(),
+                        None,
+                    ),
+                    KeyBinding::new(
+                        "cmd-f12",
+                        editor::actions::GoToTypeDefinition::default(),
+                        None,
+                    ),
+                    KeyBinding::new(
+                        "shift-f12",
+                        editor::actions::GoToImplementation::default(),
+                        None,
+                    ),
+                    KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
                     KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
                     KeyBinding::new("cmd-shift-r", ShowServers, None),
                     KeyBinding::new("cmd-shift-p", ShowActions, None),

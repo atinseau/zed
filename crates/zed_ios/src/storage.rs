@@ -425,6 +425,19 @@ pub enum Reply {
     Saved,
     Trust(String),
     Git(source_control::Report),
+    Navigation(crate::ios::semantic::Report),
+}
+
+pub fn paired_request(server: &Remote, request: ssh::PairedRequest) -> Result<Reply> {
+    let project = server
+        .paired_project
+        .as_ref()
+        .context("Le profil Ce Mac est requis.")?;
+    let pair = paired().context("Relancez mac-ssh.sh")?;
+    ensure!(project.id == pair.project_id, "Le dossier Ce Mac a changé");
+    project.request(server, pair, |remote, pin| {
+        ssh::paired(remote, pin, request)
+    })
 }
 
 pub fn git(project: &Project, request: source_control::Request) -> Result<source_control::Report> {
@@ -434,16 +447,11 @@ pub fn git(project: &Project, request: source_control::Request) -> Result<source
             source_control::execute(&projects().join(&local.name), request)
         }
         Project::Server(server) => {
-            let paired_project = server.paired_project.as_ref().context(
-                "Git distant nécessite le profil Ce Mac. Ce serveur ne fournit que SFTP.",
-            )?;
-            let pair = paired().context("Relancez mac-ssh.sh")?;
             ensure!(
-                paired_project.id == pair.project_id,
-                "Le dossier Ce Mac a changé"
+                server.is_paired(),
+                "Git distant nécessite le profil Ce Mac. Ce serveur ne fournit que SFTP."
             );
-            let reply = paired_project
-                .request(server, pair, |remote, pin| ssh::git(remote, pin, request))?;
+            let reply = paired_request(server, ssh::PairedRequest::Git(request))?;
             let Reply::Git(report) = reply else {
                 anyhow::bail!("Connexion Git non vérifiée")
             };

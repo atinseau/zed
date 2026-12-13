@@ -2696,6 +2696,11 @@ async fn remote_replacement(
             );
         }
         workspace.dismiss(window, cx);
+        workspace.close(0, window, cx);
+        Ok(())
+    })??;
+    semantic_navigation(view, cx).await?;
+    view.update_in(cx, |workspace, window, cx| -> Result<()> {
         workspace.settings = WorkspaceSettings::default();
         workspace.open_project(previous, window, cx);
         Ok(())
@@ -3167,5 +3172,292 @@ async fn symbol_navigation(
     eprintln!(
         "ZED_IOS_SYMBOLS_OK UIKit · touch · Rust draft · ancestor · Python · ignored · stale"
     );
+    Ok(())
+}
+
+async fn semantic_navigation(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let pair = storage::paired().context("Mac LSP")?;
+    let project = Project::Server(pair.server);
+    let main = "dashboard.py";
+    let original = "# Tableau de bord\r\n";
+    let draft = "from pricing import total\nprint('🍎', total(3))\n";
+    let offset = "# Tableau de bord\nfrom pricing import total\nprint('🍎', to"
+        .encode_utf16()
+        .count();
+    let executor = cx.background_executor().clone();
+    let request = async |path: &'static str, op: Operation| -> Result<Reply> {
+        let project = project.clone();
+        let pin = pair.pin.clone();
+        executor
+            .spawn(async move { storage::perform(&project, path, &op, Some(pin)) })
+            .await
+    };
+    for (path, text) in [
+        (main, original),
+        (
+            "pricing.py",
+            "# Prix TTC\r\ndef total(quantity: int) -> int:\r\n    return quantity * 15\r\n",
+        ),
+        (
+            "checkout.py",
+            "from pricing import total\namount = total(2)\n",
+        ),
+        (
+            "archive.py",
+            "def total():\n    return 0\nprevious = total()\n",
+        ),
+    ] {
+        ensure!(matches!(
+            request(path, Operation::Copy(text.into())).await?,
+            Reply::Created(_)
+        ));
+    }
+    view.update_in(cx, |w, window, cx| w.choose(main.into(), false, window, cx))?;
+    wait_for_storage(view, cx).await?;
+    let (editor, commands) = view.update_in(cx, |w, window, cx| -> Result<_> {
+        let editor = w.tabs.first().context("Python tab")?.editor.clone();
+        ensure!(
+            w.navigation_server() == Some("basedpyright"),
+            "No LSP {}",
+            w.notice
+        );
+        editor.update(cx, |editor, cx| {
+            let end = editor.text(cx).encode_utf16().count();
+            editor.set_selected_text_range(end..end, window, cx);
+            editor.replace_text_in_range(None, draft, window, cx);
+            editor.set_selected_text_range(offset..offset, window, cx);
+        });
+        window.request_virtual_keyboard();
+        Ok((editor, EditorCommands::for_window(window).context("UIKit")?))
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::Definition)?;
+    for _ in 0..2100 {
+        if view.read_with(cx, |w, _| {
+            !w.busy && w.symbols.as_ref().is_none_or(|s| !s.pending)
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let tab = w.tabs.get(w.active).context("Definition")?;
+        ensure!(
+            tab.path == "pricing.py" && w.tabs.len() == 2,
+            "Definition {} {} {:?}",
+            tab.path,
+            w.notice,
+            w.symbols.as_ref().map(|s| (&s.message, s.rows.len()))
+        );
+        let pos = tab
+            .editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Definition cursor")?
+            .range;
+        let target = "# Prix TTC\ndef ".encode_utf16().count();
+        ensure!(pos == (target..target), "Definition cursor {pos:?}");
+        w.navigate_history(true, window, cx);
+        ensure!(w.tabs[w.active].path == main && w.tabs[w.active].dirty);
+        let back = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("History cursor")?
+            .range;
+        ensure!(back == (offset..offset), "LSP back {back:?}");
+        window.request_virtual_keyboard();
+        Ok(())
+    })??;
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    commands.send(Command::References)?;
+    wait_symbols(view, cx, "").await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let state = w.symbols.as_ref().context("LSP references")?;
+        ensure!(
+            state.rows.len() == 5 && state.rows.iter().all(|r| r.path.as_ref() != "archive.py"),
+            "LSP references {} {:?}",
+            state.message,
+            state
+                .rows
+                .iter()
+                .map(|r| (&r.path, r.line))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_LSP_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_LSP_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| {
+        w.input.update(cx, |input, cx| {
+            input.set_text("checkout amount", window, cx)
+        });
+    })?;
+    wait_symbols(view, cx, "checkout amount").await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.symbols.as_ref().context("Filtered references")?;
+        ensure!(state.rows.len() == 1 && state.rows[0].line == 2);
+        w.symbol_key(Command::Confirm, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let tab = w.tabs.get(w.active).context("Reference")?;
+        ensure!(
+            tab.path == "checkout.py",
+            "LSP target {} {}",
+            tab.path,
+            w.notice
+        );
+        let range = tab
+            .editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Selected reference")?
+            .range;
+        ensure!(tab.editor.read(cx).text(cx).get(range) == Some("total"));
+        w.close(w.active, window, cx);
+        w.close(1, window, cx);
+        w.close(0, window, cx);
+        w.discard(window, cx);
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    ensure!(
+        matches!(request(main,Operation::Read).await?,Reply::Document(text,..) if text==original)
+    );
+    typescript_navigation(view, cx).await?;
+    eprintln!(
+        "ZED_IOS_LSP_OK basedpyright · UIKit F12 · back · references · homonym · UTF-16 · CRLF · draft unchanged"
+    );
+    Ok(())
+}
+
+async fn typescript_navigation(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let source = concat!(
+        "interface Cache { get(): number }\n",
+        "class Live implements Cache { get(){ return 1 } }\n",
+        "const instance: Cache = new Live()\n",
+        "instance.get()\n"
+    );
+    let pair = storage::paired().context("Mac LSP")?;
+    let project = Project::Server(pair.server);
+    let path = "cache.ts";
+    let creation = cx
+        .background_executor()
+        .spawn(async move {
+            storage::perform(
+                &project,
+                path,
+                &Operation::Copy(source.into()),
+                Some(pair.pin),
+            )
+        })
+        .await?;
+    ensure!(matches!(creation, Reply::Created(_)));
+    view.update_in(cx, |w, window, cx| w.choose(path.into(), false, window, cx))?;
+    wait_for_storage(view, cx).await?;
+    let (editor, commands) = view.update_in(cx, |w, window, _| -> Result<_> {
+        let tab = w.tabs.first().context("TypeScript tab")?;
+        ensure!(tab.path == path && w.navigation_server() == Some("vtsls"));
+        window.request_virtual_keyboard();
+        Ok((
+            tab.editor.clone(),
+            EditorCommands::for_window(window).context("UIKit")?,
+        ))
+    })??;
+    for (command, symbol, target) in [
+        (Command::TypeDefinition, "instance", "Cache"),
+        (Command::Implementation, "Cache", "Live"),
+    ] {
+        view.update_in(cx, |_, window, cx| -> Result<()> {
+            let offset = source.rfind(symbol).context("Target")? + 1;
+            editor.update(cx, |e, cx| {
+                e.set_selected_text_range(offset..offset, window, cx)
+            });
+            window.request_virtual_keyboard();
+            cx.notify();
+            Ok(())
+        })??;
+        wait_responder(&commands, editor.entity_id(), true, cx).await?;
+        commands.send(command)?;
+        for _ in 0..2100 {
+            if view.read_with(cx, |w, _| {
+                !w.busy && w.symbols.as_ref().is_none_or(|s| !s.pending)
+            })? {
+                break;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        view.update_in(cx, |w, window, cx| -> Result<()> {
+            // The global interface also merges with Cache in lib.dom.d.ts.
+            // That declaration must not be opened outside the paired root.
+            if command == Command::TypeDefinition {
+                let state = w
+                    .symbols
+                    .as_ref()
+                    .context("External definition should require a choice")?;
+                let report = state
+                    .lookup
+                    .as_ref()
+                    .and_then(|lookup| lookup.report.as_ref())
+                    .context("Type report")?;
+                ensure!(
+                    report.partial && state.rows.len() == 1 && state.rows[0].path.as_ref() == path,
+                    "Type not confined to project"
+                );
+                w.symbol_key(Command::Confirm, window, cx);
+            }
+            let range = editor
+                .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+                .context("TypeScript selection")?
+                .range;
+            let position = source.find(target).context("Type definition")?;
+            ensure!(
+                w.form.is_none() && range == (position..position),
+                "{command:?} {range:?} expected {position} {:?} {}",
+                w.symbols.as_ref().map(|s| (&s.message, s.rows.len())),
+                w.notice
+            );
+            window.request_virtual_keyboard();
+            Ok(())
+        })??;
+    }
+    wait_responder(&commands, editor.entity_id(), true, cx).await?;
+    view.update_in(cx, |_, window, cx| {
+        window.dispatch_action(Box::new(editor::actions::Hover), cx)
+    })?;
+    wait_symbols(view, cx, "").await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let state = w.symbols.as_ref().context("Documentation")?;
+        let report = state
+            .lookup
+            .as_ref()
+            .and_then(|lookup| lookup.report.as_ref())
+            .with_context(|| format!("Documentation {}", state.message))?;
+        ensure!(
+            report.server == "vtsls" && report.description.contains("Live"),
+            "Documentation {}",
+            report.description
+        );
+        w.dismiss(window, cx);
+        ensure!(!w.tabs[0].dirty && editor.read(cx).text(cx) == source);
+        w.close(0, window, cx);
+        ensure!(w.tabs.is_empty());
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    eprintln!("ZED_IOS_TYPESCRIPT_OK vtsls · type · implementation · GPUI hover");
     Ok(())
 }

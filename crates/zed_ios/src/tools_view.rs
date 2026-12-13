@@ -1093,9 +1093,58 @@ impl Workspace {
                 )
                 .size(px(44.)),
             );
-        let mut panel = panel.child(header);
+        let mut panel = if state
+            .lookup
+            .as_ref()
+            .is_some_and(|l| l.method == Method::Hover)
+        {
+            panel
+        } else {
+            panel.child(header)
+        };
         if state.pending {
-            return panel.child(note("Analyse des symboles…", BLUE));
+            return panel.child(note(
+                if state.lookup.is_some() {
+                    "Analyse sur le Mac…"
+                } else {
+                    "Analyse des symboles…"
+                },
+                BLUE,
+            ));
+        }
+        if let Some(lookup) = &state.lookup {
+            let Some(report) = &lookup.report else {
+                return panel.child(note(state.message.clone(), ORANGE));
+            };
+            if report.partial {
+                panel = panel.child(note("Résultats partiels · Périmètre du projet", ORANGE))
+            }
+            if lookup.method == Method::Hover {
+                return panel.child(note(report.server.clone(), BLUE)).child(
+                    div()
+                        .id("hover-documentation")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(note(
+                            if report.description.is_empty() {
+                                "Aucune documentation".into()
+                            } else {
+                                report.description.clone()
+                            },
+                            TEXT,
+                        )),
+                );
+            }
+            panel = panel.child(note(
+                format!(
+                    "{} · {} résultat{}",
+                    report.server,
+                    state.rows.len(),
+                    if state.rows.len() > 1 { "s" } else { "" }
+                ),
+                MUTED,
+            ));
         }
         if !state.message.is_empty() {
             panel = panel.child(note(state.message.clone(), ORANGE))

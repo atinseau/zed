@@ -1,0 +1,276 @@
+use super::*;
+use editor::ToOffset;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Method {
+    Definition,
+    References,
+    TypeDefinition,
+    Implementation,
+    Hover,
+}
+
+impl Method {
+    pub const ALL: [Self; 5] = [
+        Self::Definition,
+        Self::References,
+        Self::TypeDefinition,
+        Self::Implementation,
+        Self::Hover,
+    ];
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Definition => "editor::GoToDefinition",
+            Self::References => "editor::FindAllReferences",
+            Self::TypeDefinition => "editor::GoToTypeDefinition",
+            Self::Implementation => "editor::GoToImplementation",
+            Self::Hover => "editor::Hover",
+        }
+    }
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::Definition => "Aller à la définition",
+            Self::References => "Trouver les références",
+            Self::TypeDefinition => "Définition du type",
+            Self::Implementation => "Implémentations",
+            Self::Hover => "Documentation",
+        }
+    }
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Definition => "F12",
+            Self::References => "⌥⇧F12",
+            Self::TypeDefinition => "⌘F12",
+            Self::Implementation => "⇧F12",
+            Self::Hover => "⌘K ⌘I",
+        }
+    }
+    pub fn from_command(command: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.command() == command)
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Request {
+    path: String,
+    method: Method,
+    offset: usize,
+    buffers: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Hit {
+    path: String,
+    start: usize,
+    end: usize,
+    hash: [u8; 32],
+    line: u32,
+    preview: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Report {
+    pub server: String,
+    pub partial: bool,
+    pub description: String,
+    hits: Vec<Hit>,
+}
+
+pub(super) struct Lookup {
+    pub method: Method,
+    pub report: Option<Report>,
+}
+
+impl Lookup {
+    pub fn destination(&self, id: usize) -> Option<project_find::Destination> {
+        let hit = self.report.as_ref()?.hits.get(id)?;
+        let end = if self.method == Method::References {
+            hit.end
+        } else {
+            hit.start
+        };
+        Some(project_find::Destination {
+            path: hit.path.clone(),
+            range: hit.start..end,
+            hash: hit.hash,
+        })
+    }
+
+    pub fn rows(&self, filter: &str) -> Vec<symbols::Row> {
+        let Some(report) = &self.report else {
+            return Vec::new();
+        };
+        let query = filter.to_lowercase();
+        report
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| {
+                if query.is_empty() {
+                    return true;
+                }
+                let haystack = format!("{} {}", hit.path, hit.preview).to_lowercase();
+                query.split_whitespace().all(|word| haystack.contains(word))
+            })
+            .map(|(id, hit)| symbols::Row {
+                label: hit.preview.clone().into(),
+                path: hit.path.as_str().into(),
+                line: hit.line,
+                depth: 0,
+                ancestor: false,
+                id,
+            })
+            .collect()
+    }
+}
+
+fn server_name(path: &str) -> Option<&'static str> {
+    match languages::name(path) {
+        "TypeScript" | "JavaScript" | "TSX" => Some("vtsls"),
+        "Python" if !path.ends_with(".mpy") => Some("basedpyright"),
+        _ => None,
+    }
+}
+
+fn cursor(tab: &Document, cx: &App) -> usize {
+    let editor = tab.editor.read(cx);
+    editor
+        .selections
+        .newest_anchor()
+        .head()
+        .to_offset(&editor.buffer().read(cx).read(cx))
+        .0
+}
+
+impl Workspace {
+    pub(super) fn navigation_server(&self) -> Option<&'static str> {
+        if !matches!(&self.project,Some(Project::Server(remote)) if remote.is_paired()) {
+            return None;
+        }
+        server_name(&self.tabs.get(self.active)?.path)
+    }
+
+    pub(super) fn capture_navigation(
+        &mut self,
+        method: Method,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.navigation_server().is_none() || !self.accepts_editor_commands(window, cx) {
+            cx.propagate();
+            return;
+        }
+        cx.stop_propagation();
+        self.navigate_symbol(method, window, cx);
+    }
+
+    pub(super) fn navigate_symbol(
+        &mut self,
+        method: Method,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.form.is_some() {
+            return;
+        }
+        let Some(name) = self.navigation_server() else {
+            self.message(
+                "Ouvrez un fichier Python, JavaScript ou TypeScript sur Ce Mac",
+                false,
+                cx,
+            );
+            return;
+        };
+        let Some(Project::Server(remote)) = self.project.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let editor_id = tab.editor.entity_id();
+        let offset = cursor(tab, cx);
+        let request = Request {
+            path: tab.path.clone(),
+            method,
+            offset,
+            buffers: self
+                .tabs
+                .iter()
+                .filter(|doc| server_name(&doc.path) == Some(name))
+                .map(|doc| (doc.path.clone(), doc.editor.read(cx).text(cx)))
+                .collect(),
+        };
+        let digest = crate::project_search::hash(&tab.editor.read(cx).text(cx));
+        self.symbols = Some(symbols::Picker::lookup(
+            (self.sidebar, self.compact_panel),
+            method,
+        ));
+        self.sidebar = true;
+        self.compact_panel = true;
+        self.present(Form::Symbols, window, cx);
+        let owner = self.input.entity_id();
+        let job = cx.background_spawn(async move {
+            let Reply::Navigation(report) =
+                storage::paired_request(&remote, ssh::PairedRequest::Navigation(request))?
+            else {
+                anyhow::bail!("Connexion Ce Mac non vérifiée")
+            };
+            ensure!(
+                report.server == name && report.hits.len() <= 300,
+                "Réponse inattendue du serveur de langage"
+            );
+            for hit in &report.hits {
+                storage::validate(&hit.path)?;
+                ensure!(
+                    server_name(&hit.path) == Some(name) && hit.line > 0 && hit.start <= hit.end,
+                    "Position invalide"
+                );
+            }
+            anyhow::Ok(report)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            if let Err(error) = view.update_in(cx, |w, window, cx| {
+                if !matches!(w.form, Some(Form::Symbols)) || w.input.entity_id() != owner {
+                    return;
+                }
+                let Some(state) = w.symbols.as_mut() else {
+                    return;
+                };
+                let Some(lookup) = state.lookup.as_mut() else {
+                    return;
+                };
+                state.pending = false;
+                cx.notify();
+                if !w.tabs.get(w.active).is_some_and(|tab| {
+                    tab.editor.entity_id() == editor_id
+                        && cursor(tab, cx) == offset
+                        && crate::project_search::hash(&tab.editor.read(cx).text(cx)) == digest
+                }) {
+                    state.message = "Le document a changé · Relancez la recherche".into();
+                    return;
+                }
+                match result {
+                    Err(error) => state.message = error.to_string(),
+                    Ok(report) => {
+                        let jump = method != Method::References
+                            && !report.partial
+                            && report.hits.len() == 1
+                            && w.input.read(cx).text(cx).is_empty();
+                        lookup.report = Some(report);
+                        w.filter_symbols(cx);
+                        if jump {
+                            w.symbol_key(Command::Confirm, window, cx)
+                        }
+                    }
+                }
+            }) {
+                eprintln!("Navigation: {error}");
+            }
+        })
+        .detach();
+    }
+}

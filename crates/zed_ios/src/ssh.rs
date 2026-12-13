@@ -184,7 +184,12 @@ async fn create(
         .await
 }
 
-pub fn git(server: &Remote, pin: String, command: crate::source_control::Request) -> Result<Reply> {
+pub enum PairedRequest {
+    Git(crate::source_control::Request),
+    Navigation(crate::ios::semantic::Request),
+}
+
+pub fn paired(server: &Remote, pin: String, command: PairedRequest) -> Result<Reply> {
     ensure!(server.is_paired(), "Profil Ce Mac requis");
     run_request(request(
         server,
@@ -200,7 +205,7 @@ async fn request(
     relative_path: &str,
     operation: &Operation,
     pin: Option<String>,
-    git: Option<crate::source_control::Request>,
+    service: Option<PairedRequest>,
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let observed = Arc::new(OnceLock::new());
@@ -239,37 +244,48 @@ async fn request(
             "Clé refusée. Autorisez la clé publique de cet iPhone."
         );
         let channel = ssh.channel_open_session().await?;
-        if git.is_some() {
-            channel.request_subsystem(true, "zed-git").await?;
-        } else {
-            channel.request_subsystem(true, "sftp").await?;
-        }
+        let subsystem = match &service {
+            Some(PairedRequest::Git(_)) => "zed-git",
+            Some(PairedRequest::Navigation(_)) => "zed-navigation",
+            None => "sftp",
+        };
+        channel.request_subsystem(true, subsystem).await?;
         anyhow::Ok(channel.into_stream())
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = if let Some(request) = git {
+    let result = if let Some(request) = service {
+        let (data, limit, service_name) = match &request {
+            PairedRequest::Git(q) => (serde_json::to_vec(q)?, 16384, "Git"),
+            PairedRequest::Navigation(q) => (serde_json::to_vec(q)?, 4 * 1024 * 1024, "Navigation"),
+        };
         timeout_at(deadline, async {
             let mut stream = stream;
-            let data = serde_json::to_vec(&request)?;
-            ensure!(data.len() <= 16384, "Requête Git trop longue");
+            ensure!(data.len() <= limit, "Requête {service_name} trop longue");
             stream.write_all(&(data.len() as u32).to_be_bytes()).await?;
             stream.write_all(&data).await?;
             stream.flush().await?;
-            let size = stream
-                .read_u32()
-                .await
-                .context("Git indisponible. Relancez le serveur Mac mis à jour.")?
-                as usize;
-            ensure!(size <= 2 * 1024 * 1024, "Réponse Git trop longue");
+            let size = stream.read_u32().await.with_context(|| {
+                format!("{service_name} indisponible. Relancez le serveur Mac mis à jour.")
+            })? as usize;
+            ensure!(
+                size <= 2 * 1024 * 1024,
+                "Réponse {service_name} trop longue"
+            );
             let mut data = vec![0; size];
             stream.read_exact(&mut data).await?;
-            let response: std::result::Result<crate::source_control::Report, String> =
-                serde_json::from_slice(&data)?;
-            response.map(Reply::Git).map_err(anyhow::Error::msg)
+            let result = match request {
+                PairedRequest::Git(_) => {
+                    serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Git)
+                }
+                PairedRequest::Navigation(_) => {
+                    serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Navigation)
+                }
+            };
+            result.map_err(anyhow::Error::msg)
         })
         .await
-        .context("Délai Git dépassé. Actualisez le dépôt.")?
+        .with_context(|| format!("Délai {service_name} dépassé."))?
     } else if matches!(
         operation,
         Operation::Search(_) | Operation::List | Operation::NewFile | Operation::NewFolder

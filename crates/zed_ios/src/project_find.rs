@@ -235,7 +235,11 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if tab.path != hit.path || hash(&tab.editor.read(cx).text(cx)) != hit.hash {
+        let content = tab.editor.read(cx).text(cx);
+        if tab.path != hit.path
+            || hash(&content) != hit.hash
+            || content.get(hit.range.clone()).is_none()
+        {
             self.message("Résultat périmé · Relancez la recherche", true, cx);
             return;
         }

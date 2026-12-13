@@ -19,6 +19,10 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedForward = 14,
     ZedOutline = 15,
     ZedProjectSymbols = 16,
+    ZedDefinition = 17,
+    ZedReferences = 18,
+    ZedTypeDefinition = 19,
+    ZedImplementation = 20,
 };
 
 @class ZedEditorController;
@@ -90,6 +94,10 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
     if (action == @selector(zedSave:) || action == @selector(zedUndo:) || action == @selector(zedRedo:) ||
         action == @selector(zedPalette:) || action == @selector(zedFindProject:) ||
         action == @selector(zedQuickOpen:) || action == @selector(zedGoToLine:) || action == @selector(zedReplaceProject:) ||
+        action == @selector(zedDefinition:) ||
+        action == @selector(zedReferences:) ||
+        action == @selector(zedTypeDefinition:) ||
+        action == @selector(zedImplementation:) ||
         action == @selector(zedOutline:) || action == @selector(zedProjectSymbols:) ||
         action == @selector(zedBack:) || action == @selector(zedForward:)) {
         return [self zedCanEdit];
@@ -108,6 +116,22 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedRedo:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedRedo, self.editorHistory.editorID);
+}
+
+- (void)zedDefinition:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedDefinition, self.editorHistory.editorID);
+}
+
+- (void)zedReferences:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedReferences, self.editorHistory.editorID);
+}
+
+- (void)zedTypeDefinition:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedTypeDefinition, self.editorHistory.editorID);
+}
+
+- (void)zedImplementation:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedImplementation, self.editorHistory.editorID);
 }
 
 - (void)zedOutline:(id)sender {
@@ -201,6 +225,10 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Remplacer dans le projet", @selector(zedReplaceProject:), @"h", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Position précédente", @selector(zedBack:), @"-", UIKeyModifierControl),
         editorCommand(@"Position suivante", @selector(zedForward:), @"-", UIKeyModifierControl | UIKeyModifierShift),
+        editorCommand(@"Aller à la définition", @selector(zedDefinition:), UIKeyInputF12, 0),
+        editorCommand(@"Trouver les références", @selector(zedReferences:), UIKeyInputF12, UIKeyModifierAlternate | UIKeyModifierShift),
+        editorCommand(@"Définition du type", @selector(zedTypeDefinition:), UIKeyInputF12, UIKeyModifierCommand),
+        editorCommand(@"Implémentations", @selector(zedImplementation:), UIKeyInputF12, UIKeyModifierShift),
         editorCommand(@"Plan du fichier", @selector(zedOutline:), @"o", UIKeyModifierCommand | UIKeyModifierShift),
         editorCommand(@"Symboles du projet", @selector(zedProjectSymbols:), @"t", UIKeyModifierCommand),
         editorCommand(@"Ouverture rapide", @selector(zedQuickOpen:), @"p", UIKeyModifierCommand),
@@ -259,7 +287,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 12) return false;
+    if (controller.editorCommands.count != 16) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -293,6 +321,10 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     NSString *input;
     UIKeyModifierFlags flags = UIKeyModifierCommand;
     switch (command) {
+        case ZedDefinition: action = @selector(zedDefinition:); input = UIKeyInputF12; flags = 0; break;
+        case ZedReferences: action = @selector(zedReferences:); input = UIKeyInputF12; flags = UIKeyModifierAlternate | UIKeyModifierShift; break;
+        case ZedTypeDefinition: action = @selector(zedTypeDefinition:); input = UIKeyInputF12; flags = UIKeyModifierCommand; break;
+        case ZedImplementation: action = @selector(zedImplementation:); input = UIKeyInputF12; flags = UIKeyModifierShift; break;
         case ZedOutline: action = @selector(zedOutline:); input = @"o"; flags |= UIKeyModifierShift; break;
         case ZedProjectSymbols: action = @selector(zedProjectSymbols:); input = @"t"; break;
         case ZedQuickOpen: action = @selector(zedQuickOpen:); input = @"p"; break;

@@ -262,6 +262,9 @@ pub(super) fn test_stage(
     let stage = std::env::var("ZED_IOS_RECOVERY_STAGE")?;
     let name = format!("QA-{id}");
     let path = "duo.txt".to_owned();
+    if stage.starts_with("layout-") {
+        return tab_session::restart(stage, id, workspace, window, cx);
+    }
     match stage.as_str() {
         "local" | "discard" | "save" | "race" | "thread-save" | "thread-open" => {
             let project = Project::local(name);

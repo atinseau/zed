@@ -83,7 +83,7 @@ impl std::ops::DerefMut for WorkspaceSettings {
 impl WorkspaceSettings {
     pub(super) fn load() -> Result<Self> {
         // Path::exists also returns false for access errors and dangling links.
-        match std::fs::symlink_metadata(storage::data().join("settings.json")) {
+        match std::fs::symlink_metadata(storage::settings_path()) {
             Ok(metadata) => ensure!(metadata.is_file(), "Fichier de réglages non valide"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -107,6 +107,7 @@ impl WorkspaceSettings {
             pins: self.pins.clone(),
             recent: self.recent.clone(),
             open_tabs: self.open_tabs.clone(),
+            layout: self.layout.clone(),
             editor_theme: self.editor_theme.clone(),
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),

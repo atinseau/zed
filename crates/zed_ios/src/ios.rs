@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "tab_session.rs"]
+pub(crate) mod tab_session;
 #[path = "thread_history.rs"]
 mod thread_history;
 use anyhow::{Context as _, Result, ensure};
@@ -81,6 +83,8 @@ actions!(
 );
 
 enum Completion {
+    Reopen(Box<tab_session::Closed>),
+    RevealTab(gpui::EntityId),
     Navigate(Box<navigation::Move>),
     Jump(finder::Position),
     Save(PendingSave),
@@ -89,7 +93,7 @@ enum Completion {
 struct PendingSave {
     editor: Entity<Editor>,
     snapshot: language::TextBufferSnapshot,
-    close: bool,
+    close: Option<tab_session::Batch>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +123,7 @@ impl LineEndings {
 }
 
 struct Document {
+    pinned: bool,
     blame: blame::State,
     journal: recovery::Journal,
     thread: agent::Thread,
@@ -215,7 +220,7 @@ enum Form {
     Address,
     Find,
     Trust(Remote, String),
-    Close(Entity<Editor>, String),
+    Close(Entity<Editor>, String, tab_session::Batch),
     Copy,
 }
 
@@ -349,6 +354,7 @@ struct Workspace {
     split: Option<view::panes::Split>,
     market: market::Market,
     history_queue: thread_history::Queue,
+    position_task: Option<gpui::Task<()>>,
     settings: WorkspaceSettings,
     profiles: Profiles,
     project: Option<Project>,
@@ -363,6 +369,9 @@ struct Workspace {
     directory: String,
     entries: Vec<Entry>,
     tabs: Vec<Document>,
+    closed: VecDeque<tab_session::Closed>,
+    alternate: Option<gpui::EntityId>,
+    file_scroll: gpui::ScrollHandle,
     tab_scroll: gpui::ScrollHandle,
     palette: palette::Palette,
     action_scroll: gpui::ScrollHandle,
@@ -407,6 +416,7 @@ impl Workspace {
             snippets: Default::default(),
             snippet_sheet: None,
             settings,
+            position_task: None,
             git_report: None,
             git_error: String::new(),
             profiles: Profiles::default(),
@@ -429,6 +439,9 @@ impl Workspace {
             directory: String::new(),
             entries: vec![],
             tabs: vec![],
+            closed: VecDeque::new(),
+            alternate: None,
+            file_scroll: gpui::ScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             palette: Default::default(),
             action_scroll: gpui::ScrollHandle::new(),
@@ -1035,7 +1048,7 @@ impl Workspace {
         Ok(())
     }
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Form::Close(editor, _)) = self.form.clone() else {
+        let Some(Form::Close(editor, _, remaining)) = self.form.clone() else {
             return;
         };
         self.dismiss(window, cx);
@@ -1043,7 +1056,7 @@ impl Workspace {
             if index != self.active {
                 self.activate(index, window, cx);
             }
-            self.save_document(true, window, cx);
+            self.save_document(Some(remaining), window, cx);
         }
     }
 
@@ -1051,7 +1064,7 @@ impl Workspace {
         if self.busy {
             return;
         }
-        let Some(Form::Close(editor, _)) = self.form.clone() else {
+        let Some(Form::Close(editor, _, remaining)) = self.form.clone() else {
             return;
         };
         self.dismiss(window, cx);
@@ -1059,6 +1072,7 @@ impl Workspace {
             self.tabs[index].dirty = false;
             self.tabs[index].checkpoint(matches!(self.project, Some(Project::Server(_))), cx);
             self.close(index, window, cx);
+            self.continue_close(remaining, window, cx);
         }
     }
 
@@ -1191,6 +1205,8 @@ impl Workspace {
                             }
                             this.invalidate_html();
                             this.split = None;
+                            this.closed.clear();
+                            this.alternate = None;
                             this.tabs.clear();
                             this.skipped.clear();
                             this.active = 0;
@@ -1202,6 +1218,28 @@ impl Workspace {
                             this.project = Some(project);
                             this.git_report = None;
                             this.git_error.clear();
+                        }
+                        if let Some(Completion::RevealTab(id)) = completion {
+                            let Some(tab) = this
+                                .tabs
+                                .get(this.active)
+                                .filter(|tab| tab.editor.entity_id() == id)
+                            else {
+                                cx.notify();
+                                return;
+                            };
+                            let Some(i) = entries
+                                .iter()
+                                .position(|entry| !entry.folder && entry.name == leaf(&tab.path))
+                            else {
+                                this.message("Fichier absent de ce dossier", true, cx);
+                                return;
+                            };
+                            // The first row contains the Open and Search controls.
+                            this.file_scroll.scroll_to_item(i + 1);
+                            window.dismiss_virtual_keyboard();
+                        } else if this.directory != path {
+                            this.file_scroll.scroll_to_item(0);
                         }
                         this.directory = path;
                         this.entries = entries;
@@ -1230,6 +1268,8 @@ impl Workspace {
                         this.history.replaying = false;
                         if let Some(Completion::Navigate(step)) = completion {
                             this.finish_navigation(*step, window, cx);
+                        } else if let Some(Completion::Reopen(closed)) = completion {
+                            this.reopened(*closed, window, cx);
                         } else if let Some(Completion::Jump(position)) = completion {
                             this.jump(position, window, cx);
                         } else if let Some(Completion::Reveal(hit)) = completion {
@@ -1334,6 +1374,15 @@ impl Workspace {
         {
             *last = active.path.clone();
         }
+        if let Some(peer) = self.split.as_ref().and_then(|s| s.other_index(self))
+            && !paths.contains(&self.tabs[peer].path)
+            && let Some(slot) = paths
+                .iter_mut()
+                .rev()
+                .find(|p| **p != self.tabs[self.active].path)
+        {
+            *slot = self.tabs[peer].path.clone();
+        }
         paths
     }
 
@@ -1342,7 +1391,9 @@ impl Workspace {
             return;
         }
         if let Some(Project::Local(local)) = &self.project {
-            self.settings.open_tabs = self.session_paths();
+            let paths = self.session_paths();
+            self.settings.layout = self.layout_snapshot(&local.name, &paths, cx);
+            self.settings.open_tabs = paths;
             self.settings.recent = Some((
                 local.name.clone(),
                 self.tabs
@@ -1359,6 +1410,7 @@ impl Workspace {
         }
         if index != self.active {
             self.record_location(cx);
+            self.alternate = self.tabs.get(self.active).map(|t| t.editor.entity_id());
             self.select_pane_tab(index, window, cx);
             self.invalidate_html();
         }
@@ -1390,6 +1442,7 @@ impl Workspace {
                 Form::Close(
                     self.tabs[index].editor.clone(),
                     self.tabs[index].path.clone(),
+                    Default::default(),
                 ),
                 window,
                 cx,
@@ -1408,6 +1461,7 @@ impl Workspace {
                 self.active = peer;
             }
         }
+        self.note_closed(index, cx);
         let closed = self.tabs.remove(index).editor.entity_id();
         for tab in &mut self.tabs {
             tab.thread.attachments.retain(|id| *id != closed);
@@ -1468,6 +1522,7 @@ impl Workspace {
             self.activate(index, window, cx);
             return;
         }
+        self.forget_closed(&path);
         self.skipped.retain(|skipped| skipped != &path);
         let document = self.create_document(path, text, false, window, cx);
         self.tabs.push(document);
@@ -1542,6 +1597,17 @@ impl Workspace {
             &editor,
             window,
             |this, editor, event: &EditorEvent, window, cx| {
+                if matches!(
+                    event,
+                    EditorEvent::SelectionsChanged { local: true }
+                        | EditorEvent::ScrollPositionChanged { local: true, .. }
+                ) && this
+                    .tabs
+                    .get(this.active)
+                    .is_some_and(|t| t.editor == *editor)
+                {
+                    this.queue_positions(cx);
+                }
                 if !matches!(event, EditorEvent::BufferEdited) {
                     return;
                 }
@@ -1575,6 +1641,7 @@ impl Workspace {
             },
         );
         Document {
+            pinned: false,
             blame: Default::default(),
             journal: Default::default(),
             thread: Default::default(),
@@ -1624,8 +1691,12 @@ impl Workspace {
             };
             let dirty = tab.dirty;
             self.message(notice, dirty, cx);
-            if close && unchanged && !dirty {
+            if let Some(remaining) = close
+                && unchanged
+                && !dirty
+            {
                 self.close(index, window, cx);
+                self.continue_close(remaining, window, cx);
             } else if !dirty && self.panel == Panel::Git && self.sidebar && self.wide_layout(window)
             {
                 self.run_git(GitCommand::Status, cx);
@@ -1633,10 +1704,15 @@ impl Workspace {
         }
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_document(false, window, cx);
+        self.save_document(None, window, cx);
     }
 
-    fn save_document(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_document(
+        &mut self,
+        close: Option<tab_session::Batch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.html_format_pending() {
             self.message("Formatage en cours. Réessayez ensuite.", true, cx);
             return;
@@ -1897,6 +1973,7 @@ impl Workspace {
     }
 
     fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.position_task = None;
         self.busy = true;
         self.restore_next_tab(session, Vec::new(), window, cx);
     }
@@ -1934,6 +2011,8 @@ impl Workspace {
         self.skipped = session.skipped;
         // Theme and HTML restoration can finish while these tabs are still private.
         self.split = None;
+        self.closed.clear();
+        self.alternate = None;
         self.tabs = tabs;
         self.sync_html(cx);
         for language in self.syntax_languages() {
@@ -1944,6 +2023,7 @@ impl Workspace {
             .iter()
             .position(|tab| tab.path == session.active)
             .unwrap_or_default();
+        self.restore_layout(&session.active, window, cx);
         self.tab_scroll.scroll_to_item(self.active);
         self.focus(window, cx);
         let mut warnings = Vec::from_iter(session.listing_error);
@@ -2194,6 +2274,91 @@ pub fn run() -> Result<()> {
                     ),
                     KeyBinding::new("cmd-k cmd-up", workspace::ActivatePaneUp, Some("Editor")),
                     KeyBinding::new("cmd-k shift-up", workspace::SwapPaneUp, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k shift-enter",
+                        workspace::pane::TogglePinTab,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-shift-t",
+                        workspace::pane::ReopenClosedItem,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-w",
+                        workspace::pane::CloseActiveItem::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-tab",
+                        workspace::pane::ActivateNextItem::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-shift-tab",
+                        workspace::pane::ActivatePreviousItem::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "alt-cmd-left",
+                        workspace::pane::ActivatePreviousItem::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "alt-cmd-right",
+                        workspace::pane::ActivateNextItem::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-shift-pageup",
+                        workspace::pane::SwapItemLeft,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-shift-pagedown",
+                        workspace::pane::SwapItemRight,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("ctrl-0", workspace::pane::ActivateLastItem, Some("Editor")),
+                    KeyBinding::new("ctrl-1", workspace::pane::ActivateItem(0), Some("Editor")),
+                    KeyBinding::new("ctrl-2", workspace::pane::ActivateItem(1), Some("Editor")),
+                    KeyBinding::new("ctrl-3", workspace::pane::ActivateItem(2), Some("Editor")),
+                    KeyBinding::new("ctrl-4", workspace::pane::ActivateItem(3), Some("Editor")),
+                    KeyBinding::new("ctrl-5", workspace::pane::ActivateItem(4), Some("Editor")),
+                    KeyBinding::new("ctrl-6", workspace::pane::ActivateItem(5), Some("Editor")),
+                    KeyBinding::new("ctrl-7", workspace::pane::ActivateItem(6), Some("Editor")),
+                    KeyBinding::new("ctrl-8", workspace::pane::ActivateItem(7), Some("Editor")),
+                    KeyBinding::new("ctrl-9", workspace::pane::ActivateItem(8), Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k w",
+                        workspace::pane::CloseAllItems::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k u",
+                        workspace::pane::CloseCleanItems::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k e",
+                        workspace::pane::CloseItemsToTheLeft::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k t",
+                        workspace::pane::CloseItemsToTheRight::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "alt-cmd-t",
+                        workspace::pane::CloseOtherItems::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-shift-e",
+                        workspace::pane::RevealInProjectPanel::default(),
+                        Some("Editor"),
+                    ),
                     KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
                     KeyBinding::new("ctrl--", workspace::GoBack, None),
                     KeyBinding::new("ctrl-_", workspace::GoForward, None),

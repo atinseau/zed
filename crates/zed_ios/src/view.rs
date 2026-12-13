@@ -792,6 +792,7 @@ impl Workspace {
                     ));
             }
             Panel::Files => {
+                list = list.track_scroll(&self.file_scroll);
                 if !self.directory.is_empty() {
                     header = header.child(button(
                         cx,
@@ -862,6 +863,16 @@ impl Workspace {
                             .h(px(44.)),
                         ),
                 );
+                if self.tabs.is_empty() && !self.closed.is_empty() {
+                    list = list.child(button(
+                        cx,
+                        "restore-last",
+                        "clock",
+                        "Rouvrir le dernier onglet",
+                        BLUE,
+                        |w, window, cx| w.reopen_tab(window, cx),
+                    ));
+                }
                 for (index, entry) in self.entries.iter().enumerate() {
                     let folder = entry.folder;
                     let path = join(&self.directory, &entry.name);
@@ -1002,9 +1013,15 @@ impl Workspace {
             .bg(rgb(PANEL));
         for (index, tab) in self.tabs.iter().enumerate() {
             let current = index == self.active;
+            let item = row();
+            #[cfg(target_env = "sim")]
+            let item = if tab.pinned && current {
+                workspace_smoke::locate_pin(item)
+            } else {
+                item
+            };
             tabs = tabs.child(
-                row()
-                    .h_full()
+                item.h_full()
                     .flex_none()
                     .bg(if current {
                         colors.editor_background
@@ -1034,10 +1051,22 @@ impl Workspace {
                     .child(button(
                         cx,
                         ("close", index),
-                        if tab.dirty { "" } else { "close" },
+                        if tab.pinned {
+                            "pin"
+                        } else if tab.dirty {
+                            ""
+                        } else {
+                            "close"
+                        },
                         if tab.dirty { "●" } else { "" },
-                        if tab.dirty { BLUE } else { MUTED },
-                        move |workspace, window, cx| workspace.close(index, window, cx),
+                        if tab.dirty || tab.pinned { BLUE } else { MUTED },
+                        move |workspace, window, cx| {
+                            if workspace.tabs.get(index).is_some_and(|t| t.pinned) {
+                                workspace.toggle_pin(index, cx)
+                            } else {
+                                workspace.close(index, window, cx)
+                            }
+                        },
                     )),
             );
         }
@@ -1251,8 +1280,10 @@ impl Workspace {
         let mut commands = Vec::new();
         if grouped {
             commands.push(("panes-menu", "split", "Volets…"));
+            commands.push(("tabs-menu", "file_multiple", "Onglets…"));
         } else {
             commands.extend(self.pane_options());
+            commands.extend(self.tab_options());
         }
         if self.html_active() {
             commands.push(("complete", "code", "Compléter"));
@@ -1411,10 +1442,14 @@ impl Workspace {
     }
 
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
-        if matches!(command, "git-menu" | "git-return" | "panes-menu") {
+        if matches!(
+            command,
+            "git-menu" | "git-return" | "panes-menu" | "tabs-menu"
+        ) {
             self.submenu = match command {
                 "git-menu" => Menu::Git,
                 "panes-menu" => Menu::Panes,
+                "tabs-menu" => Menu::Tabs,
                 _ => Menu::File,
             };
             cx.notify();
@@ -1422,6 +1457,13 @@ impl Workspace {
         }
         self.file_menu_open = false;
         self.submenu = Menu::File;
+        if self
+            .tab_options()
+            .iter()
+            .any(|(name, _, _)| *name == command)
+        {
+            return self.tab_command(command, window, cx);
+        }
         if command == "axis"
             || self
                 .pane_options()
@@ -1522,8 +1564,12 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        let options = if self.submenu == Menu::Panes {
-            let mut list = self.pane_options();
+        let options = if matches!(self.submenu, Menu::Panes | Menu::Tabs) {
+            let mut list = if self.submenu == Menu::Panes {
+                self.pane_options()
+            } else {
+                self.tab_options()
+            };
             list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
             list
         } else if self.submenu == Menu::Git && self.git_supported() {
@@ -1853,7 +1899,7 @@ impl Workspace {
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
         let mut prompt = div().flex_none().bg(rgb(PANEL)).p_2();
         let confirm = match form {
-            Form::Close(_, path) => {
+            Form::Close(_, path, _) => {
                 return prompt
                     .rounded_lg()
                     .border_1()

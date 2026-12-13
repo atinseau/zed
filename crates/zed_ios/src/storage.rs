@@ -268,6 +268,12 @@ pub struct Settings {
     pub pins: std::collections::BTreeMap<String, String>,
     pub recent: Option<(String, String)>,
     pub open_tabs: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::ios::tab_session::read_layout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layout: Option<crate::ios::tab_session::Layout>,
     pub editor_theme: Option<String>,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
@@ -368,12 +374,22 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+pub fn settings_path() -> PathBuf {
+    #[cfg(target_env = "sim")]
+    if let Ok(id) = std::env::var("ZED_IOS_RECOVERY_ID")
+        && let Ok(id) = Uuid::parse_str(&id)
+    {
+        return data().join(format!("qa-settings-{id}.json"));
+    }
+    data().join("settings.json")
+}
+
 impl Settings {
     pub fn load() -> Result<Self> {
         home()?;
         fs::create_dir_all(data())?;
         fs::create_dir_all(projects())?;
-        let path = data().join("settings.json");
+        let path = settings_path();
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -381,10 +397,7 @@ impl Settings {
     }
     pub fn save(&self) -> Result<()> {
         home()?;
-        atomic(
-            &data().join("settings.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )
+        atomic(&settings_path(), &serde_json::to_vec_pretty(self)?)
     }
 }
 

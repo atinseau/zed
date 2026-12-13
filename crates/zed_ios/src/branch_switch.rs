@@ -225,6 +225,7 @@ impl Workspace {
                             });
                         }
                         std::mem::swap(&mut doc.thread, &mut w.tabs[i].thread);
+                        doc.pinned = w.tabs[i].pinned;
                         w.tabs[i] = doc;
                     } else {
                         notice.push_str(&format!(" · Onglet fermé, fichier indisponible : {path}"));

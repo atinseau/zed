@@ -461,6 +461,7 @@ impl Workspace {
         if self.tabs.is_empty() {
             self.active = 0;
         }
+        for tab in &fresh {self.forget_closed(&tab.path);}
         self.tabs.extend(fresh);
         let mut transactions = Vec::new();
         for (buffer, hits) in plan {

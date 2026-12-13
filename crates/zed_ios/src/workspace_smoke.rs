@@ -344,7 +344,7 @@ fn overlapping_save(
         PendingSave {
             editor: editor.clone(),
             snapshot,
-            close: true,
+            close: Some(Default::default()),
         },
         "unsaved".into(),
         window,
@@ -367,7 +367,7 @@ fn close_dirty_tab(
         workspace.open_document(path.into(), String::new(), window, cx);
         workspace.tabs[workspace.active].dirty = true;
         workspace.close(workspace.active, window, cx);
-        let Some(Form::Close(_, target)) = &workspace.form else {
+        let Some(Form::Close(_, target, _)) = &workspace.form else {
             anyhow::bail!("Missing discard prompt")
         };
         ensure!(view::close_prompt(target) == format!("Fermer {path} ?"));
@@ -396,7 +396,7 @@ fn close_dirty_tab(
         PendingSave {
             editor: editor.clone(),
             snapshot,
-            close: true,
+            close: Some(Default::default()),
         },
         text,
         window,
@@ -443,7 +443,7 @@ fn line_endings(
             let saving = PendingSave {
                 editor: editor.clone(),
                 snapshot: document.buffer.read(cx).text_snapshot(),
-                close: false,
+                close: None,
             };
             workspace.saved(saving, text, window, cx);
             editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
@@ -1350,7 +1350,7 @@ async fn editor_shortcuts(
         for form in [
             Form::Find,
             Form::ActionFilter,
-            Form::Close(editor.clone(), tab.path.clone()),
+            Form::Close(editor.clone(), tab.path.clone(), Default::default()),
         ] {
             workspace.present(form, window, cx);
             workspace.focus(window, cx);
@@ -1699,6 +1699,7 @@ async fn save_and_close_on_disk(
         agent_buttons(&view, cx).await?;
         thread_buttons(&view, &directory, cx).await?;
         pane_buttons(&view, &directory, cx).await?;
+        tab_buttons(&view, &directory, cx).await?;
         if let Ok(port) = std::env::var("ZED_DUO_TEST_AGENT") {
             stream_buttons(&view, &directory, port.parse()?, cx).await?;
             tool_buttons(&view, &directory, port.parse()?, cx).await?;
@@ -6784,18 +6785,35 @@ async fn pane_buttons(
     cx.background_executor()
         .timer(std::time::Duration::from_millis(450))
         .await;
-    for _ in 0..15 {
-        if view.read_with(cx, |w, _| w.split.as_ref().and_then(|s| s.axis()).is_some())? {
-            break;
-        }
-        view.update_in(cx, |_, window, cx| {
-            window.dismiss_virtual_keyboard();
-            cx.notify()
+    // Dismissing UIKit's keyboard can expose the pair one frame before
+    // the shared strip disappears. Don't drag from the previous layout.
+    GRIP_POINT.set(None);
+    let mut previous = None;
+    let mut stable = 0;
+    for _ in 0..40 {
+        let geometry = view.update_in(cx, |w, window, cx| {
+            let visible = w.split.as_ref().and_then(|s| Some((s.axis()?, s.size)));
+            if visible.is_none() {
+                window.dismiss_virtual_keyboard();
+            }
+            cx.notify();
+            visible.zip(GRIP_POINT.get())
         })?;
+        if geometry.is_some() && geometry == previous {
+            stable += 1;
+            if stable == 3 {
+                break;
+            }
+        } else {
+            stable = 0
+        }
+        previous = geometry;
         cx.background_executor()
-            .timer(std::time::Duration::from_millis(150))
+            .timer(std::time::Duration::from_millis(80))
             .await;
     }
+    ensure!(stable == 3, "Unstable grip {previous:?}");
+    let ((across, _), _) = previous.context("Missing pair")?;
     view.update_in(cx, |w, window, _| {
         eprintln!(
             "ZED_IOS_PANES_GEOMETRY {:?} {:?} {:?}",
@@ -6814,17 +6832,24 @@ async fn pane_buttons(
         view.read_with(cx, |w, _| w.split.as_ref().and_then(|s| s.axis()).is_some())?,
         "Pane area"
     );
-    let origin = GRIP_POINT.get().context("Rendered grip")?;
     let (tx, rx) = futures::channel::oneshot::channel();
     view.update_in(cx, |_, window, cx| {
         window.on_next_frame(move |window, cx| {
             use gpui::TouchPhase::*;
+            let Some(origin) = GRIP_POINT.get() else {
+                return;
+            };
             for (phase, distance) in [(Started, 0.), (Moved, 14.), (Moved, 48.), (Ended, 48.)] {
                 window.dispatch_event(
                     gpui::PlatformInput::Touch(gpui::TouchEvent {
                         id: gpui::TouchId(3),
                         phase,
-                        position: origin + gpui::point(px(0.), px(distance)),
+                        position: origin
+                            + if across {
+                                gpui::point(px(distance), px(0.))
+                            } else {
+                                gpui::point(px(0.), px(distance))
+                            },
                         predicted_position: None,
                         force: None,
                     }),
@@ -6972,6 +6997,275 @@ async fn pane_transitions(
     view.update_in(cx, |_, _, cx| cx.notify())?;
     eprintln!(
         "ZED_IOS_PANES_LAYOUT_OK GPUI · 828x504 columns · 624x802 rows · 376x526 single · 638x294 columns · 828x504 columns"
+    );
+    Ok(())
+}
+
+thread_local! {
+    static TAB_PIN:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_pin(item: gpui::Div) -> gpui::Div {
+    item.on_children_prepainted(|bounds, _, _| TAB_PIN.set(bounds.last().map(|b| b.center())))
+}
+async fn tab_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use workspace::pane;
+    let paths = ["mod.rs", "tax.rs", "sum.rs"];
+    for (p, source) in paths.into_iter().zip([
+        "mod tax;\nmod sum;\n",
+        "pub fn tax(price: u32) -> u32 {\n    price / 5\n}\n",
+        "pub fn sum(price: u32) -> u32 {\n    price + tax(price)\n}\n",
+    ]) {
+        std::fs::write(directory.join(p), source)?;
+        view.update_in(cx, |w, window, cx| w.choose(p.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+    }
+    let id = view.read_with(cx, |w, _| w.tabs[w.active].editor.entity_id())?;
+    dispatch_editor_action(view, pane::AlternateFile, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.tabs[w.active].path == "tax.rs")?);
+    dispatch_editor_action(view, pane::AlternateFile, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.tabs[w.active].editor.entity_id() == id)?);
+    TAB_PIN.set(None);
+    dispatch_editor_action(view, pane::TogglePinTab, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 0 && w.tabs[0].pinned && w.tabs[0].editor.entity_id() == id);
+        window.dismiss_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_TABS_CAPTURE").is_some() {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(450))
+            .await;
+        eprintln!("ZED_IOS_TABS_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    tap_control(view, &TAB_PIN, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| !w.tabs[0].pinned
+            && w.tabs.len() == 3
+            && w.active == 0)?,
+        "Unpin touch"
+    );
+    dispatch_editor_action(view, pane::TogglePinTab, cx).await?;
+    index_key(view, "cmd-w", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.tabs.len() == 3
+            && w.active == 1
+            && w.tabs[0].pinned)?,
+        "Protected pinned tab"
+    );
+    index_key(view, "ctrl-shift-pagedown", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.active == 2 && w.tabs[2].path == paths[0])?,
+        "Swap item"
+    );
+    dispatch_editor_action(view, pane::ActivateNextItem { wrap_around: false }, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.active == 2)?);
+    index_key(view, "ctrl-tab", cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.active == 0)?, "Wrap");
+    index_key(view, "ctrl-shift-tab", cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.active == 2)?, "Wrap back");
+    index_key(view, "ctrl-2", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 1 && w.tabs[1].path == "tax.rs");
+        w.tabs[1]
+            .editor
+            .update(cx, |e, cx| e.set_selected_text_range(7..10, window, cx));
+        Ok(())
+    })??;
+    index_key(view, "cmd-w", cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.tabs.len() == 2)?);
+    std::fs::write(directory.join("tax.rs"), "pub fn tax() -> u32 { 4 }\n")?;
+    index_key(view, "cmd-shift-t", cx).await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 3 && w.active == 1 && w.tabs[1].path == "tax.rs",
+            "Reopen at previous index"
+        );
+        let editor = &w.tabs[1].editor;
+        ensure!(editor.read(cx).text(cx).contains("{ 4 }"));
+        let selected = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Restored range")?;
+        ensure!(selected.range == (7..10), "Selection after reopen");
+        Ok(())
+    })??;
+    dispatch_editor_action(view, pane::UnpinAllTabs, cx).await?;
+    index_key(view, "ctrl-0", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.active == 2 && w.tabs.iter().all(|t| !t.pinned));
+        for i in (0..3).rev() {
+            w.close(i, window, cx);
+        }
+        ensure!(w.tabs.is_empty());
+        w.reopen_tab(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.tabs.len() == 1 && w.tabs[0].path == "sum.rs");
+        w.close(0, window, cx);
+        w.closed.clear();
+        Ok(())
+    })??;
+    close_group_buttons(view, directory, cx).await?;
+    let folder = directory.join("reveal-nested");
+    std::fs::create_dir(&folder)?;
+    for i in 0..40 {
+        std::fs::write(folder.join(format!("row-{i}.txt")), "fixture")?;
+    }
+    std::fs::write(folder.join("z-last.rs"), "fn last() {}")?;
+    view.update_in(cx, |w, window, cx| {
+        w.choose("reveal-nested/z-last.rs".into(), false, window, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    index_key(view, "cmd-shift-e", cx).await?;
+    wait_for_storage(view, cx).await?;
+    for _ in 0..100 {
+        if view.read_with(cx, |w, _| w.file_scroll.offset().y < px(-400.))? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(12))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.directory == "reveal-nested"
+                && w.panel == Panel::Files
+                && w.compact_panel
+                && w.file_scroll.offset().y < px(-400.),
+            "Reveal {} {:?}",
+            w.directory,
+            w.file_scroll.offset()
+        );
+        w.close(0, window, cx);
+        w.closed.clear();
+        w.choose(String::new(), true, window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    std::fs::remove_dir_all(folder)?;
+    for name in paths {
+        std::fs::remove_file(directory.join(name))?;
+    }
+    eprintln!(
+        "ZED_IOS_TABS_OK GPUI · pin · touch · protected close · swap · wrap · index · reopen · disk change · selection · last tab · alternate · reveal"
+    );
+    Ok(())
+}
+
+async fn close_group_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use workspace::pane;
+    let a = directory.join("mod.rs");
+    let b = directory.join("tax.rs");
+    let original = std::fs::read_to_string(&a)?;
+    let tax = std::fs::read_to_string(&b)?;
+    let extra = directory.join("group.txt");
+    std::fs::write(&extra, "text")?;
+    for p in ["mod.rs", "tax.rs", "sum.rs", "group.txt"] {
+        view.update_in(cx, |w, window, cx| w.choose(p.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(w.tabs.len() == 4);
+        for t in &w.tabs[..2] {
+            t.editor.update(cx, |e, cx| {
+                e.replace_text_in_range(Some(0..0), "// changed\n", window, cx)
+            });
+        }
+        w.toggle_pin(2, cx);
+        Ok(())
+    })??;
+    dispatch_editor_action(view, pane::CloseCleanItems::default(), cx).await?;
+    view.update_in(cx, |w, _, _| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 3 && w.tabs[0].pinned && w.tabs[1].dirty && w.tabs[2].dirty,
+            "Clean only"
+        );
+        Ok(())
+    })??;
+    dispatch_editor_action(view, pane::CloseAllItems::default(), cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(matches!(&w.form,Some(Form::Close(_,p,_)) if p=="mod.rs"));
+        w.dismiss(window, cx);
+        ensure!(w.tabs.len() == 3 && w.tabs[1].dirty && w.tabs[2].dirty);
+        Ok(())
+    })??;
+    std::fs::write(&a, "outside\n")?;
+    dispatch_editor_action(view, pane::CloseAllItems::default(), cx).await?;
+    view.update_in(cx, |w, window, cx| w.save_and_close(window, cx))?;
+    wait_for_storage(view, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.error
+            && w.form.is_none()
+            && w.tabs.len() == 3
+            && w.tabs[1].dirty
+            && w.tabs[2].dirty)?,
+        "Close conflict"
+    );
+    ensure!(std::fs::read_to_string(&a)? == "outside\n");
+    std::fs::write(&a, &original)?;
+    index_key(view, "ctrl-1", cx).await?;
+    index_key(view, "alt-cmd-t", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(matches!(&w.form,Some(Form::Close(_,p,_)) if p=="mod.rs"));
+        w.save_and_close(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 2 && matches!(&w.form,Some(Form::Close(_,p,_)) if p=="tax.rs"),
+            "Next dirty tab {}",
+            w.notice
+        );
+        w.discard(window, cx);
+        ensure!(w.tabs.len() == 1 && w.active == 0 && w.tabs[0].pinned);
+        Ok(())
+    })??;
+    ensure!(
+        std::fs::read_to_string(a)? == format!("// changed\n{original}")
+            && std::fs::read_to_string(b)? == tax
+    );
+    for p in ["mod.rs", "tax.rs", "group.txt"] {
+        view.update_in(cx, |w, window, cx| w.choose(p.into(), false, window, cx))?;
+        wait_for_storage(view, cx).await?;
+    }
+    index_key(view, "ctrl-3", cx).await?;
+    dispatch_editor_action(view, pane::CloseItemsToTheLeft::default(), cx).await?;
+    dispatch_editor_action(view, pane::CloseItemsToTheRight::default(), cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.tabs.len() == 2
+        && w.tabs[0].pinned
+        && w.tabs[w.active].path == "tax.rs")?);
+    dispatch_editor_action(
+        view,
+        pane::CloseAllItems {
+            close_pinned: true,
+            ..Default::default()
+        },
+        cx,
+    )
+    .await?;
+    view.update_in(cx, |w, _, _| -> Result<()> {
+        ensure!(w.tabs.is_empty());
+        w.closed.clear();
+        Ok(())
+    })??;
+    std::fs::remove_file(extra)?;
+    eprintln!(
+        "ZED_IOS_TABS_GROUP_OK clean · pinned · left · right · cancel · conflict · save · discard · all"
     );
     Ok(())
 }

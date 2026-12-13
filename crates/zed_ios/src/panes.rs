@@ -8,16 +8,17 @@ pub(crate) enum Menu {
     File,
     Git,
     Panes,
+    Tabs,
 }
 
 pub(crate) struct Split {
-    other: gpui::EntityId,
-    mirror: Option<Entity<Editor>>,
+    pub(crate) other: gpui::EntityId,
+    pub(crate) mirror: Option<Entity<Editor>>,
     pub(crate) second: bool,
-    columns: bool,
+    pub(crate) columns: bool,
     pub(crate) zoom: bool,
     pub(crate) ratio: f32,
-    drag: Option<(gpui::Point<gpui::Pixels>, f32)>,
+    pub(crate) drag: Option<(gpui::Point<gpui::Pixels>, f32)>,
     pub(crate) size: gpui::Size<gpui::Pixels>,
 }
 
@@ -176,6 +177,7 @@ impl Workspace {
             size: Default::default(),
         });
         self.focus(window, cx);
+        self.remember(cx);
         cx.notify();
     }
 
@@ -236,7 +238,7 @@ impl Workspace {
         list
     }
 
-    pub(super) fn pane_command(&mut self, name: &str, window: &mut Window, cx: &mut Cx) {
+    pub(crate) fn pane_command(&mut self, name: &str, window: &mut Window, cx: &mut Cx) {
         match name {
             "pane::SplitRight" => return self.split_view(Right, SplitMode::ClonePane, window, cx),
             "pane::SplitDown" => return self.split_view(Down, SplitMode::ClonePane, window, cx),
@@ -264,6 +266,7 @@ impl Workspace {
             }
         }
         self.focus(window, cx);
+        self.remember(cx);
         cx.notify();
     }
 }
@@ -300,6 +303,71 @@ pub(super) fn actions(mut root: gpui::Div, cx: &Cx) -> gpui::Div {
             }));
         };
     }
+    handle!(pane::ActivateItem, |w, a, window, cx| w
+        .activate(a.0, window, cx));
+    handle!(pane::ActivatePreviousItem, |w, a, window, cx| w
+        .adjacent_tab(false, a.wrap_around, window, cx));
+    handle!(pane::ActivateNextItem, |w, a, window, cx| w.adjacent_tab(
+        true,
+        a.wrap_around,
+        window,
+        cx
+    ));
+    handle!(pane::CloseActiveItem, |w, a, window, cx| {
+        if !matches!(a.save_intent, None | Some(workspace::SaveIntent::Close)) {
+            w.message("Mode de fermeture non pris en charge", true, cx);
+        } else if a.close_pinned {
+            w.close(w.active, window, cx)
+        } else {
+            w.tab_command("pane::CloseActiveItem", window, cx)
+        }
+    });
+    macro_rules! close_group {
+        ($name:ident,$intent:ident) => {
+            handle!(pane::$name, |w, a, window, cx| {
+                if matches!(a.$intent, None | Some(workspace::SaveIntent::Close)) {
+                    w.close_group(
+                        concat!("pane::", stringify!($name)),
+                        a.close_pinned,
+                        window,
+                        cx,
+                    );
+                } else {
+                    w.message("Mode de fermeture non pris en charge", true, cx);
+                }
+            });
+        };
+        ($name:ident) => {
+            handle!(pane::$name, |w, a, window, cx| w.close_group(
+                concat!("pane::", stringify!($name)),
+                a.close_pinned,
+                window,
+                cx
+            ));
+        };
+    }
+    close_group!(CloseAllItems, save_intent);
+    close_group!(CloseOtherItems, save_intent);
+    close_group!(CloseCleanItems);
+    close_group!(CloseItemsToTheLeft);
+    close_group!(CloseItemsToTheRight);
+    macro_rules! item {
+        ($name:ident) => {
+            handle!(pane::$name, |w, _a, window, cx| w.tab_command(
+                concat!("pane::", stringify!($name)),
+                window,
+                cx
+            ));
+        };
+    }
+    item!(ActivateLastItem);
+    item!(AlternateFile);
+    item!(RevealInProjectPanel);
+    item!(SwapItemLeft);
+    item!(SwapItemRight);
+    item!(TogglePinTab);
+    item!(UnpinAllTabs);
+    item!(ReopenClosedItem);
     macro_rules! direction {
         ($split:ty,$mv:ty,$focus:ty,$swap:ty,$dir:expr) => {
             handle!($split, |w, a, window, cx| w
@@ -563,6 +631,7 @@ impl Workspace {
                             }
                             if matches!(event.phase, Cancelled | Ended) {
                                 split.drag = None;
+                                w.queue_positions(cx);
                             }
                             cx.stop_propagation();
                             cx.notify();
@@ -614,6 +683,7 @@ impl Workspace {
                                 p.y / event.bounds.size.height
                             };
                             split.ratio = split.fraction(across);
+                            w.queue_positions(cx);
                             cx.notify();
                         }
                     }),

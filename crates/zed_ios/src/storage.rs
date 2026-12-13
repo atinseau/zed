@@ -711,6 +711,7 @@ pub enum Operation {
     Search(Arc<crate::project_search::Plan>),
     List,
     Read,
+    ReadImage,
     ReadTabs {
         root: String,
         paths: Vec<String>,
@@ -745,6 +746,7 @@ pub enum Reply {
     Matches(crate::project_search::Report),
     Entries(Vec<Entry>),
     Document(String, DocumentParent, bool),
+    Image(crate::raster::Raster),
     Created(DocumentParent),
     Saved,
     Trust(String),

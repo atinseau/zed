@@ -376,6 +376,7 @@ struct Workspace {
     file_menu_open: bool,
     submenu: view::panes::Menu,
     split: Option<view::panes::Split>,
+    picture: Option<view::picture::Picture>,
     preview: view::preview::State,
     market: market::Market,
     history_queue: thread_history::Queue,
@@ -459,6 +460,7 @@ impl Workspace {
             file_menu_open: false,
             submenu: Default::default(),
             split: None,
+            picture: None,
             preview: Default::default(),
             project: None,
             locals: Vec::new(),
@@ -1247,6 +1249,14 @@ impl Workspace {
         if self.busy {
             return;
         }
+        let operation = if matches!(operation, Operation::Read)
+            && matches!(completion, None | Some(Completion::Jump(_)))
+            && view::picture::supported(&path)
+        {
+            Operation::ReadImage
+        } else {
+            operation
+        };
         if matches!(project, Project::Server(_))
             && let Err(error) = self
                 .settings
@@ -1466,6 +1476,7 @@ impl Workspace {
                         }
                         this.remember(cx);
                     }
+                    Ok(Reply::Image(raster)) => this.show_picture(path,raster,window,cx),
                     Ok(Reply::Document(text, parent, read_only)) => {
                         if let Some(Completion::Navigate(step)) = &completion {
                             if this.history.version != step.version {
@@ -2509,6 +2520,22 @@ pub fn run() -> Result<()> {
             }
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.bind_keys([
+                    KeyBinding::new("cmd-=", image_viewer::ZoomIn, Some("ImageViewer")),
+                    KeyBinding::new("cmd-+", image_viewer::ZoomIn, Some("ImageViewer")),
+                    KeyBinding::new("cmd--", image_viewer::ZoomOut, Some("ImageViewer")),
+                    KeyBinding::new("cmd-0", image_viewer::ResetZoom, Some("ImageViewer")),
+                    KeyBinding::new("cmd-1", image_viewer::ZoomToActualSize, Some("ImageViewer")),
+                    KeyBinding::new("cmd-shift-0", image_viewer::FitToView, Some("ImageViewer")),
+                    KeyBinding::new(
+                        "cmd-w",
+                        workspace::pane::CloseActiveItem::default(),
+                        Some("ImageViewer"),
+                    ),
+                    KeyBinding::new(
+                        "escape",
+                        workspace::pane::CloseActiveItem::default(),
+                        Some("ImageViewer"),
+                    ),
                     KeyBinding::new("cmd-shift-v", markdown_preview::OpenPreview, Some("Editor")),
                     KeyBinding::new(
                         "cmd-k v",

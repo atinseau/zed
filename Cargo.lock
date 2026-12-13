@@ -23993,6 +23993,8 @@ dependencies = [
  "gpui_platform",
  "gpui_platform_ios",
  "ignore",
+ "image",
+ "image_viewer",
  "language",
  "lsp",
  "markdown",

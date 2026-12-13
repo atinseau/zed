@@ -295,6 +295,7 @@ async fn request(
     } else if matches!(
         operation,
         Operation::Search(_)
+            | Operation::ReadImage
             | Operation::List
             | Operation::NewFile
             | Operation::NewFolder
@@ -533,6 +534,11 @@ async fn directory_request(
             .map(Reply::Matches);
     }
     let path = resolve(server, relative, operation, &canonicalize).await?;
+    if matches!(operation, Operation::ReadImage) {
+        let (bound, _) = document_path(server, path, operation, canonicalize).await?;
+        let bytes = read_bytes(session, &bound, crate::raster::MAX_FILE, false).await?;
+        return Ok(Reply::Image(crate::raster::decode(&bytes)?));
+    }
     if matches!(operation, Operation::List) {
         return Ok(Reply::Entries(list(session, &path).await?.finish()));
     }
@@ -947,7 +953,9 @@ async fn read_bytes(
     let size = attributes.size.context("Taille distante inconnue")?;
     ensure!(
         attributes.is_regular() && size <= limit,
-        if copy {
+        if !copy && limit == crate::raster::MAX_FILE {
+            "Image non standard ou supérieure à 16 Mio"
+        } else if copy {
             storage::entry_copy::TOO_LARGE
         } else {
             "Fichier non standard ou supérieur à 2 Mio"
@@ -1167,7 +1175,9 @@ async fn transfer(
             bail!("Opération de dossier non valide")
         }
         Operation::Trash(_) => bail!("Profil Ce Mac requis"),
-        Operation::Read | Operation::ReadTabs { .. } => unreachable!("reads handled before writes"),
+        Operation::Read | Operation::ReadImage | Operation::ReadTabs { .. } => {
+            unreachable!("reads handled before writes")
+        }
         Operation::Copy(text) | Operation::Save { text, .. } => {
             let original = if let Operation::Save { base, .. } = operation {
                 let (contents, attributes) = read_with_attributes(session, &path).await?;

@@ -47,6 +47,8 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 @interface ZedEditorController : UIViewController
 @property(nonatomic, copy) ZedPerformCommand performCommand;
+@property(nonatomic, strong) UIPinchGestureRecognizer *imagePinch;
+@property(nonatomic, copy) void (^zoomImage)(double, double, double);
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *editorCommands;
 @property(nonatomic, strong) ZedUndoManager *editorHistory;
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *paletteCommands;
@@ -64,6 +66,14 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 - (BOOL)zedActive {
     return self.viewIfLoaded.window.isKeyWindow &&
            !self.presentedViewController && !self.childViewControllers.firstObject.presentedViewController;
+}
+
+- (void)zedPinch:(UIPinchGestureRecognizer *)pinch {
+    if (pinch.state != UIGestureRecognizerStateChanged || !self.zoomImage || ![self zedActive]) return;
+    CGPoint p = [pinch locationInView:pinch.view];
+    double scale = pinch.scale;
+    pinch.scale = 1;
+    self.zoomImage(scale, p.x, p.y);
 }
 
 - (BOOL)zedCanEdit {
@@ -334,6 +344,29 @@ static ZedEditorController *editorController(UIView *view) {
         root.childViewControllers.firstObject.viewIfLoaded != view) return nil;
     return (ZedEditorController *)root;
 }
+
+// Install only while inspecting an image. Ordinary text views keep their gestures.
+void zed_image_pinch(UIView *view, void (^callback)(double, double, double)) {
+    ZedEditorController *controller = editorController(view);
+    if (!controller) return;
+    controller.zoomImage = callback;
+    if (callback && !controller.imagePinch) {
+        controller.imagePinch = [[UIPinchGestureRecognizer alloc] initWithTarget:controller action:@selector(zedPinch:)];
+        [view addGestureRecognizer:controller.imagePinch];
+    } else if (!callback && controller.imagePinch) {
+        [view removeGestureRecognizer:controller.imagePinch];
+        controller.imagePinch = nil;
+    }
+}
+
+#if TARGET_OS_SIMULATOR
+bool zed_simulate_image_pinch(UIView *view, double scale, double x, double y) {
+    ZedEditorController *controller = editorController(view);
+    if (controller.imagePinch.view != view || !controller.zoomImage) return false;
+    controller.zoomImage(scale, x, y);
+    return true;
+}
+#endif
 
 void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet) {
     ZedEditorController *controller = editorController(view);

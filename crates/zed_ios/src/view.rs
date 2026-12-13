@@ -1,6 +1,8 @@
 use super::*;
 #[path = "panes.rs"]
 pub(super) mod panes;
+#[path = "picture.rs"]
+pub(super) mod picture;
 #[path = "preview.rs"]
 pub(super) mod preview;
 #[path = "snippets_view.rs"]
@@ -107,6 +109,7 @@ fn file_icon(name: &str) -> gpui::Svg {
         "rs" => icon("file_rust", ORANGE),
         "toml" => icon("file_toml", 0xd98b94),
         "md" => icon("file_markdown", BLUE),
+        _ if picture::supported(name) => icon("image", BLUE),
         _ if matches!(
             languages::name(name),
             "JavaScript" | "TypeScript" | "TSX" | "JSON" | "Python" | "YAML"
@@ -258,6 +261,7 @@ impl Workspace {
 
     fn file_visible(&self, window: &Window) -> bool {
         self.form.is_none()
+            && self.picture.is_none()
             && self.snippet_sheet.is_none()
             && self.tabs.get(self.active).is_some()
             && (self.wide_layout(window) || !self.compact_panel)
@@ -2906,6 +2910,12 @@ impl Render for Workspace {
                 .pl(safe.left)
                 .pr(safe.right)
                 .pb(safe.bottom.max(keyboard_area(window)));
+        }
+        if let Some(picture) = self.picture.as_mut() {
+            if let Some(commands) = EditorCommands::for_window(window) {
+                commands.update(None, 0, cx);
+            }
+            return picture.render(window, cx);
         }
         self.reconcile_markdown(window, cx);
         self.prepare_palette(window, cx);

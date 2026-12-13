@@ -15,7 +15,7 @@ use gpui::{
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, Style, Styled, Subscription, Task, WeakEntity, Window, actions, checkerboard, div,
-    img, point, px, size,
+    img, px, size,
 };
 use language::File as _;
 use persistence::ImageViewerDb;
@@ -52,11 +52,8 @@ actions!(
     ]
 );
 
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 20.0;
-const ZOOM_STEP: f32 = 1.1;
-const SCROLL_LINE_MULTIPLIER: f32 = 20.0;
-const BASE_SQUARE_SIZE: f32 = 32.0;
+pub mod viewport;
+use viewport::{BASE_SQUARE_SIZE, MAX_ZOOM, MIN_ZOOM, SCROLL_LINE_MULTIPLIER, ZOOM_STEP};
 const ZOOM_EDITOR_MIN_DIGITS: usize = 3; // Reserve room for common values like 100%.
 const ZOOM_EDITOR_MAX_DIGITS: usize = 4; // MAX_ZOOM is 2000%.
 const ZOOM_EDITOR_APPROX_CHAR_WIDTH: f32 = 8.0; // Approximate width of one small UI digit.
@@ -234,19 +231,10 @@ impl ImageView {
 
     fn fit_to_view(&mut self, _: &FitToView, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some((bounds, image_size)) = self.container_bounds.zip(self.image_size) {
-            self.zoom_level = ImageView::compute_fit_to_view_zoom(bounds, image_size);
+            self.zoom_level = viewport::fit(bounds, image_size);
             self.pan_offset = Point::default();
             cx.notify();
         }
-    }
-
-    fn compute_fit_to_view_zoom(container_bounds: Bounds<Pixels>, image_size: (u32, u32)) -> f32 {
-        let (image_width, image_height) = image_size;
-        let container_width: f32 = container_bounds.size.width.into();
-        let container_height: f32 = container_bounds.size.height.into();
-        let scale_x = container_width / image_width as f32;
-        let scale_y = container_height / image_height as f32;
-        scale_x.min(scale_y).min(1.0)
     }
 
     fn zoom_to_actual_size(
@@ -278,22 +266,12 @@ impl ImageView {
         zoom_center: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let old_zoom = self.zoom_level;
-        self.zoom_level = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-
-        if let Some((center, bounds)) = zoom_center.zip(self.container_bounds) {
-            let relative_center = point(
-                center.x - bounds.origin.x - bounds.size.width / 2.0,
-                center.y - bounds.origin.y - bounds.size.height / 2.0,
-            );
-
-            let mouse_offset_from_image = relative_center - self.pan_offset;
-
-            let zoom_ratio = self.zoom_level / old_zoom;
-
-            self.pan_offset += mouse_offset_from_image * (1.0 - zoom_ratio);
-        }
-
+        (self.zoom_level, self.pan_offset) = viewport::zoom_at(
+            self.zoom_level,
+            self.pan_offset,
+            new_zoom,
+            zoom_center.zip(self.container_bounds),
+        );
         cx.notify();
     }
 
@@ -308,11 +286,7 @@ impl ImageView {
                 ScrollDelta::Pixels(pixels) => pixels.y.into(),
                 ScrollDelta::Lines(lines) => lines.y * SCROLL_LINE_MULTIPLIER,
             };
-            let zoom_factor = if delta > 0.0 {
-                1.0 + delta.abs() * 0.01
-            } else {
-                1.0 / (1.0 + delta.abs() * 0.01)
-            };
+            let zoom_factor = viewport::scroll_factor(delta);
             self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
         } else {
             let delta = match event.delta {
@@ -428,7 +402,7 @@ impl Element for ImageContentElement {
             .then(|| {
                 image_view
                     .image_size
-                    .map(|image_size| ImageView::compute_fit_to_view_zoom(bounds, image_size))
+                    .map(|image_size| viewport::fit(bounds, image_size))
             })
             .flatten();
 
@@ -1125,7 +1099,7 @@ pub fn init(cx: &mut App) {
 mod tests {
     use super::*;
     use fs::{FakeFs, Fs as _};
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, point};
     use settings::SettingsStore;
     use util::rel_path::rel_path;
 

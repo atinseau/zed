@@ -44,6 +44,9 @@ unsafe extern "C" {
         view: &UIView,
         perform: &Block<dyn Fn(u8, u64) + 'static>,
     ) -> bool;
+    fn zed_image_pinch(view: &UIView, callback: Option<&Block<dyn Fn(f64, f64, f64)>>);
+    #[cfg(target_env = "sim")]
+    fn zed_simulate_image_pinch(view: &UIView, scale: f64, x: f64, y: f64) -> bool;
     fn zed_update_editor_commands(
         view: &UIView,
         editor_id: u64,
@@ -85,6 +88,23 @@ impl EditorCommands {
             "Unexpected UIKit root controller"
         );
         Ok(())
+    }
+
+    pub(super) fn pinch(&self, callback: impl Fn(f64, f64, f64) + 'static) {
+        let block = RcBlock::new(callback);
+        // SAFETY: UIKit copies the callback and calls it only on the main thread.
+        unsafe { zed_image_pinch(&self.0, Some(&block)) }
+    }
+
+    pub(super) fn end_pinch(&self) {
+        // SAFETY: The controller detaches its recognizer on the main thread.
+        unsafe { zed_image_pinch(&self.0, None) }
+    }
+
+    #[cfg(target_env = "sim")]
+    pub(super) fn simulate_pinch(&self, scale: f64, x: f64, y: f64) -> bool {
+        // SAFETY: Called by the simulator on its main thread outside a GPUI update.
+        unsafe { zed_simulate_image_pinch(&self.0, scale, x, y) }
     }
 
     pub(super) fn update(&self, document: Option<&super::Document>, palette_id: u64, cx: &App) {

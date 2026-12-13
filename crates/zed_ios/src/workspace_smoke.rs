@@ -7319,6 +7319,9 @@ async fn run_resume_stage(
 ) -> Result<()> {
     use std::time::Duration;
     wait_for_storage(view, cx).await?;
+    if let Some(mode) = stage.strip_prefix("tree-img-") {
+        return picture_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-md-") {
         return markdown_stage(view, mode, id, cx).await;
     }
@@ -9532,4 +9535,23 @@ async fn markdown_stage(
         Ok(())
     })??;
     Ok(())
+}
+
+thread_local! {
+    static IMAGE_BAR:std::cell::RefCell<Vec<gpui::Point<gpui::Pixels>>>=const{std::cell::RefCell::new(Vec::new())};
+}
+pub(super) fn locate_picture_bar(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| {
+        IMAGE_BAR.with(|v| *v.borrow_mut() = b.iter().map(|b| b.center()).collect())
+    })
+}
+
+#[path = "picture_smoke.rs"]
+mod picture_smoke;
+
+thread_local! {
+    static IMAGE_VIEWPORT:std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_picture(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(|b, _, _| IMAGE_VIEWPORT.set(b.first().copied()))
 }

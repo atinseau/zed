@@ -775,6 +775,15 @@ impl Directory {
             Operation::List => Ok(Reply::Entries(
                 directory.directory(leaf(path))?.list()?.finish(),
             )),
+            Operation::ReadImage => {
+                let file = directory.document(&name)?;
+                let size = file.metadata()?.len();
+                ensure!(size <= crate::raster::MAX_FILE, crate::raster::TOO_LARGE);
+                let mut bytes = Vec::with_capacity(size as usize);
+                file.take(size + 1).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() as u64 == size, "La taille de l’image a changé");
+                Ok(Reply::Image(crate::raster::decode(&bytes)?))
+            }
             Operation::Read => {
                 let (text, read_only) = directory.read(&name)?;
                 Ok(Reply::Document(text, current, read_only))

@@ -22,6 +22,8 @@ for (const [source, expected] of [
     ["<section>\n    </se|", "<section>\n</section>|"],
     ["🦀<section></se|>", "🦀<section></section|>"],
     ["<section></|se>", "<section></section|>"],
+    ["<section></|  >", "<section></section|  >"],
+    ["<section></| <p>", "<section></section>| <p>"],
     ["<section></|se", "<section></section>|"],
     ["<section>\n  </s|e>", "<section>\n</section|>"],
     ["<section>\n  </|se", "<section>\n</section>|"],
@@ -38,6 +40,18 @@ for (const [source, expected] of [
         }
     })
 }
+
+test("skip closing edits that would leave a separated tag name behind", () => {
+    for (const source of [
+        "<section></| se>",
+        "🦀<section>\n  </|\tse>",
+        "<section></|\nse",
+        "<section></s|e ction>",
+    ]) {
+        const {items} = request("complete", source.replace("|", ""), source.indexOf("|"))
+        assert.deepEqual(items, [], source)
+    }
+})
 
 test("reject repeated deep mismatches before parsing and serve the next request", () => {
     const malformed = "<div>".repeat(129) + "</aside>".repeat(129)

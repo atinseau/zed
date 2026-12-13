@@ -149,9 +149,11 @@ function run({op,text,cursor}){
         const start = doc.offsetAt(edit.range.start)
         let end = doc.offsetAt(edit.range.end)
         if (!prefix(entry.filterText ?? entry.label).startsWith(prefix(text.slice(start, cursor)))) continue
-        // The service's reindent edit ends at the cursor even inside a name.
-        if (entry.label.startsWith("/") && end === cursor) {
-            end += text.slice(cursor).match(/^[\w:.-]*/)[0].length
+        if (entry.label.startsWith("/")) {
+            // The service's reindent edit ends at the cursor even inside a name.
+            if (end === cursor) end += text.slice(cursor).match(/^[\w:.-]*/)[0].length
+            // A separated name could be unrelated text. Don't insert a second tag before it.
+            if (/^\s+[\w:.-]/.test(text.slice(end))) continue
         }
         items.push(completion(entry.label, start, end, edit.newText))
         if(items.length>=48)break

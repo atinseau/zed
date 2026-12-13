@@ -9232,6 +9232,9 @@ async fn markdown_ready(
             v.id == e.entity_id()
                 && !m.is_parsing()
                 && m.parsed_markdown_snapshot().source.as_ref() == e.read(cx).text(cx)
+                // The preview reports the available split size one frame after layout.
+                && v.viewport.width > px(0.)
+                && v.viewport.height > px(0.)
                 && v.scroll.bounds().size.height > px(0.)
         })? {
             return Ok(());

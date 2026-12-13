@@ -97,10 +97,17 @@ pub(super) fn request(operation: &str, text: &str, cursor: usize) -> Result<Resp
     Ok(response)
 }
 
-fn fits_on_disk(text: &str, crlf: bool) -> bool {
-    let extra = if crlf { text.matches('\n').count() } else { 0 };
-    text.len() + extra <= storage::MAX as usize && !text.contains('\0')
+impl Document {
+    pub(super) fn fits_formatted_html(&self, text: &str) -> bool {
+        let extra = if matches!(self.line_endings, LineEndings::CrLf) {
+            text.matches('\n').count()
+        } else {
+            0
+        };
+        text.len() + extra <= storage::MAX as usize && !text.contains('\0')
+    }
 }
+
 #[derive(Clone, Copy, PartialEq)]
 struct Selection {
     head: usize,
@@ -370,18 +377,15 @@ impl Workspace {
         if !origin.current(self, cx) {
             return;
         }
-        let Some(editor) = self.tabs.get(self.active).map(|tab| tab.editor.clone()) else {
+        let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        let editor = tab.editor.clone();
         self.market.service.manual = None;
         match result {
             Ok(mut reply) => {
                 if let Some(formatted) = reply.formatted {
-                    let crlf = self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.base.contains("\r\n"));
-                    if !fits_on_disk(&formatted, crlf) {
+                    if !tab.fits_formatted_html(&formatted) {
                         self.message(
                             "Résultat HTML impossible à enregistrer (2 Mio maximum)",
                             true,
@@ -537,8 +541,6 @@ pub(super) fn check_selection(
 
 #[cfg(target_env = "sim")]
 pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
-    let boundary = "a\n".repeat(storage::MAX as usize / 2);
-    ensure!(fits_on_disk(&boundary, false) && !fits_on_disk(&boundary, true));
     let source = "<div><div><pre> 🦀\n    a</pre></div></div>";
     let formatted = request("format", source, 0)?.formatted.context("format")?;
     ensure!(formatted == "<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>");

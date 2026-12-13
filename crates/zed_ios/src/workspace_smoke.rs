@@ -378,6 +378,11 @@ fn line_endings(
             editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
             let document = &workspace.tabs[workspace.active];
             ensure!(document.base == "x" && document.contents(false, cx)? == raw);
+            let mut boundary = "a".repeat(storage::MAX as usize - 2);
+            boundary.push('\n');
+            ensure!(document.fits_formatted_html(&boundary));
+            boundary.push('a');
+            ensure!(document.fits_formatted_html(&boundary) == !raw.contains("\r\n"));
         }
     }
     Ok(())

@@ -97,10 +97,13 @@ function diagnostic(code) {
 }
 
 function run({op,text,cursor}){
-    const doc=TextDocument.create("file:///index.html","html",1,text)
+    // The formatter trims all ECMAScript whitespace, including BOM and NBSP.
+    const leading = op === "format" ? text.match(/^\s*/)[0] : ""
+    const preserved = /[^\t\n\f\r ]/.test(leading) ? leading : ""
+    const doc = TextDocument.create("file:///index.html", "html", 1, text.slice(preserved.length))
     if (op === "format") {
         if (!withinFormatBudget(text)) return {error: "Document trop complexe à formater"}
-        const formatted = TextDocument.applyEdits(doc,service.format(doc,undefined,{
+        const formatted = preserved + TextDocument.applyEdits(doc,service.format(doc,undefined,{
             tabSize:2,insertSpaces:true,wrapLineLength:100,indentInnerHtml:true,
             contentUnformatted: formatEmbedded(text) ? "pre,textarea" : "pre,textarea,style,script"
         }))

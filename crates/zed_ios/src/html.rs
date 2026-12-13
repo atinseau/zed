@@ -594,8 +594,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<()>> {
-        const SOURCE: &str = "<div><div><pre> 🦀\n    a</pre></div></div>";
-        const FORMATTED: &str = "<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>";
+        const SOURCE: &str = "\u{feff}\u{a0}<div><div><pre> 🦀\n    a</pre></div></div>";
+        const FORMATTED: &str =
+            "\u{feff}\u{a0}<div>\n  <div>\n    <pre> 🦀\n    a</pre>\n  </div>\n</div>";
         let fixture = cx.new(|cx| Workspace::new(window, cx));
         fixture.update(cx, |workspace, cx| {
             workspace.open_document("fixture.html".into(), "<section>".into(), window, cx);
@@ -677,6 +678,8 @@ impl Workspace {
                         {
                             return Ok(false);
                         }
+                        let tab = workspace.tabs.last().context("missing formatted tab")?;
+                        ensure!(tab.contents(false, cx)?.as_bytes() == FORMATTED.as_bytes());
                         editor.update(cx, |editor, cx| {
                             ensure!(editor.text(cx) == FORMATTED);
                             editor.undo(&Undo, window, cx);
@@ -685,6 +688,7 @@ impl Workspace {
                             ensure!(editor.text(cx) == FORMATTED);
                             Ok::<_, anyhow::Error>(())
                         })?;
+                        ensure!(tab.contents(false, cx)? == FORMATTED);
                         workspace.unregister("html", &[], cx);
                         ensure!(workspace.tabs.iter().all(|tab| tab.language.is_none()));
                         ensure!(buffer.read(cx).language().is_none());

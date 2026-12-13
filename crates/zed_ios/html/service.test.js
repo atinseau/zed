@@ -57,9 +57,26 @@ test("preserve deeply nested embedded CSS without running the CSS formatter", ()
     assert.match(request("format", "<style>a{color:red}</style>").formatted, /color: red/)
 })
 
+test("format keeps the BOM and significant leading Unicode whitespace", () => {
+    for (const [prefix, body] of [
+        ["\uFEFF", "<!doctype html><p>café</p>"],
+        ["\u00A0", "prix"],
+        [" \u2002\n\u00A0 ", "prix"],
+        ["\uFEFF\u00A0", ""],
+    ]) {
+        const {formatted} = request("format", prefix + body)
+        assert.equal(formatted, prefix + request("format", body).formatted)
+        assert.equal(request("format", formatted).formatted, formatted)
+    }
+})
+
 test("reject unsavable formatted output", () => {
     const source = "<div>".repeat(90) + "<hr>".repeat(12500) + "</div>".repeat(90)
     assert.match(request("format", source).error, /2 Mio/)
+    const body = "<div>".repeat(90) + "<hr>".repeat(11000) + "</div>".repeat(90)
+    const remaining = 2 * 1024 * 1024 - Buffer.byteLength(request("format", body).formatted)
+    const prefix = "\u00A0".repeat(Math.floor(remaining / 2))
+    assert.match(request("format", "\uFEFF" + prefix + body).error, /2 Mio/)
 })
 
 test("French diagnostics keep the parse5 code and UTF-16 position", () => {

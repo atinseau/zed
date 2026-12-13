@@ -510,7 +510,7 @@ impl Workspace {
             Form::Address => {
                 self.settings.require_readable()?;
                 let remote = Remote::parse(&text)?;
-                if !self.settings.servers.contains(&remote) {
+                if !Profiles::is_saved(&self.settings, &remote) {
                     return self.change_profile(
                         |settings| settings.servers.push(remote.clone()),
                         Some(remote.clone()),

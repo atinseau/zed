@@ -179,6 +179,17 @@ pub(super) struct Profiles {
 }
 
 impl Profiles {
+    pub(super) fn is_saved(settings: &Settings, remote: &Remote) -> bool {
+        settings
+            .servers
+            .iter()
+            .any(|saved| saved.same_profile(remote))
+    }
+
+    fn forget(settings: &mut Settings, remote: &Remote) {
+        settings.servers.retain(|saved| !saved.same_profile(remote));
+    }
+
     pub(super) fn require_key_ready(&self) -> Result<()> {
         // Only one caller should generate the installation identity at first launch.
         ensure!(
@@ -194,13 +205,18 @@ impl Profiles {
         imported: Vec<Remote>,
     ) -> Vec<(Remote, bool)> {
         let mut seen = HashSet::new();
-        pair.into_iter()
-            .map(|remote| (remote, false))
-            .chain(saved.into_iter().map(|remote| (remote, true)))
+        // The paired project has its own identity even if a manual profile
+        // happens to use the same endpoint, user and root.
+        let profiles = saved
+            .into_iter()
+            .map(|remote| (remote, true))
             .chain(imported.into_iter().map(|remote| (remote, false)))
             .filter(|(remote, _)| {
                 seen.insert((remote.endpoint(), remote.user.clone(), remote.root.clone()))
-            })
+            });
+        pair.into_iter()
+            .map(|remote| (remote, false))
+            .chain(profiles)
             .collect()
     }
 }
@@ -288,7 +304,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = self.change_profile(
-            |settings| settings.servers.retain(|saved| saved != remote),
+            |settings| Profiles::forget(settings, remote),
             None,
             window,
             cx,
@@ -335,6 +351,26 @@ pub(super) fn check_ordering() -> Result<()> {
     let server = Remote::parse("test@example.invalid")?;
     let mut alias = server.clone();
     alias.label = "Imported".into();
-    ensure!(Profiles::collect(None, vec![server.clone()], vec![alias]) == [(server, true)]);
+    alias.host.make_ascii_uppercase();
+    ensure!(
+        Profiles::collect(None, vec![server.clone()], vec![alias.clone()])
+            == [(server.clone(), true)]
+    );
+    settings.servers.push(server.clone());
+    ensure!(Profiles::is_saved(&settings, &alias));
+    settings.servers.push(alias);
+    settings.pins.insert(server.endpoint(), "pinned".into());
+    let distinct = [
+        Remote::parse("other@example.invalid")?,
+        Remote::parse("test@example.invalid/other")?,
+        Remote::parse("test@example.invalid:2222")?,
+    ];
+    settings.servers.extend_from_slice(&distinct);
+    let change = settings.begin_change(|candidate| Profiles::forget(candidate, &server))?;
+    settings.finish_change(change.write(|candidate| {
+        ensure!(candidate.servers == distinct && candidate.pins[&server.endpoint()] == "pinned");
+        Ok(())
+    }))?;
+    ensure!(!Profiles::is_saved(&settings, &server));
     Ok(())
 }

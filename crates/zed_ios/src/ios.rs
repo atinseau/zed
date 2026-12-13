@@ -32,6 +32,8 @@ mod html;
 mod html_wasm;
 #[path = "market.rs"]
 mod market;
+#[path = "recovery.rs"]
+mod recovery;
 #[path = "search.rs"]
 mod search;
 #[cfg(target_env = "sim")]
@@ -54,6 +56,7 @@ struct PendingSave {
     close: bool,
 }
 
+#[derive(Clone, Copy)]
 enum LineEndings {
     Lf,
     Cr,
@@ -80,6 +83,7 @@ impl LineEndings {
 }
 
 struct Document {
+    journal: recovery::Journal,
     thread: agent::Thread,
     parent: DocumentParent,
     language: Option<std::sync::Arc<language::Language>>,
@@ -275,6 +279,7 @@ impl Session {
 }
 
 struct Workspace {
+    previous_drafts: Vec<std::path::PathBuf>,
     git_report: Option<source_control::Report>,
     git_error: String,
     html_items: Vec<html::Item>,
@@ -319,7 +324,12 @@ impl Workspace {
             WorkspaceSettings::default()
         });
         let input = cx.new(|cx| Editor::single_line(window, cx));
+        let previous_drafts = recovery::previous().unwrap_or_else(|error| {
+            notice = format!("{notice} Reprise · {error}");
+            vec![]
+        });
         Self {
+            previous_drafts,
             settings,
             git_report: None,
             git_error: String::new(),
@@ -696,6 +706,7 @@ impl Workspace {
         self.dismiss(window, cx);
         if let Some(index) = self.tabs.iter().position(|tab| tab.editor == editor) {
             self.tabs[index].dirty = false;
+            self.tabs[index].checkpoint(matches!(self.project, Some(Project::Server(_))), cx);
             self.close(index, window, cx);
         }
     }
@@ -1125,6 +1136,7 @@ impl Workspace {
                 let buffer = tab.buffer.read(cx);
                 tab.dirty = buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
+                tab.checkpoint(matches!(this.project, Some(Project::Server(_))), cx);
                 let active = this
                     .tabs
                     .get(this.active)
@@ -1143,6 +1155,7 @@ impl Workspace {
             },
         );
         Document {
+            journal: Default::default(),
             thread: Default::default(),
             language,
             path,
@@ -1182,6 +1195,7 @@ impl Workspace {
                 buffer.did_save(snapshot.version().clone(), None, cx)
             });
             tab.dirty = tab.buffer.read(cx).is_dirty();
+            tab.checkpoint(matches!(self.project, Some(Project::Server(_))), cx);
             let notice = if tab.dirty {
                 format!("{} · Modifications récentes non enregistrées", tab.path)
             } else {
@@ -1445,6 +1459,12 @@ impl Workspace {
                 self.skipped.join(", ")
             ));
         }
+        if !self.previous_drafts.is_empty() {
+            warnings.push(format!(
+                "{} brouillon(s) à récupérer dans Projets",
+                self.previous_drafts.len()
+            ));
+        }
         if !warnings.is_empty() {
             self.message(warnings.join(" · "), true, cx);
         }
@@ -1534,6 +1554,13 @@ pub fn run() -> Result<()> {
                 view.update(cx, |this, cx| {
                     if let Err(error) = this.market.restore(cx) {
                         this.message(format!("Extensions · {error}"), true, cx);
+                    }
+                    #[cfg(target_env = "sim")]
+                    if let Ok(id) = std::env::var("ZED_IOS_RECOVERY_ID") {
+                        if let Err(error) = recovery::test_stage(&id, this, window, cx) {
+                            eprintln!("Draft QA failed: {error:#}");
+                        }
+                        return;
                     }
                     #[cfg(target_env = "sim")]
                     if std::env::var_os("ZED_IOS_SMOKE").is_some() {

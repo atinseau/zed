@@ -412,6 +412,19 @@ impl Workspace {
             }
             Panel::Projects => {
                 header = header.child(label("Sur mon iPhone"));
+                if !self.previous_drafts.is_empty() {
+                    list = list.child(catalogue_row(
+                        div().child(button(
+                            cx,
+                            "recover",
+                            "history_rerun",
+                            "Récupérer les brouillons",
+                            BLUE,
+                            |workspace, window, cx| workspace.recover_drafts(window, cx),
+                        )),
+                        format!("{} brouillon(s), y compris SSH. Crée des copies dans un nouveau projet sur cet iPhone.", self.previous_drafts.len()),
+                    ));
+                }
                 for (index, name) in self.locals.iter().cloned().enumerate() {
                     let selected =
                         matches!(&self.project, Some(Project::Local(local)) if local.name == name);

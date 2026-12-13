@@ -179,7 +179,14 @@ function run({op,text,cursor}){
             // A separated name could be unrelated text. Don't insert a second tag before it.
             if (/^\s+[\w:.-]/.test(text.slice(end))) continue
         }
-        items.push(completion(entry.label, start, end, edit.newText))
+        const item = completion(entry.label, start, end, edit.newText)
+        const attribute = entry.kind === CompletionItemKind.Value || entry.kind === CompletionItemKind.Function
+        // At the end of whitespace the service inserts before the next attribute.
+        // Keep the separator outside the snippet so the caret stays in place.
+        if (attribute && start === end && /[^\t\n\f\r "'<>/=]/.test(text.charAt(end))) {
+            item.insert += " "
+        }
+        items.push(item)
         if(items.length>=48)break
     }
     return {items}

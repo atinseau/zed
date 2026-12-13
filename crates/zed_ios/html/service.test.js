@@ -65,6 +65,25 @@ test("skip closing edits that would leave a separated tag name behind", () => {
     }
 })
 
+for (const [source, label, expected] of [
+    ['<input |name="email">', "disabled", '<input disabled| name="email">'],
+    ['🦀<img |src="photo">', "alt", '🦀<img alt="|" src="photo">'],
+    ['<input | name="email">', "disabled", '<input disabled| name="email">'],
+    ['<img a|lt="photo">', "alt", '<img alt|="photo">'],
+    ["<img |/>", "alt", '<img alt="|"/>'],
+    ["<input |", "disabled", "<input disabled|"],
+]) {
+    test("complete attribute in " + source, () => {
+        const text = source.replace("|", "")
+        const {items} = request("complete", text, source.indexOf("|"))
+        const item = items.find(item => item.label === label)
+        assert.ok(item)
+        const result = text.slice(0, item.start) + item.insert + text.slice(item.end)
+        assert.equal(result, expected.replace("|", ""))
+        assert.equal(item.start + item.caret, expected.indexOf("|"))
+    })
+}
+
 test("match attribute values without their insertion quotes", () => {
     for (const quote of ["", '"', "'"]) {
         const source = `<input type=${quote}te|${quote}>`

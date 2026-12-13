@@ -833,6 +833,50 @@ fn test_ios_multi_cursor_composition(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_ios_composition_over_adjacent_matches(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let editor = cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| {
+            let mut buffer = language::Buffer::local("aa", cx);
+            buffer.set_group_interval(Duration::ZERO);
+            buffer
+        });
+        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let mut editor = build_editor(buffer, window, cx);
+        editor.observe_ios_text_input(window, cx, |_, _| {}, |_, _| {});
+        editor.set_selected_text_range(0..1, window, cx);
+        editor
+            .select_next(&SelectNext::default(), window, cx)
+            .expect("next occurrence");
+        editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        editor
+    });
+    editor
+        .update(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "nini");
+            editor.replace_and_mark_text_in_range(None, "你", Some(1..1), window, cx);
+            assert_eq!(editor.text(cx), "你你");
+            assert_eq!(
+                editor.selections.ranges(&editor.display_snapshot(cx)),
+                vec![
+                    MultiBufferOffset(3)..MultiBufferOffset(3),
+                    MultiBufferOffset(6)..MultiBufferOffset(6),
+                ]
+            );
+            let offset = |value| MultiBufferOffsetUtf16(OffsetUtf16(value));
+            assert_eq!(
+                editor.marked_text_ranges(cx),
+                Some(vec![offset(0)..offset(1), offset(1)..offset(2)])
+            );
+            editor.unmark_text(window, cx);
+            editor.undo(&Undo, window, cx);
+            assert_eq!(editor.text(cx), "aa");
+        })
+        .expect("update and undo adjacent compositions");
+}
+
+#[gpui::test]
 fn test_ios_multi_cursor_backspace(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

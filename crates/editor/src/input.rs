@@ -3386,13 +3386,21 @@ impl EntityInputHandler for Editor {
 
             let marked_ranges = {
                 let snapshot = this.buffer.read(cx).read(cx);
-                this.selections
-                    .disjoint_anchors_arc()
-                    .iter()
-                    .map(|selection| {
-                        selection.start.bias_left(&snapshot)..selection.end.bias_right(&snapshot)
-                    })
-                    .collect::<Vec<_>>()
+                let selections = this.selections.disjoint_anchors();
+                let mut ranges: Vec<Range<Anchor>> = Vec::with_capacity(selections.len());
+                for selection in selections {
+                    let start = selection.start.bias_left(&snapshot);
+                    #[cfg(any(target_os = "ios", test))]
+                    if this.uses_ios_text_input()
+                        && let Some(previous) = ranges.last_mut()
+                        && previous.end.to_offset(&snapshot) == start.to_offset(&snapshot)
+                    {
+                        // A right-biased end would follow the adjacent insertion too.
+                        previous.end = start;
+                    }
+                    ranges.push(start..selection.end.bias_right(&snapshot));
+                }
+                ranges
             };
 
             if text.is_empty() {

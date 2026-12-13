@@ -344,6 +344,25 @@ fn line_endings(
             .editor
             .update(cx, |editor, cx| editor.undo(&Undo, window, cx));
         ensure!(document.contents(false, cx)? == raw);
+        if index != 0 {
+            let editor = document.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.finalize_last_transaction(cx);
+                editor.set_selected_text_range(0..4, window, cx);
+                editor.replace_text_in_range(None, "x", window, cx);
+            });
+            let text = document.contents(false, cx)?;
+            ensure!(text == "x");
+            let saving = PendingSave {
+                editor: editor.clone(),
+                snapshot: document.buffer.read(cx).text_snapshot(),
+                close: false,
+            };
+            workspace.saved(saving, text, window, cx);
+            editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            let document = &workspace.tabs[workspace.active];
+            ensure!(document.base == "x" && document.contents(false, cx)? == raw);
+        }
     }
     Ok(())
 }

@@ -48,12 +48,39 @@ struct PendingSave {
     close: bool,
 }
 
+enum LineEndings {
+    Lf,
+    Cr,
+    CrLf,
+    Mixed,
+}
+
+impl LineEndings {
+    fn detect(text: &str) -> Self {
+        if !text.contains('\r') {
+            return Self::Lf;
+        }
+        let pairs = text.matches("\r\n").count();
+        match (
+            pairs,
+            text.matches('\r').count(),
+            text.matches('\n').count(),
+        ) {
+            (0, _, 0) => Self::Cr,
+            (_, cr, lf) if pairs == cr && pairs == lf => Self::CrLf,
+            _ => Self::Mixed,
+        }
+    }
+}
+
 struct Document {
     language: Option<std::sync::Arc<language::Language>>,
     path: String,
     editor: Entity<Editor>,
     buffer: Entity<Buffer>,
     base: String,
+    // Saving a single line removes all separators from the conflict base.
+    line_endings: LineEndings,
     dirty: bool,
     _subscription: gpui::Subscription,
 }
@@ -71,32 +98,19 @@ impl Document {
         original == text
     }
 
-    fn mixed_endings(&self) -> bool {
-        let crlf = self.base.matches("\r\n").count();
-        let cr = self.base.matches('\r').count() - crlf;
-        let lf = self.base.matches('\n').count() - crlf;
-        [crlf, cr, lf]
-            .into_iter()
-            .filter(|count| *count > 0)
-            .count()
-            > 1
-    }
-
     fn contents(&self, copy: bool, cx: &App) -> Result<String> {
         let text = self.editor.read(cx).text(cx);
         if self.unchanged(&text) {
             return Ok(self.base.clone());
         }
-        if self.mixed_endings() {
-            ensure!(copy, "Fins de ligne mixtes · Enregistrez une copie en LF");
-            return Ok(text);
-        }
-        if self.base.contains("\r\n") {
-            Ok(text.replace('\n', "\r\n"))
-        } else if self.base.contains('\r') {
-            Ok(text.replace('\n', "\r"))
-        } else {
-            Ok(text)
+        match self.line_endings {
+            LineEndings::Lf => Ok(text),
+            LineEndings::Cr => Ok(text.replace('\n', "\r")),
+            LineEndings::CrLf => Ok(text.replace('\n', "\r\n")),
+            LineEndings::Mixed => {
+                ensure!(copy, "Fins de ligne mixtes · Enregistrez une copie en LF");
+                Ok(text)
+            }
         }
     }
 }
@@ -927,6 +941,7 @@ impl Workspace {
             path,
             editor,
             buffer,
+            line_endings: LineEndings::detect(&text),
             base: text,
             dirty: false,
             _subscription: subscription,

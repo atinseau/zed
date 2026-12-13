@@ -21,7 +21,7 @@ use project::{
     git_store::{GitStoreEvent, Repository},
 };
 use smallvec::SmallVec;
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 use sum_tree::SumTree;
 use text::BufferId;
 use workspace::Workspace;
@@ -80,6 +80,9 @@ enum GitBlameKind {
     /// repository changes. The repository is resolved per buffer through the
     /// project.
     Live,
+    /// A host supplied a snapshot for a standalone editor. Buffer edits still
+    /// update the sum tree, but refreshing repository data is up to the host.
+    Detached(Rc<dyn BufferBlameRenderer>),
     /// Precomputed per-buffer blames at a fixed revision, created via
     /// [`GitBlame::new_static`]. They are never regenerated. The annotated
     /// buffers are synthetic read-only buffers that do not belong to the
@@ -93,8 +96,22 @@ enum GitBlameKind {
     },
 }
 
+/// Rendering for editors with a single buffer and no desktop workspace.
+pub trait BufferBlameRenderer {
+    fn gutter_width(&self) -> Pixels;
+    fn gutter(
+        &self,
+        row: u32,
+        entry: Option<BlameEntry>,
+        height: Pixels,
+        continuation: bool,
+    ) -> AnyElement;
+    fn inline(&self, entry: &BlameEntry) -> AnyElement;
+    fn inline_overflow(&self, entry: Option<&BlameEntry>, window: &mut Window);
+}
+
 pub struct GitBlame {
-    project: Entity<Project>,
+    project: Option<Entity<Project>>,
     multi_buffer: WeakEntity<MultiBuffer>,
     buffers: HashMap<BufferId, GitBlameBuffer>,
     task: Task<Result<()>>,
@@ -294,7 +311,7 @@ impl GitBlame {
             });
 
         let mut this = Self {
-            project,
+            project: Some(project),
             multi_buffer: multi_buffer.downgrade(),
             buffers: HashMap::default(),
             user_triggered,
@@ -348,7 +365,7 @@ impl GitBlame {
         }
 
         Self {
-            project,
+            project: Some(project),
             multi_buffer: multi_buffer.downgrade(),
             buffers,
             task: Task::ready(Ok(())),
@@ -364,13 +381,67 @@ impl GitBlame {
         }
     }
 
+    pub(super) fn detached(
+        multi_buffer: &Entity<MultiBuffer>,
+        entries: Vec<BlameEntry>,
+        renderer: Rc<dyn BufferBlameRenderer>,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let buffer = multi_buffer
+            .read(cx)
+            .as_singleton()
+            .context("Expected a single buffer")?
+            .clone();
+        let snapshot = buffer.read(cx).snapshot();
+        let mut end = 0;
+        for entry in &entries {
+            anyhow::ensure!(
+                !entry.range.is_empty()
+                    && entry.range.start >= end
+                    && entry.range.end <= snapshot.max_point().row + 1,
+                "Invalid blame range"
+            );
+            end = entry.range.end;
+        }
+        let mut buffers = HashMap::default();
+        buffers.insert(
+            snapshot.remote_id(),
+            GitBlameBuffer {
+                entries: build_blame_entry_sum_tree(entries, snapshot.max_point().row),
+                buffer_snapshot: snapshot,
+                buffer_edits: buffer.update(cx, |b, _| b.subscribe()),
+                commit_details: Default::default(),
+                commit_tag_names: Default::default(),
+            },
+        );
+        Ok(Self {
+            project: None,
+            multi_buffer: multi_buffer.downgrade(),
+            buffers,
+            task: Task::ready(Ok(())),
+            focused: true,
+            changed_while_blurred: false,
+            user_triggered: true,
+            regenerate_on_edit_task: Task::ready(Ok(())),
+            _regenerate_subscriptions: Vec::new(),
+            kind: GitBlameKind::Detached(renderer),
+        })
+    }
+
+    pub(crate) fn buffer_renderer(&self) -> Option<Rc<dyn BufferBlameRenderer>> {
+        match &self.kind {
+            GitBlameKind::Detached(renderer) => Some(renderer.clone()),
+            _ => None,
+        }
+    }
+
     pub fn is_static(&self) -> bool {
         matches!(self.kind, GitBlameKind::Static { .. })
     }
 
     pub fn highlighted_sha(&self) -> Option<Oid> {
         match &self.kind {
-            GitBlameKind::Live => None,
+            GitBlameKind::Live | GitBlameKind::Detached(_) => None,
             GitBlameKind::Static {
                 highlighted_sha, ..
             } => *highlighted_sha,
@@ -382,6 +453,7 @@ impl GitBlame {
             return Some(repository.clone());
         }
         self.project
+            .as_ref()?
             .read(cx)
             .git_store()
             .read(cx)
@@ -635,7 +707,9 @@ impl GitBlame {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let project = self.project.downgrade();
+        let Some(project) = self.project.as_ref().map(Entity::downgrade) else {
+            return;
+        };
 
         self.task = cx.spawn(async move |this, cx| {
             let mut all_results = Vec::new();
@@ -752,8 +826,10 @@ impl GitBlame {
                     );
                 }
                 cx.notify();
-                if !all_errors.is_empty() {
-                    this.project.update(cx, |_, cx| {
+                if !all_errors.is_empty()
+                    && let Some(project) = &this.project
+                {
+                    project.update(cx, |_, cx| {
                         let all_errors = all_errors
                             .into_iter()
                             .map(|e| format!("{e:#}"))

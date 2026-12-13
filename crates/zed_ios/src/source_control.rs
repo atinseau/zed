@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
+#[path = "git_blame.rs"]
+pub mod blame;
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_hunks.rs"]
@@ -13,6 +15,8 @@ mod hunks;
 pub enum Command {
     Status,
     History(history::Query),
+    Blame(String),
+    BlameCommit(String),
     Init,
     Diff {
         path: String,
@@ -44,6 +48,8 @@ pub struct Report {
     pub history: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<history::Page>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<blame::Source>,
     #[serde(skip)]
     head: Option<git2::Oid>,
     pub diff: Option<String>,
@@ -362,6 +368,32 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     if matches!(request.command, Status | Init) {
         return Ok(current);
     }
+    if let Blame(path) = request.command {
+        let head = current.head.context("Aucun commit dans ce dépôt")?;
+        current.attribution = Some(blame::read(&repo, head, &path)?);
+        ensure!(
+            serde_json::to_vec(&current)?.len() < 2 * 1024 * 1024 - 256,
+            "Trop de données d’attribution"
+        );
+        return Ok(current);
+    }
+    if let BlameCommit(id) = request.command {
+        ensure!(
+            id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Identifiant de commit invalide"
+        );
+        let head = current.head.context("Aucun commit dans ce dépôt")?;
+        current.log = Some(history::browse(
+            &repo,
+            head,
+            history::Query {
+                filter: id.clone(),
+                selected: Some(id),
+                ..Default::default()
+            },
+        )?);
+        return Ok(current);
+    }
     if let History(query) = request.command {
         ensure!(
             request.revision == current.revision
@@ -518,6 +550,81 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn blame_maps_committed_rows_over_drafts() -> Result<()> {
+        let p = Project::new()?;
+        let initial = p.run(Init, &Report::default())?;
+        let path = "été [1].rs";
+        let target = p.0.join(path);
+        let mut current = initial;
+        for (msg, text) in [
+            ("Origine", "un\r\ndeux\r\ntrois\r\nquatre"),
+            ("Nouveau", "un\r\n🦀\r\ntrois\r\nquatre"),
+        ] {
+            fs::write(&target, text)?;
+            current = p.run(
+                Commit(msg.into()),
+                &p.run(Stage(path.into()), &p.run(Status, &current)?)?,
+            )?;
+        }
+        let source = p.run(Blame(path.into()), &current)?.attribution.unwrap();
+        let rows = source.map("avant\nun\n🦀\nmodifié\nquatre")?;
+        assert_eq!(
+            rows.iter()
+                .map(|s| (
+                    s.start,
+                    s.end,
+                    s.original,
+                    source.commits[s.commit].summary.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, 2, 1, "Origine"),
+                (2, 3, 2, "Nouveau"),
+                (4, 5, 4, "Origine")
+            ]
+        );
+        assert!(source.map("")?.is_empty());
+        assert!(source.map("totalement différent")?.is_empty());
+        assert!(source.map(&"a\n".repeat(12001)).is_err());
+        assert_eq!(
+            source
+                .map("un\n🦀\ntrois\nquatre")?
+                .iter()
+                .map(|h| h.end - h.start)
+                .sum::<usize>(),
+            4
+        );
+        let id = source.commits[rows[1].commit].sha.clone();
+        let page = p.run(BlameCommit(id.clone()), &current)?.log.unwrap();
+        assert_eq!(page.query.selected, Some(id));
+        assert_eq!(page.detail.unwrap().files[0].path, path);
+        assert!(p.run(BlameCommit("0".repeat(40)), &current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn blame_rejects_non_sources() -> Result<()> {
+        let p = Project::new()?;
+        let initial = p.run(Init, &Report::default())?;
+        fs::write(p.0.join("blob"), b"\0abc")?;
+        let state = p.run(
+            Commit("binary".into()),
+            &p.run(Stage("blob".into()), &p.run(Status, &initial)?)?,
+        )?;
+        for path in [
+            "blob",
+            "../blob",
+            "/blob",
+            "./blob",
+            "missing",
+            ".git/config",
+        ] {
+            assert!(p.run(Blame(path.to_owned()), &state).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn history_exact_paths_and_unpublished_changes() -> Result<()> {
         use history::Query;

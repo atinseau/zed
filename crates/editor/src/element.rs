@@ -2220,7 +2220,11 @@ impl EditorElement {
             })
             .flatten()?;
 
-        let mut element = render_inline_blame_entry(entry.clone(), &self.style, cx)?;
+        let mut element = if let Some(renderer) = blame.read(cx).buffer_renderer() {
+            renderer.inline(&entry)
+        } else {
+            render_inline_blame_entry(entry.clone(), &self.style, cx)?
+        };
 
         let start_y =
             content_origin.y + line_height * ((display_row.as_f64() - scroll_position.y) as f32);
@@ -2253,8 +2257,6 @@ impl EditorElement {
         let absolute_offset = point(start_x, start_y);
         let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
         let bounds = Bounds::new(absolute_offset, size);
-
-        element.prepaint_as_root(absolute_offset, AvailableSpace::min_size(), window, cx);
 
         Some(InlineBlameLayout {
             element,
@@ -2383,7 +2385,8 @@ impl EditorElement {
         }
 
         let blame = self.editor.read(cx).blame.clone()?;
-        let workspace = self.editor.read(cx).workspace()?;
+        let detached = blame.read(cx).buffer_renderer();
+        let workspace = self.editor.read(cx).workspace();
         let blamed_rows: Vec<_> = blame.update(cx, |blame, cx| {
             blame.blame_for_rows(buffer_rows, cx).collect()
         });
@@ -2398,24 +2401,38 @@ impl EditorElement {
         let mut last_used_color: Option<(Hsla, Oid)> = None;
         let blame_renderer = cx.global::<GlobalBlameRenderer>().0.clone();
 
+        let mut previous_commit = None;
         let shaped_lines = blamed_rows
             .into_iter()
             .enumerate()
             .flat_map(|(ix, blame_entry)| {
-                let (buffer_id, blame_entry) = blame_entry?;
-                let mut element = render_blame_entry(
-                    ix,
-                    &blame,
-                    blame_entry,
-                    &self.style,
-                    &mut last_used_color,
-                    self.editor.clone(),
-                    workspace.clone(),
-                    buffer_id,
-                    &*blame_renderer,
-                    window,
-                    cx,
-                )?;
+                let mut element = if let Some(renderer) = &detached {
+                    let row = buffer_rows[ix].buffer_row?;
+                    let sha = blame_entry.as_ref().map(|(_, entry)| entry.sha);
+                    let continuation = sha.is_some() && sha == previous_commit;
+                    previous_commit = sha;
+                    renderer.gutter(
+                        row,
+                        blame_entry.map(|(_, entry)| entry),
+                        line_height,
+                        continuation,
+                    )
+                } else {
+                    let (buffer_id, blame_entry) = blame_entry?;
+                    render_blame_entry(
+                        ix,
+                        &blame,
+                        blame_entry,
+                        &self.style,
+                        &mut last_used_color,
+                        self.editor.clone(),
+                        workspace.clone()?,
+                        buffer_id,
+                        &*blame_renderer,
+                        window,
+                        cx,
+                    )?
+                };
 
                 let start_y = line_height
                     * (DisplayRow(start_row.0 + ix as u32).as_f64() - scroll_position.y) as f32;
@@ -9386,7 +9403,12 @@ impl Element for EditorElement {
                                     blame.blame_for_rows(&[row_infos], cx).next()
                                 })
                                 .flatten()?;
-                            let mut element = render_inline_blame_entry(blame_entry, style, cx)?;
+                            let mut element =
+                                if let Some(renderer) = blame.read(cx).buffer_renderer() {
+                                    renderer.inline(&blame_entry)
+                                } else {
+                                    render_inline_blame_entry(blame_entry, style, cx)?
+                                };
                             let inline_blame_padding =
                                 ProjectSettings::get_global(cx).git.inline_blame.padding as f32
                                     * em_advance;
@@ -9705,8 +9727,6 @@ impl Element for EditorElement {
                                     cx,
                                 ) {
                                     inline_blame_layout = Some(layout);
-                                    // Blame overrides inline diagnostics
-                                    inline_diagnostics.remove(&display_row);
                                 }
                             } else {
                                 log::error!(
@@ -9719,6 +9739,33 @@ impl Element for EditorElement {
                                     crease_trailers.len(),
                                 );
                             }
+                        }
+                    }
+
+                    // A standalone editor may move the annotation out of the text area.
+                    // Decide before prepainting so clipped labels leave no hit targets.
+                    if let Some(renderer) = self
+                        .editor
+                        .read(cx)
+                        .blame
+                        .as_ref()
+                        .and_then(|b| b.read(cx).buffer_renderer())
+                    {
+                        let overflow = inline_blame_layout.take_if(|layout| {
+                            layout.bounds.right() > text_hitbox.right() - px(6.)
+                                || layout.bounds.left() < text_hitbox.left()
+                        });
+                        renderer.inline_overflow(overflow.as_ref().map(|l| &l.entry), window);
+                    }
+                    if let Some(layout) = inline_blame_layout.as_mut() {
+                        layout.element.prepaint_as_root(
+                            layout.bounds.origin,
+                            AvailableSpace::min_size(),
+                            window,
+                            cx,
+                        );
+                        if let Some(head) = newest_selection_head {
+                            inline_diagnostics.remove(&head.row());
                         }
                     }
 

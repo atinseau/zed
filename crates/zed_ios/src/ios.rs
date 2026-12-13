@@ -23,6 +23,8 @@ use language::Buffer;
 use std::collections::VecDeque;
 use theme::ActiveTheme;
 
+#[path = "blame.rs"]
+mod blame;
 #[path = "editor_commands.rs"]
 mod editor_commands;
 use editor_commands::{Command, EditorCommands};
@@ -106,6 +108,7 @@ impl LineEndings {
 }
 
 struct Document {
+    blame: blame::State,
     journal: recovery::Journal,
     thread: agent::Thread,
     parent: DocumentParent,
@@ -319,6 +322,7 @@ struct Workspace {
     html_generation: u64,
     menu_open: bool,
     file_menu_open: bool,
+    git_menu: bool,
     market: market::Market,
     settings: WorkspaceSettings,
     profiles: Profiles,
@@ -383,6 +387,7 @@ impl Workspace {
             html_generation: 0,
             menu_open: false,
             file_menu_open: false,
+            git_menu: false,
             project: None,
             locals: Vec::new(),
             project_refresh: None,
@@ -1359,6 +1364,7 @@ impl Workspace {
                 tab.dirty = buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
                 tab.checkpoint(matches!(this.project, Some(Project::Server(_))), cx);
+                this.remap_blame(editor, window, cx);
                 let active = this
                     .tabs
                     .get(this.active)
@@ -1380,6 +1386,7 @@ impl Workspace {
             },
         );
         Document {
+            blame: Default::default(),
             journal: Default::default(),
             thread: Default::default(),
             language,
@@ -1535,6 +1542,7 @@ impl Workspace {
         };
         self.busy = true;
         self.git_error.clear();
+        let committed = matches!(command, GitCommand::Commit(_));
         self.message("Git…", false, cx);
         let job = cx.background_spawn(async move {
             storage::git(&project, source_control::Request { command, revision })
@@ -1546,6 +1554,9 @@ impl Workspace {
                 this.notice.clear();
                 match result {
                     Ok(report) => {
+                        if committed {
+                            this.invalidate_blame(cx);
+                        }
                         this.git_report = Some(report);
                         if let Some(notice) = notice {
                             this.message(notice, false, cx);

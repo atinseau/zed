@@ -101,7 +101,7 @@ pub struct File {
     pub kind: String,
 }
 
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     path.len() <= 1024
         && !path.chars().any(char::is_control)
         && path
@@ -131,7 +131,7 @@ fn touches(commit: &Commit, path: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn clip(text: &[u8], limit: usize) -> String {
+pub(super) fn clip(text: &[u8], limit: usize) -> String {
     let raw = String::from_utf8_lossy(&text[..text.len().min(limit * 4 + 4)]);
     let mut chars = raw
         .chars()
@@ -259,7 +259,11 @@ pub(super) fn browse(repo: &Repository, head: Oid, query: Query) -> Result<Page>
         {
             continue;
         }
-        if !terms.is_empty() {
+        if query.filter.len() == 40 && query.filter.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if commit.id().to_string() != needle {
+                continue;
+            }
+        } else if !terms.is_empty() {
             let haystack = format!(
                 "{} {} {}",
                 commit.id(),

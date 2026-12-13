@@ -2120,6 +2120,43 @@ impl Editor {
         })
     }
 
+    /// Attach annotations supplied by a standalone buffer's repository host.
+    /// The same row mapping as live Git blame invalidates lines edited later.
+    pub fn set_buffer_blame(
+        &mut self,
+        entries: Vec<BlameEntry>,
+        renderer: std::rc::Rc<dyn BufferBlameRenderer>,
+        gutter: bool,
+        inline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let blame = GitBlame::detached(&self.buffer, entries, renderer, cx)?;
+        let blame = cx.new(|_| blame);
+        self.set_blame(blame, window, cx);
+        self.show_git_blame_gutter = gutter;
+        self.show_git_blame_inline_delay_task.take();
+        self.show_git_blame_inline = inline;
+        self.git_blame_inline_enabled = inline;
+        Ok(())
+    }
+
+    pub fn clear_buffer_blame(&mut self, cx: &mut Context<Self>) {
+        if self
+            .blame
+            .as_ref()
+            .is_some_and(|b| b.read(cx).buffer_renderer().is_some())
+        {
+            self.blame_subscription.take();
+            self.blame.take();
+            self.show_git_blame_gutter = false;
+            self.show_git_blame_inline_delay_task.take();
+            self.show_git_blame_inline = false;
+            self.git_blame_inline_enabled = false;
+            cx.notify();
+        }
+    }
+
     pub fn set_blame(
         &mut self,
         blame: Entity<GitBlame>,
@@ -2249,6 +2286,26 @@ impl Editor {
         let workspace = self.workspace()?.downgrade();
         renderer.open_blame_commit(blame_entry, repo, workspace, window, cx);
         None
+    }
+
+    pub fn buffer_blame_at_cursor(&mut self, cx: &mut Context<Self>) -> Option<BlameEntry> {
+        let snapshot = self.display_snapshot(cx);
+        let cursor = self.selections.newest::<Point>(&snapshot).head();
+        let (buffer, point) = snapshot.buffer_snapshot().point_to_buffer_point(cursor)?;
+        self.blame.as_ref()?.update(cx, |blame, cx| {
+            blame
+                .blame_for_rows(
+                    &[RowInfo {
+                        buffer_id: Some(buffer.remote_id()),
+                        buffer_row: Some(point.row),
+                        ..Default::default()
+                    }],
+                    cx,
+                )
+                .next()
+                .flatten()
+                .map(|(_, entry)| entry)
+        })
     }
 
     fn blame_entry_at_cursor(

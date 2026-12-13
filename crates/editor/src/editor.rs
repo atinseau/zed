@@ -113,7 +113,7 @@ pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
     file_status_label_color, render_breadcrumb_text,
 };
-pub use git::blame::{BlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
+pub use git::blame::{BlameRenderer, BufferBlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
 pub use git::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, HiddenDiffHunkRenderer,
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
@@ -1245,6 +1245,12 @@ impl NextScrollCursorCenterTopBottom {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BlameWidth {
+    Author(usize),
+    Fixed(Pixels),
+}
+
 #[derive(Clone)]
 pub struct EditorSnapshot {
     pub mode: EditorMode,
@@ -1258,7 +1264,7 @@ pub struct EditorSnapshot {
     show_runnables: Option<bool>,
     show_breakpoints: Option<bool>,
     show_bookmarks: Option<bool>,
-    git_blame_gutter_max_author_length: Option<usize>,
+    git_blame_gutter_width: Option<BlameWidth>,
     pub display_snapshot: DisplaySnapshot,
     pub placeholder_display_snapshot: Option<DisplaySnapshot>,
     is_focused: bool,
@@ -3125,13 +3131,16 @@ impl Editor {
     }
 
     pub fn snapshot(&self, window: &Window, cx: &mut App) -> EditorSnapshot {
-        let git_blame_gutter_max_author_length = self
+        let git_blame_gutter_width = self
             .render_git_blame_gutter(cx)
             .then(|| {
                 if let Some(blame) = self.blame.as_ref() {
-                    let max_author_length =
-                        blame.update(cx, |blame, cx| blame.max_author_length(cx));
-                    Some(max_author_length)
+                    if let Some(renderer) = blame.read(cx).buffer_renderer() {
+                        return Some(BlameWidth::Fixed(renderer.gutter_width()));
+                    }
+                    Some(BlameWidth::Author(
+                        blame.update(cx, |blame, cx| blame.max_author_length(cx)),
+                    ))
                 } else {
                     None
                 }
@@ -3155,7 +3164,7 @@ impl Editor {
             show_runnables: self.show_runnables,
             show_bookmarks: self.show_bookmarks,
             show_breakpoints: self.show_breakpoints,
-            git_blame_gutter_max_author_length,
+            git_blame_gutter_width,
             scroll_anchor: self.scroll_manager.shared_scroll_anchor(cx),
             display_snapshot,
             placeholder_display_snapshot: self
@@ -12558,18 +12567,19 @@ impl EditorSnapshot {
             let show_breakpoints = self.show_breakpoints.unwrap_or(gutter_settings.breakpoints);
             let show_bookmarks = self.show_bookmarks.unwrap_or(gutter_settings.bookmarks);
 
-            let git_blame_entries_width =
-                self.git_blame_gutter_max_author_length
-                    .map(|max_author_length| {
-                        let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
+            let git_blame_entries_width = self.git_blame_gutter_width.map(|width| {
+                let max_author_length = match width {
+                    BlameWidth::Fixed(width) => return width,
+                    BlameWidth::Author(n) => n,
+                };
+                let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
 
-                        let max_char_count = max_author_length.min(renderer.max_author_length())
-                            + ::git::SHORT_SHA_LENGTH
-                            + renderer.max_timestamp_width(cx);
+                let max_char_count = max_author_length.min(renderer.max_author_length())
+                    + ::git::SHORT_SHA_LENGTH
+                    + renderer.max_timestamp_width(cx);
 
-                        ch_advance * max_char_count
-                            + renderer.blame_entry_non_text_width(window, cx)
-                    });
+                ch_advance * max_char_count + renderer.blame_entry_non_text_width(window, cx)
+            });
 
             let is_singleton = self.buffer_snapshot().is_singleton();
 

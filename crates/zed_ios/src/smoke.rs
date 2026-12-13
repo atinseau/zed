@@ -128,6 +128,31 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
         .log
         .context("Log absent")?;
     ensure!(log.entries.len() == 1 && log.entries[0].subject == "Premier commit");
+    let blame = run(Blame(path.clone()), "")?
+        .attribution
+        .context("Git blame")?;
+    ensure!(blame.path == path && blame.head == log.entries[0].id);
+    let spans = blame.map(&text)?;
+    ensure!(
+        spans.len() == 1
+            && spans[0].start == 1
+            && spans[0].end == 13
+            && blame.commits[spans[0].commit].sha == log.entries[0].id,
+        "Attribution {spans:?}"
+    );
+    let from_row = run(BlameCommit(log.entries[0].id.clone()), "")?
+        .log
+        .context("Missing blame commit")?;
+    ensure!(from_row.detail.context("Missing detail")?.files[0].path == path);
+    ensure!(run(Blame(".git/config".into()), "").is_err());
+    eprintln!(
+        "ZED_IOS_BLAME_OK {} · UTF-8 · changed rows · HEAD · commit",
+        if matches!(project, Project::Server(_)) {
+            "SSH"
+        } else {
+            "local"
+        }
+    );
     let selection = source_control::history::Query {
         selected: Some(log.entries[0].id.clone()),
         file: Some(path.clone()),

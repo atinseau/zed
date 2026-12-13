@@ -2097,6 +2097,21 @@ thread_local! {
     static LOG_BUTTON:std::cell::Cell<Option<(bool,gpui::Point<gpui::Pixels>)>>=const{std::cell::Cell::new(None)};
 }
 
+thread_local! {
+    static BLAME_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_blame(d: gpui::Div, row: u32) -> gpui::Div {
+    if row == 0 && std::env::var_os("ZED_IOS_SMOKE").is_some() {
+        d.on_children_prepainted(|bounds, _, _| {
+            if let Some(b) = bounds.first() {
+                BLAME_POINT.set(Some(b.center()));
+            }
+        })
+    } else {
+        d
+    }
+}
+
 pub(super) fn locate_log(d: gpui::Div, detail: bool) -> gpui::Div {
     d.on_children_prepainted(move |bounds, _, _| {
         if let Some(b) = bounds.first() {
@@ -2271,6 +2286,7 @@ async fn git_block_buttons(
             ensure!(w.tabs.len()==1 && w.tabs[0].editor.read(cx).text(cx)==work && !w.tabs[0].dirty);
             close_completion_file(w,window,cx)
         })??;
+        blame_buttons(view,&path,cx).await?;
         ensure!(std::fs::read_to_string(&file)?==work && std::fs::read(directory.join(".git/index"))?==index);
         eprintln!("ZED_IOS_GIT_LOG_TOUCH_OK FileHistory · commit · diff · back · graph · search · index unchanged");
         Ok::<(),anyhow::Error>(())
@@ -4864,6 +4880,147 @@ async fn snippet_library(
     std::fs::remove_dir(snippets::directory())?;
     eprintln!(
         "ZED_IOS_SNIPPET_OK JSONC · language · global · project · reload · prefix · linked · tab · backtab · filter · touch · choice · multicursor · undo"
+    );
+    Ok(())
+}
+
+async fn blame_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    path: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update(cx, |w, cx| {
+        w.panel = Panel::Files;
+        w.sidebar = false;
+        w.compact_panel = false;
+        w.git_report = None;
+        cx.notify();
+    })?;
+    let (editor, _) = open_completion_file(view, path, cx).await?;
+    BLAME_POINT.set(None);
+    view.update_in(cx, |_, window, cx| {
+        editor.update(cx, |e, cx| e.set_selected_text_range(0..0, window, cx));
+        window.dispatch_action(Box::new(git::Blame), cx);
+    })?;
+    for _ in 0..800 {
+        if BLAME_POINT.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let notice = view.read_with(cx, |w, _| w.notice.clone())?;
+    ensure!(BLAME_POINT.get().is_some(), "Gutter missing {notice}");
+    let original = view.update_in(cx, |_, window, cx| -> Result<_> {
+        let row = editor
+            .update(cx, |e, cx| e.buffer_blame_at_cursor(cx))
+            .context("First row")?;
+        ensure!(row.summary.as_deref() == Some("Adopter le thème sombre"));
+        window.dispatch_action(Box::new(editor::actions::ToggleGitBlameInline), cx);
+        Ok(row.sha)
+    })??;
+    for _ in 0..300 {
+        if view.update(cx, |_, cx| {
+            editor.update(cx, |e, cx| {
+                e.active_git_blame_entry(cx)
+                    .is_some_and(|e| e.sha == original)
+            })
+        })? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    view.update_in(cx, |_, window, cx| -> Result<()> {
+        editor.update(cx, |e, cx| {
+            ensure!(
+                e.active_git_blame_entry(cx)
+                    .is_some_and(|e| e.sha == original)
+                    && e.show_git_blame_gutter(),
+                "Inline blame missing"
+            );
+            e.replace_text_in_range(None, "// 🦀\n", window, cx);
+            e.finalize_last_transaction(cx);
+            e.set_selected_text_range(0..0, window, cx);
+            ensure!(
+                e.buffer_blame_at_cursor(cx).is_none(),
+                "Draft inherited author"
+            );
+            e.set_selected_text_range(6..6, window, cx);
+            ensure!(
+                e.buffer_blame_at_cursor(cx)
+                    .is_some_and(|e| e.sha == original),
+                "Lost shifted attribution"
+            );
+            Ok(())
+        })
+    })??;
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(480))
+        .await;
+    view.update_in(cx, |w, window, cx| {
+        w.edit("undo", window, cx);
+        editor.update(cx, |e, cx| e.set_selected_text_range(0..0, window, cx));
+        window.dismiss_virtual_keyboard();
+    })?;
+    BLAME_POINT.set(None);
+    for _ in 0..350 {
+        if BLAME_POINT.get().is_some()
+            && view.update(cx, |_, cx| {
+                editor.update(cx, |e, cx| {
+                    e.buffer_blame_at_cursor(cx)
+                        .is_some_and(|e| e.sha == original)
+                })
+            })?
+        {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    if std::env::var_os("ZED_IOS_BLAME_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_BLAME_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    let point = BLAME_POINT.get().context("No first line after undo")?;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(point, window, cx);
+            let _ = tx.send(());
+        });
+        cx.notify();
+    })?;
+    rx.await?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let page = w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.log.as_ref())
+            .context("Gutter tap did not open commit")?;
+        ensure!(
+            page.query.selected == Some(original.to_string())
+                && page
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.files[0].path == path)
+        );
+        w.panel = Panel::Files;
+        w.compact_panel = false;
+        w.sidebar = false;
+        w.blame_action(blame::Action::Gutter, window, cx);
+        w.blame_action(blame::Action::Inline, window, cx);
+        ensure!(editor.read(cx).blame().is_none());
+        close_completion_file(w, window, cx)
+    })??;
+    eprintln!(
+        "ZED_IOS_BLAME_TOUCH_OK GPUI · gutter · inline · draft · shift · undo · commit · dismiss"
     );
     Ok(())
 }

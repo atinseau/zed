@@ -333,6 +333,11 @@ impl Workspace {
                         "copy-as"
                             | "save-all"
                             | "git-history"
+                            | "blame"
+                            | "inline-blame"
+                            | "blame-info"
+                            | "blame-commit"
+                            | "blame-refresh"
                             | "snippets"
                             | "check"
                             | "go-line"
@@ -1113,6 +1118,7 @@ impl Workspace {
                     .capture_any_mouse_down(request_keyboard)
                     .child(active.editor.clone()),
             )
+            .children(self.blame_footer(cx))
             .when(show_keys, |element| {
                 element.child(tools.child(button(
                     cx,
@@ -1183,7 +1189,11 @@ impl Workspace {
             commands.push(("word-completion", "code", "Mots du fichier"));
         }
         if self.git_supported() {
-            commands.push(("git-history", "git_graph", "Historique du fichier"));
+            if self.file_menu_open {
+                commands.push(("git-menu", "git_branch", "Git du fichier…"));
+            } else {
+                commands.extend(self.git_file_commands());
+            }
         }
         commands.push(("snippets", "code", "Extraits de code…"));
         if self.history.available(true) {
@@ -1212,14 +1222,56 @@ impl Workspace {
         commands
     }
 
+    fn git_file_commands(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let mode = self.tabs.get(self.active).map(|t| &t.blame);
+        let mut commands = vec![
+            ("git-history", "git_graph", "Historique du fichier"),
+            (
+                "blame",
+                "git_commit",
+                if mode.is_some_and(|s| s.gutter) {
+                    "Masquer les auteurs"
+                } else {
+                    "Auteurs en marge"
+                },
+            ),
+            (
+                "inline-blame",
+                "git_commit",
+                if mode.is_some_and(|s| s.inline) {
+                    "Masquer en ligne"
+                } else {
+                    "Auteur en ligne"
+                },
+            ),
+            ("blame-info", "git_branch", "Détail de la ligne"),
+            ("blame-commit", "git_graph", "Commit de la ligne"),
+        ];
+        if mode.is_some_and(|s| s.gutter || s.inline) {
+            commands.push(("blame-refresh", "refresh_title", "Actualiser les auteurs"));
+        }
+        commands
+    }
+
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
+        if matches!(command, "git-menu" | "git-return") {
+            self.git_menu = command == "git-menu";
+            cx.notify();
+            return;
+        }
         self.file_menu_open = false;
+        self.git_menu = false;
         if let Some(method) = Method::from_command(command) {
             self.navigate_symbol(method, window, cx);
             return;
         }
         match command {
             "save" | "save-plain" => self.save(window, cx),
+            "blame" => self.blame_action(blame::Action::Gutter, window, cx),
+            "inline-blame" => self.blame_action(blame::Action::Inline, window, cx),
+            "blame-info" => self.blame_action(blame::Action::Inspect, window, cx),
+            "blame-commit" => self.blame_action(blame::Action::Commit, window, cx),
+            "blame-refresh" => self.blame_action(blame::Action::Refresh, window, cx),
             "git-history" => self.open_git_history(true, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
             "snippets" => self.show_snippets(window, cx),
@@ -1289,10 +1341,18 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        for (command, glyph, caption) in self.file_commands(show_keys, cx) {
+        let options = if self.git_menu && self.git_supported() {
+            let mut list = self.git_file_commands();
+            list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
+            list
+        } else {
+            self.file_commands(show_keys, cx)
+        };
+        for (command, glyph, caption) in options {
             menu = menu.child(
                 row()
                     .id(command)
+                    .flex_none()
                     .px_3()
                     .gap_3()
                     .h(px(44.))
@@ -1898,6 +1958,7 @@ impl Render for Workspace {
                     ))
                     .on_click(cx.listener(|workspace, _, _, cx| {
                         workspace.menu_open = false;
+                        workspace.git_menu = false;
                         workspace.file_menu_open = !workspace.file_menu_open;
                         cx.notify();
                     })),
@@ -1982,7 +2043,45 @@ impl Render for Workspace {
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git::FileHistory, window, cx| {
+                d.capture_action(cx.listener(|w, _: &git::Blame, window, cx| {
+                    if w.accepts_editor_commands(window, cx) {
+                        cx.stop_propagation();
+                        w.blame_action(blame::Action::Gutter, window, cx)
+                    } else {
+                        cx.propagate()
+                    }
+                }))
+                .capture_action(cx.listener(
+                    |w, _: &editor::actions::ToggleGitBlameInline, window, cx| {
+                        if w.accepts_editor_commands(window, cx) {
+                            cx.stop_propagation();
+                            w.blame_action(blame::Action::Inline, window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(
+                    cx.listener(|w, _: &editor::actions::BlameHover, window, cx| {
+                        if w.accepts_editor_commands(window, cx) {
+                            cx.stop_propagation();
+                            w.blame_action(blame::Action::Inspect, window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    }),
+                )
+                .capture_action(cx.listener(
+                    |w, _: &editor::actions::OpenGitBlameCommit, window, cx| {
+                        if w.accepts_editor_commands(window, cx) {
+                            cx.stop_propagation();
+                            w.blame_action(blame::Action::Commit, window, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    },
+                ))
+                .capture_action(cx.listener(|w, _: &git::FileHistory, window, cx| {
                     if w.accepts_editor_commands(window, cx) {
                         cx.stop_propagation();
                         w.open_git_history(true, window, cx)
@@ -2350,6 +2449,10 @@ impl PanelAction {
             Self::File("forward") => "pane::GoForward".into(),
             Self::File("outline") => "outline::Toggle".into(),
             Self::File("project-symbols") => "project_symbols::Toggle".into(),
+            Self::File("blame") => "git::Blame".into(),
+            Self::File("inline-blame") => "editor::ToggleGitBlameInline".into(),
+            Self::File("blame-info") => "editor::BlameHover".into(),
+            Self::File("blame-commit") => "editor::OpenGitBlameCommit".into(),
             Self::File("git-log") => "git_graph::Open".into(),
             Self::File("git-history") => "git::FileHistory".into(),
             Self::File("snippets") => "snippets::ConfigureSnippets".into(),

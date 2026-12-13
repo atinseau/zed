@@ -130,6 +130,17 @@ impl Workspace {
         } else {
             None
         };
+        self.reveal_git(window, cx);
+        self.run_git(
+            GitCommand::History(Query {
+                path,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    pub(in crate::ios) fn reveal_git(&mut self, window: &mut Window, cx: &mut Cx) {
         self.menu_open = false;
         self.file_menu_open = false;
         self.panel = Panel::Git;
@@ -141,13 +152,6 @@ impl Workspace {
         self.focus(window, cx);
         window.dismiss_virtual_keyboard();
         self.git_report = None;
-        self.run_git(
-            GitCommand::History(Query {
-                path,
-                ..Default::default()
-            }),
-            cx,
-        );
     }
 
     pub(in crate::ios) fn copy_git_sha(&mut self, cx: &mut Cx) {

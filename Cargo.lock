@@ -23980,6 +23980,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "unicode-normalization",
  "url",
  "util",
  "uuid",

@@ -183,6 +183,7 @@ fn check_documents(
     line_endings(workspace, window, cx)?;
     unreadable_settings(workspace, window, cx)?;
     failed_profile_write(workspace, window, cx)?;
+    filter_actions(workspace, window, cx)?;
     resume_find(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
     navigate_find(workspace, window, cx)?;
@@ -446,6 +447,75 @@ fn failed_profile_write(
     Ok(())
 }
 
+fn filter_actions(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    use view::PanelAction::{Editor, File, Heading};
+    workspace.open_document("actions.txt".into(), "Lyon".into(), window, cx);
+    let editor = workspace.tabs[workspace.active].editor.clone();
+    editor.update(cx, |editor, cx| {
+        editor.set_selected_text_range(0..4, window, cx);
+        editor.replace_text_in_range(None, "Nice", window, cx);
+    });
+    workspace.present(Form::Find, window, cx);
+    workspace
+        .input
+        .update(cx, |input, cx| input.set_text("draft", window, cx));
+    workspace.present(Form::ActionFilter, window, cx);
+    ensure!(workspace.header_title(false, false) == "Actions");
+    ensure!(workspace.input.focus_handle(cx).is_focused(window));
+    ensure!(!workspace.accepts_editor_commands(window, cx));
+    ensure!(workspace.input.read(cx).text(cx).is_empty());
+    let mut filter = |text: &str| {
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text(text, window, cx));
+        workspace.action_rows(cx)
+    };
+    ensure!(filter("unknown-action").is_empty());
+    ensure!(
+        filter("suiv ajout")
+            == [
+                ("Sélection", Heading),
+                ("Ajouter l’occurrence suivante", Editor("SelectNext")),
+            ]
+    );
+    ensure!(filter("RÉTABLIR") == filter("retablir"));
+    for (query, expected, text) in [
+        ("annuler", File("undo"), "Lyon"),
+        ("retablir", File("redo"), "Nice"),
+        ("enreg sous", File("copy-as"), "Nice"),
+    ] {
+        workspace.present(Form::ActionFilter, window, cx);
+        workspace
+            .input
+            .update(cx, |field, cx| field.set_text(query, window, cx));
+        workspace.submit_return(window, cx);
+        ensure!(matches!(workspace.form, Some(Form::ActionFilter)));
+        let rows = workspace.action_rows(cx);
+        let [("Fichier", Heading), (_, action)] = rows.as_slice() else {
+            anyhow::bail!("Expected one file action for {query}");
+        };
+        ensure!(*action == expected);
+        workspace.command(*action, window, cx);
+        ensure!(editor.read(cx).text(cx) == text && !workspace.compact_panel);
+        if expected == File("copy-as") {
+            ensure!(matches!(workspace.form, Some(Form::Copy)));
+            ensure!(workspace.input.focus_handle(cx).is_focused(window));
+            workspace.dismiss(window, cx);
+        } else {
+            ensure!(workspace.form.is_none() && editor.focus_handle(cx).is_focused(window));
+        }
+    }
+    workspace.present(Form::Find, window, cx);
+    ensure!(workspace.input.read(cx).text(cx) == "draft");
+    workspace.dismiss(window, cx);
+    eprintln!("ZED_IOS_ACTIONS_OK");
+    Ok(())
+}
+
 fn resume_find(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -681,6 +751,7 @@ fn folded_targets(
 
 thread_local! {
     static KEYBOARD_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FILTER_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMMAND_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIND_RENDERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EDITOR_TAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -772,6 +843,33 @@ fn tap(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
             cx,
         );
     }
+}
+
+pub(super) fn tap_filter(header: gpui::Div) -> gpui::Div {
+    header.on_children_prepainted(|bounds, window, _| {
+        if let Some(button) = bounds.last()
+            && !FILTER_TAPPED.replace(true)
+        {
+            assert!(button.size.width >= px(44.) && button.size.height >= px(44.));
+            let position = button.center();
+            window.on_next_frame(move |window, cx| {
+                tap(position, window, cx);
+                window.on_next_frame(|window, cx| {
+                    let workspace = window
+                        .root::<Workspace>()
+                        .flatten()
+                        .expect("smoke workspace");
+                    let workspace = workspace.read(cx);
+                    assert!(matches!(workspace.form, Some(Form::ActionFilter)));
+                    let input = workspace.input.clone();
+                    assert!(input.focus_handle(cx).is_focused(window));
+                    input.update(cx, |field, cx| {
+                        field.replace_text_in_range(None, "tout selec", window, cx);
+                    });
+                });
+            });
+        }
+    })
 }
 
 pub(super) fn tap_command(row: gpui::Div) -> gpui::Div {

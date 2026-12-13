@@ -126,6 +126,7 @@ enum Panel {
 
 #[derive(Clone)]
 enum Form {
+    ActionFilter,
     Extensions,
     Project,
     File,
@@ -259,6 +260,7 @@ struct Workspace {
     entries: Vec<Entry>,
     tabs: Vec<Document>,
     tab_scroll: gpui::ScrollHandle,
+    action_scroll: gpui::ScrollHandle,
     skipped: Vec<String>,
     active: usize,
     busy: bool,
@@ -313,6 +315,7 @@ impl Workspace {
             entries: vec![],
             tabs: vec![],
             tab_scroll: gpui::ScrollHandle::new(),
+            action_scroll: gpui::ScrollHandle::new(),
             skipped: vec![],
             active: 0,
             busy: false,
@@ -365,6 +368,7 @@ impl Workspace {
         }
         self.notice.clear();
         let hint = match &form {
+            Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
             Form::Extensions => "Nom ou identifiant de l’extension",
             Form::Find => "Rechercher dans le fichier",
@@ -402,7 +406,12 @@ impl Workspace {
                         return;
                     }
                     if matches!(event, EditorEvent::BufferEdited) {
-                        this.refresh_find(window, cx);
+                        if matches!(this.form, Some(Form::ActionFilter)) {
+                            this.action_scroll.scroll_to_item(0);
+                            cx.notify();
+                        } else {
+                            this.refresh_find(window, cx);
+                        }
                     }
                     if let EditorEvent::InputHandled { text: inserted, .. } = event
                         && inserted.contains(['\r', '\n'])
@@ -428,6 +437,12 @@ impl Workspace {
         self.file_menu_open = false;
         if matches!(form, Form::Find) {
             self.compact_panel = false;
+        } else if matches!(form, Form::ActionFilter) {
+            // Keep the focused field visible across a fold in either direction.
+            self.panel = Panel::Actions;
+            self.sidebar = true;
+            self.compact_panel = true;
+            self.action_scroll.scroll_to_item(0);
         }
         self.form = Some(form);
         self.refresh_find(window, cx);
@@ -533,6 +548,8 @@ impl Workspace {
                 self.dismiss(window, cx);
                 self.execute(path, operation, window, cx);
             }
+            // Return reveals more results. Only a tap should run an action.
+            Form::ActionFilter => window.dismiss_virtual_keyboard(),
             Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
                 self.settings.require_readable()?;

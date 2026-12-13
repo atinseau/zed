@@ -150,6 +150,7 @@ impl Workspace {
         }
         if let Some(form) = &self.form {
             return match form {
+                Form::ActionFilter => "Actions".into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
                 Form::Extensions => "Rechercher une extension".into(),
                 Form::Project => "Nouveau projet".into(),
@@ -236,6 +237,51 @@ impl Workspace {
         })
     }
 
+    pub(super) fn action_rows(&self, cx: &App) -> Vec<(&'static str, PanelAction)> {
+        let filtering = matches!(self.form, Some(Form::ActionFilter));
+        let query = if filtering {
+            action_key(&self.input.read(cx).text(cx))
+        } else {
+            String::new()
+        };
+        let mut rows = Vec::new();
+        let mut heading = None;
+        let mut push = |caption: &'static str, action| {
+            if action == PanelAction::Heading {
+                heading = Some(caption);
+                return;
+            }
+            if !query.is_empty() {
+                let key = action_key(caption);
+                if !query.split_whitespace().all(|word| key.contains(word)) {
+                    return;
+                }
+            }
+            if let Some(title) = heading.take() {
+                rows.push((title, PanelAction::Heading));
+            }
+            rows.push((caption, action));
+        };
+        if filtering {
+            push("Fichier", PanelAction::Heading);
+            push("Enregistrer", PanelAction::File("save"));
+            for (name, _, caption) in self.file_commands(false) {
+                push(caption, PanelAction::File(name));
+            }
+        }
+        for &(caption, name) in COMMANDS {
+            push(
+                caption,
+                if name.is_empty() {
+                    PanelAction::Heading
+                } else {
+                    PanelAction::Editor(name)
+                },
+            );
+        }
+        rows
+    }
+
     fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
         let mut header = row()
             .h(px(43.))
@@ -272,9 +318,51 @@ impl Workspace {
                 list = self.extension_list(list, cx);
             }
             Panel::Actions => {
-                header = header.child(label("Commandes"));
-                for (index, &(caption, name)) in COMMANDS.iter().enumerate() {
-                    if name.is_empty() {
+                header = header.h(px(44.));
+                if matches!(self.form, Some(Form::ActionFilter)) {
+                    use theme::ActiveTheme;
+                    header = header
+                        .pl_1()
+                        .child(form_field(cx.theme()).child(self.input.clone()))
+                        .child(
+                            button(
+                                cx,
+                                "actions-keyboard",
+                                "keyboard",
+                                "",
+                                MUTED,
+                                |_, window, _| window.dismiss_virtual_keyboard(),
+                            )
+                            .size(px(44.)),
+                        );
+                } else {
+                    header = header.child(label("Actions")).child(
+                        button(
+                            cx,
+                            "filter-actions",
+                            "magnifying_glass",
+                            "",
+                            BLUE,
+                            |workspace, window, cx| {
+                                workspace.present(Form::ActionFilter, window, cx)
+                            },
+                        )
+                        .size(px(44.)),
+                    );
+                }
+                #[cfg(target_env = "sim")]
+                if self.touch_test {
+                    header = workspace_smoke::tap_filter(header);
+                }
+                list = list.track_scroll(&self.action_scroll);
+                let actions = self.action_rows(cx);
+                if actions.is_empty() {
+                    list = list.child(div().p_3().text_color(rgb(MUTED)).child("Aucune action"));
+                }
+                #[cfg(target_env = "sim")]
+                let actions_filtered = actions.len() == 2;
+                for (caption, action) in actions {
+                    if action == PanelAction::Heading {
                         list = list.child(
                             div()
                                 .px_3()
@@ -286,20 +374,25 @@ impl Workspace {
                     } else {
                         let command = row();
                         #[cfg(target_env = "sim")]
-                        let command = if self.touch_test && name == "SelectAll" {
+                        let command = if self.touch_test
+                            && matches!(self.form, Some(Form::ActionFilter))
+                            && actions_filtered
+                            && action == PanelAction::Editor("SelectAll")
+                        {
                             workspace_smoke::tap_command(command)
                         } else {
                             command
                         };
                         list = list.child(
                             command
-                                .id(("command", index))
+                                .id(caption)
                                 .px_3()
-                                .h(px(39.))
+                                .min_h(px(44.))
                                 .hover(|element| element.bg(rgb(SELECT)))
-                                .child(label(caption))
+                                .active(|element| element.bg(rgb(SELECT)))
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(caption))
                                 .on_click(cx.listener(move |workspace, _, window, cx| {
-                                    workspace.command(name, window, cx)
+                                    workspace.command(action, window, cx)
                                 })),
                         );
                     }
@@ -796,13 +889,48 @@ impl Workspace {
             })
     }
 
-    fn file_menu(
-        &self,
-        html: bool,
-        show_keys: bool,
-        max_height: gpui::Pixels,
-        cx: &Cx,
-    ) -> impl IntoElement {
+    fn html_active(&self) -> bool {
+        self.market.html.is_some()
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| html::matches(&tab.path))
+    }
+
+    fn file_commands(&self, show_keys: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+        let mut commands = Vec::new();
+        if self.html_active() {
+            commands.push(("complete", "code", "Compléter"));
+            commands.push(("check", "check", "Vérifier"));
+            if self
+                .market
+                .html
+                .as_ref()
+                .is_some_and(|support| support.formatter)
+            {
+                commands.push(("format", "text_wrap", "Formater"));
+            }
+        }
+        commands.push(("copy-as", "copy", "Enregistrer sous…"));
+        if !show_keys {
+            commands.push(("undo", "undo", "Annuler"));
+            commands.push(("redo", "forward_arrow", "Rétablir"));
+        }
+        commands
+    }
+
+    fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
+        self.file_menu_open = false;
+        match command {
+            "save" => self.save(window, cx),
+            "copy-as" => self.present(Form::Copy, window, cx),
+            "undo" | "redo" => self.edit(command, window, cx),
+            _ => self.html_command(command, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn file_menu(&self, show_keys: bool, max_height: gpui::Pixels, cx: &Cx) -> impl IntoElement {
         let mut menu = div()
             .id("document-options")
             .occlude()
@@ -837,25 +965,7 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        let mut commands = Vec::new();
-        if html {
-            commands.push(("complete", "code", "Compléter"));
-            commands.push(("check", "check", "Vérifier"));
-            if self
-                .market
-                .html
-                .as_ref()
-                .is_some_and(|support| support.formatter)
-            {
-                commands.push(("format", "text_wrap", "Formater"));
-            }
-        }
-        commands.push(("copy-as", "copy", "Enregistrer sous…"));
-        if !show_keys {
-            commands.push(("undo", "undo", "Annuler"));
-            commands.push(("redo", "forward_arrow", "Rétablir"));
-        }
-        for (command, glyph, caption) in commands {
+        for (command, glyph, caption) in self.file_commands(show_keys) {
             menu = menu.child(
                 row()
                     .id(command)
@@ -863,7 +973,7 @@ impl Workspace {
                     .gap_3()
                     .h(px(44.))
                     .rounded_md()
-                    .when(command == "copy-as" && html, |element| {
+                    .when(command == "copy-as" && self.html_active(), |element| {
                         element.border_t_1().border_color(rgb(SELECT))
                     })
                     .hover(|element| element.bg(rgb(SELECT)))
@@ -871,29 +981,28 @@ impl Workspace {
                     .child(icon(glyph, if command == "complete" { BLUE } else { TEXT }))
                     .child(caption)
                     .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.file_menu_open = false;
-                        match command {
-                            "copy-as" => workspace.present(Form::Copy, window, cx),
-                            "undo" | "redo" => workspace.edit(command, window, cx),
-                            _ => workspace.html_command(command, window, cx),
-                        }
-                        cx.notify();
+                        workspace.run_file_command(command, window, cx);
                     })),
             );
         }
         menu
     }
-    fn command(&mut self, name: &str, window: &mut Window, cx: &mut Cx) {
-        if matches!(self.form, Some(Form::Find)) {
+    pub(super) fn command(&mut self, action: PanelAction, window: &mut Window, cx: &mut Cx) {
+        if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
             self.suspend_find();
             self.dismiss(window, cx);
         }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let hidden = self.compact_panel;
+        let hidden = !self.wide_layout(window) && self.compact_panel;
         self.compact_panel = false;
         self.focus(window, cx);
+        let name = match action {
+            PanelAction::File(name) => return self.run_file_command(name, window, cx),
+            PanelAction::Editor(name) => name,
+            PanelAction::Heading => return,
+        };
         match editor_action(name, cx) {
             Ok(action) if hidden => self.pending_command = Some((tab.editor.clone(), action)),
             Ok(action) => window.dispatch_action(action, cx),
@@ -1201,11 +1310,6 @@ impl Render for Workspace {
         if let Some(commands) = EditorCommands::for_window(window) {
             commands.set_enabled(self.accepts_editor_commands(window, cx));
         }
-        let html_active = self.market.html.is_some()
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| html::matches(&tab.path));
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.
         if let Some((editor, action)) = self.pending_command.take()
@@ -1282,7 +1386,7 @@ impl Render for Workspace {
                 cx,
                 "cancel-form",
                 "",
-                if matches!(self.form, Some(Form::Find)) {
+                if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
                     "Fermer"
                 } else {
                     "Annuler"
@@ -1374,19 +1478,23 @@ impl Render for Workspace {
         if !rail && !top_nav && self.menu_open {
             surface = surface.child(self.navigation(None, show_panel, false, cx));
         }
-        if !closing && let Some(form) = &self.form {
+        let filtering = matches!(self.form, Some(Form::ActionFilter));
+        if !closing
+            && !filtering
+            && let Some(form) = &self.form
+        {
             surface = surface.child(self.form_view(form, cx));
         }
         if !self.notice.is_empty() && !inline_notice {
             surface = surface.child(self.notice_view(height, cx));
         }
-        if self.form.is_some() && !closing {
+        if self.form.is_some() && !closing && (!filtering || wide) {
             // Keep the search target and source panel visible without allowing
             // a background tap to change the destination of an open form.
             let browsing_actions = wide
                 && show_panel
                 && self.panel == Panel::Actions
-                && matches!(self.form, Some(Form::Find));
+                && matches!(self.form, Some(Form::Find | Form::ActionFilter));
             center = center.relative().child(
                 div()
                     .absolute()
@@ -1523,7 +1631,6 @@ impl Render for Workspace {
                         .right(safe.right + px(8.))
                         .top(safe.top + header_height + px(4.))
                         .child(self.file_menu(
-                            html_active,
                             show_keys,
                             (height - header_height - px(12.)).max(px(44.)),
                             cx,
@@ -1549,11 +1656,26 @@ fn keyboard_area(window: &Window) -> gpui::Pixels {
     px(view.keyboardLayoutGuide().layoutFrame().size.height as f32)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelAction {
+    Heading,
+    Editor(&'static str),
+    File(&'static str),
+}
+
+fn action_key(text: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    text.nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("Sélection", ""),
     ("Tout sélectionner", "SelectAll"),
     ("Sélectionner la ligne", "SelectLine"),
-    ("Occurrence suivante", "SelectNext"),
+    ("Ajouter l’occurrence suivante", "SelectNext"),
     ("Étendre la sélection", "SelectLargerSyntaxNode"),
     ("Réduire la sélection", "SelectSmallerSyntaxNode"),
     ("Édition", ""),

@@ -95,12 +95,18 @@ pub struct Remote {
 impl Remote {
     pub fn parse(address: &str) -> Result<Self> {
         const ENCODED_ADDRESS: &str = "Adresse encodée non prise en charge";
-        // URL parsing removes encoded dot segments before we see the path.
+        // URL parsing discards controls and collapses dot segments before
+        // SFTP can resolve an alias. Compare the path with the original input.
         ensure!(!address.contains('%'), ENCODED_ADDRESS);
-        let uri = url::Url::parse(&format!(
-            "ssh://{}",
-            address.trim().trim_start_matches("ssh://")
-        ))?;
+        ensure!(
+            !address
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace()),
+            "Adresse SSH sans espaces ni caractères de contrôle requise"
+        );
+        let address = address.strip_prefix("ssh://").unwrap_or(address);
+        let (authority, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+        let uri = url::Url::parse(&format!("ssh://{address}"))?;
         ensure!(
             uri.password().is_none() && uri.query().is_none() && uri.fragment().is_none(),
             "Adresse SSH sans mot de passe requise"
@@ -111,18 +117,20 @@ impl Remote {
             .trim_matches(['[', ']'])
             .to_owned();
         ensure!(
-            !uri.username().is_empty() && !host.is_empty(),
+            !uri.username().is_empty()
+                && !host.is_empty()
+                && !authority.ends_with(':')
+                && authority
+                    .split_once('@')
+                    .is_some_and(|(user, _)| user == uri.username()),
             "Format attendu : nom@serveur:22/dossier"
         );
-        let root = if uri.path().is_empty() {
-            "."
-        } else {
-            uri.path()
-        };
+        ensure!(!uri.as_str().contains('%'), ENCODED_ADDRESS);
         ensure!(
-            !root.contains('%') && !uri.username().contains('%'),
-            ENCODED_ADDRESS
+            uri.path() == path && !path.contains("//") && !path.contains('\\'),
+            "Chemin SSH non valide. Utilisez un chemin absolu sans . ni .."
         );
+        let root = if path.is_empty() { "." } else { path };
         Ok(Self {
             label: host.clone(),
             user: uri.username().to_owned(),
@@ -482,13 +490,37 @@ pub(crate) fn check_regressions() -> Result<()> {
         "bob@mac/projects/%2e/shared",
         "bob@mac/projects/Été 2026",
         "b%6fb@mac/projects",
+        "bob@mac/work/one\ttwo",
+        "bob@mac/work/current/../shared",
+        "ssh://bob@mac/../shared",
+        "bob@mac/work/./shared",
+        "bob@mac/work/.",
+        "bob@mac/work/..",
+        "bob@mac/work//shared",
+        "bob@mac/work\\shared",
+        "bob@mac/work ",
+        " bob@mac/work",
+        "bob@mac/work\u{a0}",
+        "bob@mac/work\u{85}",
+        "bob@mac/work\u{7f}",
+        "bob@mac/work\0",
+        "bo\tb@mac/work",
+        "bob@m\rac/work",
+        "bob@mac/work\n",
+        "bob:@mac/work",
+        "bob@mac:/work",
+        "ssh://ssh://bob@mac/work",
     ] {
         ensure!(
             Remote::parse(address).is_err(),
-            "Accepted encoded SSH address: {address}"
+            "Accepted invalid SSH address: {address:?}"
         );
     }
     ensure!(Remote::parse("ssh://bob@mac/projects/shared")?.root == "/projects/shared");
+    ensure!(Remote::parse("bob@mac")?.root == ".");
+    ensure!(Remote::parse("bob@mac/")?.root == "/");
+    let simple = Remote::parse("ssh://bob@[::1]:2222/work/.config/v1.2/")?;
+    ensure!(simple.host == "::1" && simple.port == 2222 && simple.root == "/work/.config/v1.2/");
     let manual = Remote::parse("test@build.example")?;
     let session = Remote::parse("test@build.example")?;
     ensure!(session.canonical_root.set("/resolved".into()).is_ok());

@@ -465,6 +465,23 @@ fn failed_profile_write(
 ) -> Result<()> {
     let remote = Remote::parse("test@example.invalid")?;
     workspace_settings::check_ordering()?;
+    workspace.settings.readable = true;
+    workspace.present(Form::Address, window, cx);
+    let count = workspace.settings.servers.len();
+    for address in [
+        "bob@mac/work/one\ttwo",
+        "bob@mac/work/current/../shared",
+        "bob@mac/work ",
+    ] {
+        workspace
+            .input
+            .update(cx, |input, cx| input.set_text(address, window, cx));
+        ensure!(workspace.apply(window, cx).is_err());
+        ensure!(!workspace.busy && workspace.settings.servers.len() == count);
+        ensure!(matches!(workspace.form, Some(Form::Address)));
+    }
+    workspace.dismiss(window, cx);
+    workspace.settings.readable = false;
     let mut settings = WorkspaceSettings::default();
     settings.readable = true;
     let add = |candidate: &mut Settings| {

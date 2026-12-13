@@ -567,7 +567,7 @@ impl Workspace {
             Form::Find => self.navigate_find(search::Direction::Next, window, cx)?,
             Form::Address => {
                 self.settings.require_readable()?;
-                let remote = Remote::parse(&text)?;
+                let remote = Remote::parse(&input)?;
                 if !Profiles::is_saved(&self.settings, &remote) {
                     return self.change_profile(
                         |settings| settings.servers.push(remote.clone()),

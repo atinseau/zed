@@ -34,6 +34,7 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedPreviousPlaceholder = 29,
     ZedSignatureHelp = 30,
     ZedCodeActions = 31,
+    ZedInlayHints = 32,
 };
 
 @class ZedEditorController;
@@ -141,7 +142,7 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
         action == @selector(zedNextDiagnostic:) ||
         action == @selector(zedPreviousDiagnostic:) ||
         action == @selector(zedCompletions:) || action == @selector(zedWordCompletions:) ||
-        action == @selector(zedCodeActions:) || action == @selector(zedSignatureHelp:) || action == @selector(zedRename:) ||
+        action == @selector(zedInlayHints:) || action == @selector(zedCodeActions:) || action == @selector(zedSignatureHelp:) || action == @selector(zedRename:) ||
         action == @selector(zedDefinition:) ||
         action == @selector(zedReferences:) ||
         action == @selector(zedTypeDefinition:) ||
@@ -181,6 +182,10 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (void)zedPreviousDiagnostic:(id)sender {
     if ([self zedCanEdit]) self.performCommand(ZedPreviousDiagnostic, self.editorHistory.editorID);
+}
+
+- (void)zedInlayHints:(id)sender {
+    if ([self zedCanEdit]) self.performCommand(ZedInlayHints, self.editorHistory.editorID);
 }
 
 - (void)zedCodeActions:(id)sender {
@@ -315,6 +320,7 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Diagnostic suivant", @selector(zedNextDiagnostic:), UIKeyInputF8, 0),
         editorCommand(@"Diagnostic précédent", @selector(zedPreviousDiagnostic:), UIKeyInputF8, UIKeyModifierShift),
         editorCommand(@"Compléter", @selector(zedCompletions:), @" ", UIKeyModifierControl),
+        editorCommand(@"Indices de type et de paramètre", @selector(zedInlayHints:), @":", UIKeyModifierControl),
         editorCommand(@"Corrections rapides", @selector(zedCodeActions:), @".", UIKeyModifierCommand),
         editorCommand(@"Signature de la fonction", @selector(zedSignatureHelp:), @"i", UIKeyModifierCommand),
         editorCommand(@"Compléter avec les mots du fichier", @selector(zedWordCompletions:), @" ", UIKeyModifierControl | UIKeyModifierShift),
@@ -410,7 +416,7 @@ void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t palett
 #if TARGET_OS_SIMULATOR
 bool zed_check_editor_commands(UIView *view, bool enabled) {
     ZedEditorController *controller = editorController(view);
-    if (controller.editorCommands.count != 25) return false;
+    if (controller.editorCommands.count != 26) return false;
     for (UIKeyCommand *command in controller.editorCommands) {
         if ([controller canPerformAction:command.action withSender:command] != enabled) return false;
         NSUInteger matches = 0;
@@ -448,6 +454,7 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
         case ZedSaveAs: action = @selector(zedSaveAs:); input = @"s"; flags |= UIKeyModifierShift; break;
         case ZedNextDiagnostic: action = @selector(zedNextDiagnostic:); input = UIKeyInputF8; flags = 0; break;
         case ZedPreviousDiagnostic: action = @selector(zedPreviousDiagnostic:); input = UIKeyInputF8; flags = UIKeyModifierShift; break;
+        case ZedInlayHints: action = @selector(zedInlayHints:); input = @":"; flags = UIKeyModifierControl; break;
         case ZedCodeActions: action = @selector(zedCodeActions:); input = @"."; break;
         case ZedSignatureHelp: action = @selector(zedSignatureHelp:); input = @"i"; break;
         case ZedCompletions: action = @selector(zedCompletions:); input = @" "; flags = UIKeyModifierControl; break;

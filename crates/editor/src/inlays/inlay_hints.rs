@@ -4,6 +4,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "ios")]
+#[path = "paired_hints.rs"]
+pub(crate) mod paired;
+
 use clock::Global;
 use collections::{HashMap, HashSet};
 use futures::{
@@ -361,6 +365,10 @@ pub enum InlayHintRefreshReason {
 
 impl Editor {
     pub fn supports_inlay_hints(&self, cx: &mut App) -> bool {
+        #[cfg(target_os = "ios")]
+        if self.paired_hints.is_some() {
+            return true;
+        }
         let Some(provider) = self.semantics_provider.as_ref() else {
             return false;
         };
@@ -389,9 +397,18 @@ impl Editor {
     pub fn toggle_inlay_hints(
         &mut self,
         _: &ToggleInlayHints,
-        _: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "ios")]
+        if self.paired_hints.is_some() {
+            let enabled = !self.inlay_hints_enabled();
+            if let Some(cache) = &mut self.inlay_hints {
+                cache.toggle(enabled);
+            }
+            self.refresh_paired_hints(true, _window, cx);
+            return;
+        }
         self.refresh_inlay_hints(
             InlayHintRefreshReason::Toggle(!self.inlay_hints_enabled()),
             cx,
@@ -652,6 +669,10 @@ impl Editor {
     }
 
     pub(crate) fn can_accept_inlay_hint(&self, cx: &App) -> bool {
+        #[cfg(target_os = "ios")]
+        if self.paired_hints.is_some() {
+            return self.lsp_data_enabled() && !self.read_only(cx) && self.inlay_hints_enabled();
+        }
         self.lsp_data_enabled()
             && !self.read_only(cx)
             && self.project().is_some()
@@ -683,6 +704,10 @@ impl Editor {
         hint_id: InlayId,
         cx: &App,
     ) -> bool {
+        #[cfg(target_os = "ios")]
+        if let Some(paired) = &self.paired_hints {
+            return paired.hints.contains_key(&hint_id);
+        }
         self.project().is_some_and(|project| {
             project
                 .read(cx)
@@ -707,6 +732,10 @@ impl Editor {
         inlay_hints.pending_refresh_acceptance = None;
         if !self.lsp_data_enabled() || self.read_only(cx) {
             return false;
+        }
+        #[cfg(target_os = "ios")]
+        if self.paired_hints.is_some() {
+            return self.apply_paired_hints(targets, window, cx);
         }
         let Some(lsp_store) = self.project().map(|project| project.read(cx).lsp_store()) else {
             return false;

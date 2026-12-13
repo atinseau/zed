@@ -1649,6 +1649,11 @@ impl Workspace {
             self.record_location(cx);
             self.alternate = self.tabs.get(self.active).map(|t| t.editor.entity_id());
             self.select_pane_tab(index, window, cx);
+            if self.tabs[index].editor.read(cx).inlay_hints_enabled() {
+                self.tabs[index]
+                    .editor
+                    .update(cx, |e, cx| e.refresh_paired_hints(false, window, cx));
+            }
             self.invalidate_html();
         }
         self.menu_open = false;
@@ -1828,7 +1833,7 @@ impl Workspace {
             }
             editor
         });
-        let mut menu_visible = (false, false, 0);
+        let mut menu_visible = (false, false, 0, false, false);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
                 editor.read(cx).context_menu_visible(),
@@ -1837,6 +1842,8 @@ impl Workspace {
                     .read(cx)
                     .signature_help_popover()
                     .map_or(0, |p| p.signatures.len()),
+                editor.read(cx).inlay_hints_enabled(),
+                editor.read(cx).has_editable_paired_hint(),
             );
             if visible != menu_visible {
                 menu_visible = visible;
@@ -1888,6 +1895,19 @@ impl Workspace {
                 let is_html = active.is_some_and(|tab| html::matches(&tab.path));
                 if let Some(server) = family {
                     diagnostics::invalidate(this, server, cx);
+                    for (i, doc) in this.tabs.iter().enumerate() {
+                        if semantic::server_name(&doc.path) == Some(server)
+                            && doc.editor.read(cx).inlay_hints_enabled()
+                        {
+                            doc.editor.update(cx, |e, cx| {
+                                if i == this.active {
+                                    e.refresh_paired_hints(false, window, cx)
+                                } else {
+                                    e.invalidate_paired_hints(cx)
+                                }
+                            });
+                        }
+                    }
                 }
                 if active.is_some() {
                     this.refresh_find(window, cx);
@@ -2458,6 +2478,9 @@ async fn install_editor_commands(
                             Command::WordCompletions => {
                                 workspace.show_completions(true, window, cx)
                             }
+                            Command::InlayHints => {
+                                workspace.navigate_symbol(Method::InlayHint, window, cx)
+                            }
                             Command::CodeActions => {
                                 workspace.navigate_symbol(Method::CodeAction, window, cx)
                             }
@@ -2896,6 +2919,11 @@ pub fn run() -> Result<()> {
                         "shift-f12",
                         editor::actions::GoToImplementation::default(),
                         None,
+                    ),
+                    KeyBinding::new(
+                        "ctrl-:",
+                        editor::actions::ToggleInlayHints,
+                        Some("Editor && mode == full"),
                     ),
                     KeyBinding::new(
                         "cmd-.",

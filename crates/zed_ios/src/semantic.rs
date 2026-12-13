@@ -22,13 +22,15 @@ pub(super) enum Method {
     Completion,
     SignatureHelp,
     CodeAction,
+    InlayHint,
 }
 
 impl Method {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Completion,
         Self::SignatureHelp,
         Self::CodeAction,
+        Self::InlayHint,
         Self::Diagnostics,
         Self::Definition,
         Self::References,
@@ -48,6 +50,7 @@ impl Method {
             Self::Completion => "editor::ShowCompletions",
             Self::SignatureHelp => "editor::ShowSignatureHelp",
             Self::CodeAction => "editor::ToggleCodeActions",
+            Self::InlayHint => "editor::ToggleInlayHints",
             Self::Rename => "editor::Rename",
         }
     }
@@ -62,6 +65,7 @@ impl Method {
             Self::Completion => "Compléter le code",
             Self::SignatureHelp => "Signature de la fonction",
             Self::CodeAction => "Corrections rapides",
+            Self::InlayHint => "Indices de type et de paramètre",
             Self::Rename => "Renommer le symbole…",
         }
     }
@@ -76,6 +80,7 @@ impl Method {
             Self::Completion => "⌃Espace",
             Self::SignatureHelp => "⌘I",
             Self::CodeAction => "⌘.",
+            Self::InlayHint => "⌃:",
             Self::Rename => "F2",
         }
     }
@@ -118,6 +123,8 @@ pub(crate) struct Report {
     signature_help: Option<lsp::SignatureHelp>,
     #[serde(default)]
     fixes: Vec<completion::Fix>,
+    #[serde(default)]
+    hints: Vec<lsp::InlayHint>,
 }
 
 pub(super) struct Lookup {
@@ -244,6 +251,13 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        if method == Method::InlayHint {
+            self.focus(window, cx);
+            tab.editor.update(cx, |editor, cx| {
+                editor.toggle_inlay_hints(&editor::actions::ToggleInlayHints, window, cx)
+            });
+            return;
+        }
         if method == Method::CodeAction {
             self.focus(window, cx);
             tab.editor.update(cx, |editor, cx| {

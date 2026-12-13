@@ -21,6 +21,8 @@ pub(super) struct Suggestion {
 
 #[path = "fixes.rs"]
 mod fixes;
+#[path = "hints.rs"]
+mod hints;
 pub(super) use fixes::Fix;
 
 struct Provider {
@@ -51,6 +53,7 @@ pub(in crate::ios) fn attach(
     if paired {
         editor.set_signature_help_provider(provider.clone());
         editor.set_on_demand_code_actions(provider.clone());
+        editor.set_paired_hint_provider(provider.clone());
     }
     editor.set_completion_provider(Some(provider));
 }
@@ -344,12 +347,11 @@ impl Pending {
         } = self;
         let permit = queue.lock_owned().await;
         let current = |w: &Workspace, window: &mut Window, cx: &mut App| {
-            !w.busy
-                && w.accepts_editor_commands(window, cx)
+            (method == Method::InlayHint || (!w.busy && w.accepts_editor_commands(window, cx)))
                 && w.tabs.get(w.active).is_some_and(|tab| {
                     tab.buffer == buffer
                         && tab.buffer.read(cx).text_snapshot().version() == snapshot.version()
-                        && cursor(tab, cx) == offset
+                        && (method == Method::InlayHint || cursor(tab, cx) == offset)
                         && tab
                             .editor
                             .update(cx, |e, cx| e.marked_text_range(window, cx))

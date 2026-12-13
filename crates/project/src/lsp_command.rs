@@ -4068,6 +4068,41 @@ impl LspCommand for OnTypeFormatting {
     }
 }
 
+#[cfg(target_os = "ios")]
+impl InlayHint {
+    /// Convert a resolved response from the paired server using desktop anchors
+    /// and label padding. A stale position must not be clipped into a valid edit.
+    pub fn from_paired_lsp(
+        hint: lsp::InlayHint,
+        snapshot: &BufferSnapshot,
+        server: LanguageServerId,
+    ) -> Result<Self> {
+        let valid = |point| {
+            let point = point_from_lsp(point);
+            snapshot.clip_point_utf16(point, Bias::Left) == point.0
+        };
+        anyhow::ensure!(valid(hint.position), "Invalid inlay hint position");
+        for edit in hint.text_edits.iter().flatten() {
+            anyhow::ensure!(
+                valid(edit.range.start)
+                    && valid(edit.range.end)
+                    && edit.new_text.len() <= 8192
+                    && !edit.new_text.contains(['\0', '\r']),
+                "Invalid inlay edit"
+            );
+        }
+        let (position, bias) = InlayHints::hint_position_and_bias(&hint, snapshot);
+        InlayHints::lsp_to_project_hint(
+            hint,
+            snapshot.anchor_at(position, bias),
+            snapshot,
+            server,
+            ResolveState::Resolved,
+            false,
+        )
+    }
+}
+
 impl InlayHints {
     fn project_hint_kind(kind: Option<lsp::InlayHintKind>) -> Option<InlayHintKind> {
         kind.and_then(|kind| match kind {

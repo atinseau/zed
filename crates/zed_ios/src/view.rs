@@ -1760,6 +1760,15 @@ impl Workspace {
         }
         if let Some(server) = self.navigation_server() {
             if let Some(tab) = self.tabs.get(self.active) {
+                if tab.editor.read(cx).has_editable_paired_hint()
+                    && !tab.editor.read(cx).read_only(cx)
+                {
+                    commands.push((
+                        "editor::AcceptInlayHint",
+                        "check",
+                        "Accepter les indices sélectionnés",
+                    ));
+                }
                 let on = tab.editor.read(cx).auto_signature_help_enabled(cx);
                 commands.push((
                     "editor::ToggleAutoSignatureHelp",
@@ -1787,7 +1796,11 @@ impl Workspace {
                 }
                 commands.push((
                     method.command(),
-                    if method == Method::References {
+                    if method == Method::InlayHint
+                        && self.tabs[self.active].editor.read(cx).inlay_hints_enabled()
+                    {
+                        "check"
+                    } else if method == Method::References {
                         "magnifying_glass"
                     } else {
                         "code"
@@ -1952,6 +1965,7 @@ impl Workspace {
             return;
         }
         match command {
+            "editor::AcceptInlayHint" => self.accept_hint(window, cx),
             "editor::ToggleAutoSignatureHelp" => self.toggle_signatures(window, cx),
             "svg-view" => self.open_embedded(true, preview::Mode::Single, window, cx),
             "svg-side" => self.open_embedded(true, preview::Mode::Side, window, cx),

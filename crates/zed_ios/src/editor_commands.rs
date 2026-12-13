@@ -39,6 +39,7 @@ pub(super) enum Command {
     PreviousPlaceholder = 29,
     SignatureHelp = 30,
     CodeActions = 31,
+    InlayHints = 32,
 }
 
 unsafe extern "C" {
@@ -198,6 +199,7 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         29 => perform(Command::PreviousPlaceholder, editor_id),
         30 => perform(Command::SignatureHelp, editor_id),
         31 => perform(Command::CodeActions, editor_id),
+        32 => perform(Command::InlayHints, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -215,7 +217,7 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 255,
+        25, 26, 27, 28, 29, 30, 31, 32, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -253,6 +255,7 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::PreviousPlaceholder, u64::MAX - 29),
             (Command::SignatureHelp, u64::MAX - 30),
             (Command::CodeActions, u64::MAX - 31),
+            (Command::InlayHints, u64::MAX - 32),
         ]
     );
 }

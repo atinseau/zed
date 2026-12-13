@@ -123,6 +123,8 @@ use git::{DiffReviewDragState, DiffReviewOverlay, InlineBlamePopover};
 pub(crate) use git::{DisplayDiffHunk, PhantomDiffReviewIndicator};
 pub use hover_popover::hover_markdown_style;
 pub use inlays::Inlay;
+#[cfg(target_os = "ios")]
+pub use inlays::inlay_hints::paired::PairedHintProvider;
 pub use inline_input::InlineInputState;
 pub(crate) use inline_input::{InlineInputHistoryDirection, InlineInputPreview};
 pub use items::MAX_TAB_TITLE_LEN;
@@ -596,6 +598,26 @@ pub fn make_inlay_hints_style(cx: &App) -> HighlightStyle {
 
     if style.color.is_none() {
         style.color = Some(cx.theme().status().hint);
+    }
+
+    #[cfg(target_os = "ios")]
+    if let Some(color) = style.color {
+        // Keep the theme's hue while lifting faint hints on a small display.
+        let canvas = cx.theme().colors().editor_background;
+        let background = if show_background {
+            canvas.blend(
+                style
+                    .background_color
+                    .unwrap_or(cx.theme().status().hint_background),
+            )
+        } else {
+            canvas
+        };
+        style.color = Some(ui::utils::ensure_minimum_contrast(
+            background.blend(color),
+            background,
+            45.,
+        ));
     }
 
     if !show_background {
@@ -1197,6 +1219,8 @@ pub struct Editor {
     post_scroll_update: Task<()>,
     use_document_folding_ranges: bool,
     inlay_hints: Option<LspInlayHintData>,
+    #[cfg(target_os = "ios")]
+    paired_hints: Option<inlays::inlay_hints::paired::PairedHints>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
     pub lookup_key: Option<Box<dyn Any + Send + Sync>>,
@@ -2565,6 +2589,8 @@ impl Editor {
             code_lens: None,
             use_document_folding_ranges: false,
             inlay_hints: None,
+            #[cfg(target_os = "ios")]
+            paired_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
             linked_edit_ranges: Default::default(),

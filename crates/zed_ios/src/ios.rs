@@ -44,6 +44,8 @@ mod branch_switch;
 mod clone_project;
 #[path = "editor_commands.rs"]
 mod editor_commands;
+#[path = "modal.rs"]
+pub(crate) mod modal;
 use editor_commands::{Command, EditorCommands};
 #[path = "entry_rename.rs"]
 mod entry_rename;
@@ -438,6 +440,7 @@ impl Workspace {
             notice = format!("Réglages : {error}");
             WorkspaceSettings::default()
         });
+        modal::configure(settings.editing_mode, cx);
         let input = cx.new(|cx| Editor::single_line(window, cx));
         let previous_drafts = recovery::previous().unwrap_or_else(|error| {
             notice = format!("{notice} Reprise · {error}");
@@ -1834,7 +1837,7 @@ impl Workspace {
             }
             editor
         });
-        let mut menu_visible = (false, false, 0, false, false);
+        let mut menu_visible = (false, false, 0, false, false, None);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
                 editor.read(cx).context_menu_visible(),
@@ -1845,6 +1848,7 @@ impl Workspace {
                     .map_or(0, |p| p.signatures.len()),
                 editor.read(cx).inlay_hints_enabled(),
                 editor.read(cx).has_editable_paired_hint(),
+                vim::ios_mode(editor.read(cx), cx),
             );
             if visible != menu_visible {
                 menu_visible = visible;
@@ -2551,6 +2555,546 @@ async fn install_editor_commands(
     handle.update(cx, |_, _, cx| cx.notify())
 }
 
+fn bind_editor_keys(modal: bool, cx: &mut App) {
+    cx.clear_key_bindings();
+    match settings::KeymapFile::load_asset_allow_partial_failure(settings::DEFAULT_KEYMAP_PATH, cx)
+    {
+        Ok(bindings) => cx.bind_keys(bindings),
+        Err(error) => eprintln!("Keymap failed: {error:#}"),
+    }
+    cx.bind_keys([
+        KeyBinding::new("cmd-=", image_viewer::ZoomIn, Some("ImageViewer")),
+        KeyBinding::new("cmd-+", image_viewer::ZoomIn, Some("ImageViewer")),
+        KeyBinding::new("cmd--", image_viewer::ZoomOut, Some("ImageViewer")),
+        KeyBinding::new("cmd-0", image_viewer::ResetZoom, Some("ImageViewer")),
+        KeyBinding::new("cmd-1", image_viewer::ZoomToActualSize, Some("ImageViewer")),
+        KeyBinding::new("cmd-shift-0", image_viewer::FitToView, Some("ImageViewer")),
+        KeyBinding::new(
+            "cmd-w",
+            workspace::pane::CloseActiveItem::default(),
+            Some("ImageViewer"),
+        ),
+        KeyBinding::new(
+            "escape",
+            workspace::pane::CloseActiveItem::default(),
+            Some("ImageViewer"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-v",
+            markdown_preview::OpenPreview,
+            Some("DuoMarkdown > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k v",
+            markdown_preview::OpenPreviewToTheSide,
+            Some("DuoMarkdown > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-v",
+            markdown_preview::CloseAndReturnToEditor,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "escape",
+            markdown_preview::CloseAndReturnToEditor,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new("up", markdown_preview::ScrollUp, Some("MarkdownPreview")),
+        KeyBinding::new(
+            "down",
+            markdown_preview::ScrollDown,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "pageup",
+            markdown_preview::ScrollPageUp,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "pagedown",
+            markdown_preview::ScrollPageDown,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "cmd-up",
+            markdown_preview::ScrollToTop,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "cmd-down",
+            markdown_preview::ScrollToBottom,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "alt-up",
+            markdown_preview::ScrollUpByItem,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            "alt-down",
+            markdown_preview::ScrollDownByItem,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new("cmd-f", zed_actions::buffer_search::Deploy::find(), None),
+        KeyBinding::new(
+            "cmd-e",
+            zed_actions::buffer_search::UseSelectionForFind,
+            Some("Editor"),
+        ),
+        KeyBinding::new("cmd-g", search::SelectNextMatch, Some("Editor")),
+        KeyBinding::new("cmd-shift-g", search::SelectPreviousMatch, Some("Editor")),
+        KeyBinding::new(
+            "cmd-alt-f",
+            zed_actions::buffer_search::DeployReplace,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-l",
+            zed_actions::buffer_search::Deploy {
+                selection_search_enabled: true,
+                ..zed_actions::buffer_search::Deploy::find()
+            },
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-g",
+            search::SelectNextMatch,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-g",
+            search::SelectPreviousMatch,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-c",
+            search::ToggleCaseSensitive,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-x",
+            search::ToggleRegex,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-w",
+            search::ToggleWholeWord,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-l",
+            search::ToggleSelection,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-f",
+            search::ToggleReplace,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "alt-enter",
+            search::SelectAllMatches,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "shift-enter",
+            search::SelectPreviousMatch,
+            Some("BufferSearchBar > Editor"),
+        ),
+        KeyBinding::new(
+            "enter",
+            search::SelectNextMatch,
+            Some("BufferSearchBar && !in_replace > Editor"),
+        ),
+        KeyBinding::new(
+            "up",
+            search::PreviousHistoryQuery,
+            Some("BufferSearchBar && !in_replace > Editor"),
+        ),
+        KeyBinding::new(
+            "down",
+            search::NextHistoryQuery,
+            Some("BufferSearchBar && !in_replace > Editor"),
+        ),
+        KeyBinding::new(
+            "enter",
+            search::ReplaceNext,
+            Some("BufferSearchBar && in_replace > Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-enter",
+            search::ReplaceAll,
+            Some("BufferSearchBar && in_replace > Editor"),
+        ),
+        KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
+        KeyBinding::new(
+            "cmd-alt-z",
+            agent_access::RejectOnce,
+            Some("AgentRequest || AgentPreview"),
+        ),
+        KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
+        KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+        KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),
+        KeyBinding::new("cmd-shift-y", git::UnstageFile, Some("Editor")),
+        KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
+        KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),
+        KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
+        KeyBinding::new(
+            "cmd-\\",
+            workspace::pane::SplitRight::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new("shift-escape", workspace::ToggleZoom, Some("Editor")),
+        KeyBinding::new("cmd-1", workspace::ActivatePane(0), Some("Editor")),
+        KeyBinding::new("cmd-2", workspace::ActivatePane(1), Some("Editor")),
+        KeyBinding::new(
+            "cmd-k right",
+            workspace::pane::SplitRight::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-right",
+            workspace::pane::SplitRight::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k cmd-right",
+            workspace::ActivatePaneRight,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k shift-right",
+            workspace::SwapPaneRight,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k left",
+            workspace::pane::SplitLeft::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-left",
+            workspace::pane::SplitLeft::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k cmd-left",
+            workspace::ActivatePaneLeft,
+            Some("Editor"),
+        ),
+        KeyBinding::new("cmd-k shift-left", workspace::SwapPaneLeft, Some("Editor")),
+        KeyBinding::new(
+            "cmd-k down",
+            workspace::pane::SplitDown::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-down",
+            workspace::pane::SplitDown::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k cmd-down",
+            workspace::ActivatePaneDown,
+            Some("Editor"),
+        ),
+        KeyBinding::new("cmd-k shift-down", workspace::SwapPaneDown, Some("Editor")),
+        KeyBinding::new(
+            "cmd-k up",
+            workspace::pane::SplitUp::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-up",
+            workspace::pane::SplitUp::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new("cmd-k cmd-up", workspace::ActivatePaneUp, Some("Editor")),
+        KeyBinding::new("cmd-k shift-up", workspace::SwapPaneUp, Some("Editor")),
+        KeyBinding::new(
+            "cmd-k shift-enter",
+            workspace::pane::TogglePinTab,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-t",
+            workspace::pane::ReopenClosedItem,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-w",
+            workspace::pane::CloseActiveItem::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-tab",
+            workspace::pane::ActivateNextItem::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-tab",
+            workspace::pane::ActivatePreviousItem::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "alt-cmd-left",
+            workspace::pane::ActivatePreviousItem::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "alt-cmd-right",
+            workspace::pane::ActivateNextItem::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-pageup",
+            workspace::pane::SwapItemLeft,
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-pagedown",
+            workspace::pane::SwapItemRight,
+            Some("Editor"),
+        ),
+        KeyBinding::new("ctrl-0", workspace::pane::ActivateLastItem, Some("Editor")),
+        KeyBinding::new("ctrl-1", workspace::pane::ActivateItem(0), Some("Editor")),
+        KeyBinding::new("ctrl-2", workspace::pane::ActivateItem(1), Some("Editor")),
+        KeyBinding::new("ctrl-3", workspace::pane::ActivateItem(2), Some("Editor")),
+        KeyBinding::new("ctrl-4", workspace::pane::ActivateItem(3), Some("Editor")),
+        KeyBinding::new("ctrl-5", workspace::pane::ActivateItem(4), Some("Editor")),
+        KeyBinding::new("ctrl-6", workspace::pane::ActivateItem(5), Some("Editor")),
+        KeyBinding::new("ctrl-7", workspace::pane::ActivateItem(6), Some("Editor")),
+        KeyBinding::new("ctrl-8", workspace::pane::ActivateItem(7), Some("Editor")),
+        KeyBinding::new("ctrl-9", workspace::pane::ActivateItem(8), Some("Editor")),
+        KeyBinding::new(
+            "cmd-k w",
+            workspace::pane::CloseAllItems::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k u",
+            workspace::pane::CloseCleanItems::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k e",
+            workspace::pane::CloseItemsToTheLeft::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-k t",
+            workspace::pane::CloseItemsToTheRight::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "alt-cmd-t",
+            workspace::pane::CloseOtherItems::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-e",
+            workspace::pane::RevealInProjectPanel::default(),
+            Some("Editor"),
+        ),
+        KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
+        KeyBinding::new("ctrl--", workspace::GoBack, None),
+        KeyBinding::new("ctrl-_", workspace::GoForward, None),
+        KeyBinding::new("cmd-shift-f", workspace::DeploySearch::default(), None),
+        KeyBinding::new(
+            "cmd-shift-h",
+            workspace::DeploySearch {
+                replace_enabled: true,
+                ..Default::default()
+            },
+            None,
+        ),
+        KeyBinding::new("cmd-p", finder::ToggleFileFinder::default(), None),
+        KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
+        KeyBinding::new("cmd-n", NewFile, None),
+        KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
+        KeyBinding::new("f2", editor::actions::Rename, None),
+        KeyBinding::new("f12", editor::actions::GoToDefinition::default(), None),
+        KeyBinding::new(
+            "alt-shift-f12",
+            editor::actions::FindAllReferences::default(),
+            None,
+        ),
+        KeyBinding::new(
+            "cmd-f12",
+            editor::actions::GoToTypeDefinition::default(),
+            None,
+        ),
+        KeyBinding::new(
+            "shift-f12",
+            editor::actions::GoToImplementation::default(),
+            None,
+        ),
+        KeyBinding::new(
+            "cmd-shift-i",
+            editor::actions::Format,
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "ctrl-:",
+            editor::actions::ToggleInlayHints,
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "cmd-.",
+            editor::actions::ToggleCodeActions::default(),
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "up",
+            editor::actions::ContextMenuPrevious,
+            Some("Editor && showing_code_actions"),
+        ),
+        KeyBinding::new(
+            "down",
+            editor::actions::ContextMenuNext,
+            Some("Editor && showing_code_actions"),
+        ),
+        KeyBinding::new(
+            "enter",
+            editor::actions::ConfirmCodeAction::default(),
+            Some("Editor && showing_code_actions"),
+        ),
+        KeyBinding::new(
+            "escape",
+            editor::actions::Cancel,
+            Some("Editor && showing_code_actions"),
+        ),
+        KeyBinding::new("cmd-i", editor::actions::ShowSignatureHelp, Some("Editor")),
+        KeyBinding::new(
+            "escape",
+            editor::actions::Cancel,
+            Some("Editor && signature_help_visible && !menu"),
+        ),
+        KeyBinding::new(
+            "down",
+            editor::actions::SignatureHelpNext,
+            Some("Editor && showing_signature_help && !menu"),
+        ),
+        KeyBinding::new(
+            "up",
+            editor::actions::SignatureHelpPrevious,
+            Some("Editor && showing_signature_help && !menu"),
+        ),
+        KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
+        KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
+        KeyBinding::new("alt-cmd-o", zed_actions::OpenRecent::default(), None),
+        KeyBinding::new("ctrl-r", zed_actions::OpenRecent::default(), None),
+        KeyBinding::new(
+            "cmd-k",
+            recents::ToggleActionsMenu,
+            Some("RecentProjects || (RecentProjects > Editor)"),
+        ),
+        KeyBinding::new(
+            "shift-backspace",
+            recents::RemoveSelected,
+            Some("RecentProjects || (RecentProjects > Editor)"),
+        ),
+        KeyBinding::new(
+            "left",
+            entry_rename::CollapseSelectedEntry,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new(
+            "right",
+            entry_rename::ExpandSelectedEntry,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new("cmd-up", entry_rename::SelectParent, Some("ProjectPanel")),
+        KeyBinding::new(
+            "alt-down",
+            entry_rename::SelectNextDirectory,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new(
+            "alt-up",
+            entry_rename::SelectPrevDirectory,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new(
+            "cmd-d",
+            editor::actions::SelectNext {
+                replace_newest: false,
+            },
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "cmd-k cmd-d",
+            editor::actions::SelectNext {
+                replace_newest: true,
+            },
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "cmd-k p",
+            zed_actions::workspace::CopyPath,
+            Some("Editor && mode == full"),
+        ),
+        KeyBinding::new(
+            "cmd-alt-shift-f",
+            entry_rename::NewSearchInDirectory,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new("cmd-d", entry_rename::Duplicate, Some("ProjectPanel")),
+        KeyBinding::new(
+            "cmd-alt-c",
+            zed_actions::workspace::CopyPath,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new(
+            "alt-cmd-shift-c",
+            zed_actions::workspace::CopyRelativePath,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new("backspace", entry_rename::Trash, Some("ProjectPanel")),
+        KeyBinding::new("delete", entry_rename::Trash, Some("ProjectPanel")),
+        KeyBinding::new("cmd-c", entry_rename::Copy, Some("ProjectPanel")),
+        KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
+        KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),
+        KeyBinding::new("cmd-backspace", entry_rename::Trash, Some("ProjectPanel")),
+        KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),
+        KeyBinding::new("cmd-shift-z", entry_rename::Redo, Some("ProjectPanel")),
+        KeyBinding::new("f2", entry_rename::Rename, Some("ProjectPanel")),
+        KeyBinding::new("enter", entry_rename::Rename, Some("ProjectPanel")),
+        KeyBinding::new(
+            "shift-f10",
+            entry_rename::OpenContextMenu,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new("cmd-n", entry_rename::NewFile, Some("ProjectPanel")),
+        KeyBinding::new(
+            "alt-cmd-n",
+            entry_rename::NewDirectory,
+            Some("ProjectPanel"),
+        ),
+        KeyBinding::new("space", entry_rename::Open, Some("ProjectPanel")),
+        KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
+        KeyBinding::new(
+            "ctrl-cmd-shift-o",
+            zed_actions::OpenRemote {
+                from_existing_connection: true,
+                ..Default::default()
+            },
+            None,
+        ),
+        KeyBinding::new("cmd-shift-r", ShowServers, None),
+        KeyBinding::new("cmd-shift-p", ShowActions, None),
+    ]);
+    view::preview::embedded::bind(cx);
+
+    if modal {
+        match settings::KeymapFile::load_asset_allow_partial_failure(settings::VIM_KEYMAP_PATH, cx)
+        {
+            Ok(bindings) => cx.bind_keys(bindings),
+            Err(error) => eprintln!("Vim keymap: {error:#}"),
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     gpui_platform::application()
         .with_assets(Assets)
@@ -2572,537 +3116,8 @@ pub fn run() -> Result<()> {
             }
             theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
             editor::init(cx);
-            match settings::KeymapFile::load_asset_allow_partial_failure(
-                settings::DEFAULT_KEYMAP_PATH,
-                cx,
-            ) {
-                Ok(bindings) => cx.bind_keys(bindings),
-                Err(error) => eprintln!("Keymap failed: {error:#}"),
-            }
+            vim::init(cx);
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
-                cx.bind_keys([
-                    KeyBinding::new("cmd-=", image_viewer::ZoomIn, Some("ImageViewer")),
-                    KeyBinding::new("cmd-+", image_viewer::ZoomIn, Some("ImageViewer")),
-                    KeyBinding::new("cmd--", image_viewer::ZoomOut, Some("ImageViewer")),
-                    KeyBinding::new("cmd-0", image_viewer::ResetZoom, Some("ImageViewer")),
-                    KeyBinding::new("cmd-1", image_viewer::ZoomToActualSize, Some("ImageViewer")),
-                    KeyBinding::new("cmd-shift-0", image_viewer::FitToView, Some("ImageViewer")),
-                    KeyBinding::new(
-                        "cmd-w",
-                        workspace::pane::CloseActiveItem::default(),
-                        Some("ImageViewer"),
-                    ),
-                    KeyBinding::new(
-                        "escape",
-                        workspace::pane::CloseActiveItem::default(),
-                        Some("ImageViewer"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-v",
-                        markdown_preview::OpenPreview,
-                        Some("DuoMarkdown > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k v",
-                        markdown_preview::OpenPreviewToTheSide,
-                        Some("DuoMarkdown > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-v",
-                        markdown_preview::CloseAndReturnToEditor,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "escape",
-                        markdown_preview::CloseAndReturnToEditor,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new("up", markdown_preview::ScrollUp, Some("MarkdownPreview")),
-                    KeyBinding::new(
-                        "down",
-                        markdown_preview::ScrollDown,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "pageup",
-                        markdown_preview::ScrollPageUp,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "pagedown",
-                        markdown_preview::ScrollPageDown,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-up",
-                        markdown_preview::ScrollToTop,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-down",
-                        markdown_preview::ScrollToBottom,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "alt-up",
-                        markdown_preview::ScrollUpByItem,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new(
-                        "alt-down",
-                        markdown_preview::ScrollDownByItem,
-                        Some("MarkdownPreview"),
-                    ),
-                    KeyBinding::new("cmd-f", zed_actions::buffer_search::Deploy::find(), None),
-                    KeyBinding::new(
-                        "cmd-e",
-                        zed_actions::buffer_search::UseSelectionForFind,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("cmd-g", search::SelectNextMatch, Some("Editor")),
-                    KeyBinding::new("cmd-shift-g", search::SelectPreviousMatch, Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-alt-f",
-                        zed_actions::buffer_search::DeployReplace,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-l",
-                        zed_actions::buffer_search::Deploy {
-                            selection_search_enabled: true,
-                            ..zed_actions::buffer_search::Deploy::find()
-                        },
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-g",
-                        search::SelectNextMatch,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-g",
-                        search::SelectPreviousMatch,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-c",
-                        search::ToggleCaseSensitive,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-x",
-                        search::ToggleRegex,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-w",
-                        search::ToggleWholeWord,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-l",
-                        search::ToggleSelection,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-f",
-                        search::ToggleReplace,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "alt-enter",
-                        search::SelectAllMatches,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "shift-enter",
-                        search::SelectPreviousMatch,
-                        Some("BufferSearchBar > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "enter",
-                        search::SelectNextMatch,
-                        Some("BufferSearchBar && !in_replace > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "up",
-                        search::PreviousHistoryQuery,
-                        Some("BufferSearchBar && !in_replace > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "down",
-                        search::NextHistoryQuery,
-                        Some("BufferSearchBar && !in_replace > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "enter",
-                        search::ReplaceNext,
-                        Some("BufferSearchBar && in_replace > Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-enter",
-                        search::ReplaceAll,
-                        Some("BufferSearchBar && in_replace > Editor"),
-                    ),
-                    KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
-                    KeyBinding::new(
-                        "cmd-alt-z",
-                        agent_access::RejectOnce,
-                        Some("AgentRequest || AgentPreview"),
-                    ),
-                    KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
-                    KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
-                    KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),
-                    KeyBinding::new("cmd-shift-y", git::UnstageFile, Some("Editor")),
-                    KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
-                    KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),
-                    KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
-                    KeyBinding::new(
-                        "cmd-\\",
-                        workspace::pane::SplitRight::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("shift-escape", workspace::ToggleZoom, Some("Editor")),
-                    KeyBinding::new("cmd-1", workspace::ActivatePane(0), Some("Editor")),
-                    KeyBinding::new("cmd-2", workspace::ActivatePane(1), Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-k right",
-                        workspace::pane::SplitRight::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-alt-right",
-                        workspace::pane::SplitRight::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k cmd-right",
-                        workspace::ActivatePaneRight,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k shift-right",
-                        workspace::SwapPaneRight,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k left",
-                        workspace::pane::SplitLeft::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-alt-left",
-                        workspace::pane::SplitLeft::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k cmd-left",
-                        workspace::ActivatePaneLeft,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("cmd-k shift-left", workspace::SwapPaneLeft, Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-k down",
-                        workspace::pane::SplitDown::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-alt-down",
-                        workspace::pane::SplitDown::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k cmd-down",
-                        workspace::ActivatePaneDown,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("cmd-k shift-down", workspace::SwapPaneDown, Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-k up",
-                        workspace::pane::SplitUp::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-alt-up",
-                        workspace::pane::SplitUp::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("cmd-k cmd-up", workspace::ActivatePaneUp, Some("Editor")),
-                    KeyBinding::new("cmd-k shift-up", workspace::SwapPaneUp, Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-k shift-enter",
-                        workspace::pane::TogglePinTab,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-t",
-                        workspace::pane::ReopenClosedItem,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-w",
-                        workspace::pane::CloseActiveItem::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-tab",
-                        workspace::pane::ActivateNextItem::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-shift-tab",
-                        workspace::pane::ActivatePreviousItem::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "alt-cmd-left",
-                        workspace::pane::ActivatePreviousItem::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "alt-cmd-right",
-                        workspace::pane::ActivateNextItem::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-shift-pageup",
-                        workspace::pane::SwapItemLeft,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-shift-pagedown",
-                        workspace::pane::SwapItemRight,
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("ctrl-0", workspace::pane::ActivateLastItem, Some("Editor")),
-                    KeyBinding::new("ctrl-1", workspace::pane::ActivateItem(0), Some("Editor")),
-                    KeyBinding::new("ctrl-2", workspace::pane::ActivateItem(1), Some("Editor")),
-                    KeyBinding::new("ctrl-3", workspace::pane::ActivateItem(2), Some("Editor")),
-                    KeyBinding::new("ctrl-4", workspace::pane::ActivateItem(3), Some("Editor")),
-                    KeyBinding::new("ctrl-5", workspace::pane::ActivateItem(4), Some("Editor")),
-                    KeyBinding::new("ctrl-6", workspace::pane::ActivateItem(5), Some("Editor")),
-                    KeyBinding::new("ctrl-7", workspace::pane::ActivateItem(6), Some("Editor")),
-                    KeyBinding::new("ctrl-8", workspace::pane::ActivateItem(7), Some("Editor")),
-                    KeyBinding::new("ctrl-9", workspace::pane::ActivateItem(8), Some("Editor")),
-                    KeyBinding::new(
-                        "cmd-k w",
-                        workspace::pane::CloseAllItems::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k u",
-                        workspace::pane::CloseCleanItems::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k e",
-                        workspace::pane::CloseItemsToTheLeft::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k t",
-                        workspace::pane::CloseItemsToTheRight::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "alt-cmd-t",
-                        workspace::pane::CloseOtherItems::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-e",
-                        workspace::pane::RevealInProjectPanel::default(),
-                        Some("Editor"),
-                    ),
-                    KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
-                    KeyBinding::new("ctrl--", workspace::GoBack, None),
-                    KeyBinding::new("ctrl-_", workspace::GoForward, None),
-                    KeyBinding::new("cmd-shift-f", workspace::DeploySearch::default(), None),
-                    KeyBinding::new(
-                        "cmd-shift-h",
-                        workspace::DeploySearch {
-                            replace_enabled: true,
-                            ..Default::default()
-                        },
-                        None,
-                    ),
-                    KeyBinding::new("cmd-p", finder::ToggleFileFinder::default(), None),
-                    KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
-                    KeyBinding::new("cmd-n", NewFile, None),
-                    KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
-                    KeyBinding::new("f2", editor::actions::Rename, None),
-                    KeyBinding::new("f12", editor::actions::GoToDefinition::default(), None),
-                    KeyBinding::new(
-                        "alt-shift-f12",
-                        editor::actions::FindAllReferences::default(),
-                        None,
-                    ),
-                    KeyBinding::new(
-                        "cmd-f12",
-                        editor::actions::GoToTypeDefinition::default(),
-                        None,
-                    ),
-                    KeyBinding::new(
-                        "shift-f12",
-                        editor::actions::GoToImplementation::default(),
-                        None,
-                    ),
-                    KeyBinding::new(
-                        "cmd-shift-i",
-                        editor::actions::Format,
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "ctrl-:",
-                        editor::actions::ToggleInlayHints,
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-.",
-                        editor::actions::ToggleCodeActions::default(),
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "up",
-                        editor::actions::ContextMenuPrevious,
-                        Some("Editor && showing_code_actions"),
-                    ),
-                    KeyBinding::new(
-                        "down",
-                        editor::actions::ContextMenuNext,
-                        Some("Editor && showing_code_actions"),
-                    ),
-                    KeyBinding::new(
-                        "enter",
-                        editor::actions::ConfirmCodeAction::default(),
-                        Some("Editor && showing_code_actions"),
-                    ),
-                    KeyBinding::new(
-                        "escape",
-                        editor::actions::Cancel,
-                        Some("Editor && showing_code_actions"),
-                    ),
-                    KeyBinding::new("cmd-i", editor::actions::ShowSignatureHelp, Some("Editor")),
-                    KeyBinding::new(
-                        "escape",
-                        editor::actions::Cancel,
-                        Some("Editor && signature_help_visible && !menu"),
-                    ),
-                    KeyBinding::new(
-                        "down",
-                        editor::actions::SignatureHelpNext,
-                        Some("Editor && showing_signature_help && !menu"),
-                    ),
-                    KeyBinding::new(
-                        "up",
-                        editor::actions::SignatureHelpPrevious,
-                        Some("Editor && showing_signature_help && !menu"),
-                    ),
-                    KeyBinding::new("cmd-k cmd-i", editor::actions::Hover, None),
-                    KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
-                    KeyBinding::new("alt-cmd-o", zed_actions::OpenRecent::default(), None),
-                    KeyBinding::new("ctrl-r", zed_actions::OpenRecent::default(), None),
-                    KeyBinding::new(
-                        "cmd-k",
-                        recents::ToggleActionsMenu,
-                        Some("RecentProjects || (RecentProjects > Editor)"),
-                    ),
-                    KeyBinding::new(
-                        "shift-backspace",
-                        recents::RemoveSelected,
-                        Some("RecentProjects || (RecentProjects > Editor)"),
-                    ),
-                    KeyBinding::new(
-                        "left",
-                        entry_rename::CollapseSelectedEntry,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new(
-                        "right",
-                        entry_rename::ExpandSelectedEntry,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new("cmd-up", entry_rename::SelectParent, Some("ProjectPanel")),
-                    KeyBinding::new(
-                        "alt-down",
-                        entry_rename::SelectNextDirectory,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new(
-                        "alt-up",
-                        entry_rename::SelectPrevDirectory,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-d",
-                        editor::actions::SelectNext {
-                            replace_newest: false,
-                        },
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k cmd-d",
-                        editor::actions::SelectNext {
-                            replace_newest: true,
-                        },
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-k p",
-                        zed_actions::workspace::CopyPath,
-                        Some("Editor && mode == full"),
-                    ),
-                    KeyBinding::new(
-                        "cmd-alt-shift-f",
-                        entry_rename::NewSearchInDirectory,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new("cmd-d", entry_rename::Duplicate, Some("ProjectPanel")),
-                    KeyBinding::new(
-                        "cmd-alt-c",
-                        zed_actions::workspace::CopyPath,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new(
-                        "alt-cmd-shift-c",
-                        zed_actions::workspace::CopyRelativePath,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new("backspace", entry_rename::Trash, Some("ProjectPanel")),
-                    KeyBinding::new("delete", entry_rename::Trash, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-c", entry_rename::Copy, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-x", entry_rename::Cut, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-v", entry_rename::Paste, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-backspace", entry_rename::Trash, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-z", entry_rename::Undo, Some("ProjectPanel")),
-                    KeyBinding::new("cmd-shift-z", entry_rename::Redo, Some("ProjectPanel")),
-                    KeyBinding::new("f2", entry_rename::Rename, Some("ProjectPanel")),
-                    KeyBinding::new("enter", entry_rename::Rename, Some("ProjectPanel")),
-                    KeyBinding::new(
-                        "shift-f10",
-                        entry_rename::OpenContextMenu,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new("cmd-n", entry_rename::NewFile, Some("ProjectPanel")),
-                    KeyBinding::new(
-                        "alt-cmd-n",
-                        entry_rename::NewDirectory,
-                        Some("ProjectPanel"),
-                    ),
-                    KeyBinding::new("space", entry_rename::Open, Some("ProjectPanel")),
-                    KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
-                    KeyBinding::new(
-                        "ctrl-cmd-shift-o",
-                        zed_actions::OpenRemote {
-                            from_existing_connection: true,
-                            ..Default::default()
-                        },
-                        None,
-                    ),
-                    KeyBinding::new("cmd-shift-r", ShowServers, None),
-                    KeyBinding::new("cmd-shift-p", ShowActions, None),
-                ]);
-                view::preview::embedded::bind(cx);
                 let view = cx.new(|cx| Workspace::new(window, cx));
                 view.update(cx, |this, cx| {
                     if let Err(error) = this.market.restore(cx) {

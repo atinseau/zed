@@ -276,8 +276,17 @@ actions!(
     ]
 );
 
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+pub use ios::{ios_mode, ios_tab_count};
+#[cfg(target_os = "ios")]
+pub use normal::{GoToPreviousTab as IosGoToPreviousTab, GoToTab as IosGoToTab};
+
 /// Initializes the `vim` crate.
 pub fn init(cx: &mut App) {
+    #[cfg(target_os = "ios")]
+    command_palette_hooks::init(cx);
     VimGlobals::register(cx);
 
     cx.observe_new(Vim::register).detach();
@@ -1153,6 +1162,10 @@ impl Vim {
                 self.local_selections_changed(window, cx);
             }
             EditorEvent::InputIgnored { text } => {
+                #[cfg(target_os = "ios")]
+                if self.dispatch_ios_command(text, window, cx) {
+                    return;
+                }
                 self.input_ignored(text.clone(), window, cx);
                 Vim::globals(cx).observe_insertion(text, None)
             }

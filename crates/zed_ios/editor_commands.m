@@ -446,6 +446,16 @@ uint64_t zed_editor_responder_target(UIView *view) {
     return 0;
 }
 
+bool zed_insert_editor_text(UIView *view, const char *utf8) {
+    for (UIView *child in view.subviews) {
+        if (child.isFirstResponder && [child conformsToProtocol:@protocol(UIKeyInput)]) {
+            [(id<UIKeyInput>)child insertText:[NSString stringWithUTF8String:utf8]];
+            return true;
+        }
+    }
+    return false;
+}
+
 bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     ZedEditorController *controller = editorController(view);
     BOOL palette = command >= ZedPrevious && command <= ZedDismiss;

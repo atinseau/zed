@@ -758,8 +758,8 @@ fn navigate_find(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    use super::search::Direction::{Next, Previous};
     use editor::HighlightKey::{BufferSearchHighlights, SelectedTextHighlight};
-    use search::Direction::{Next, Previous};
     workspace.open_document("navigation.txt".into(), "🦀x x".into(), window, cx);
     let editor = workspace.tabs[workspace.active].editor.clone();
     workspace.present(Form::Find, window, cx);
@@ -7339,6 +7339,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-modal-") {
+        return modal_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-format-") {
         return format_smoke::run(view, mode, id, cx).await;
     }
@@ -9607,3 +9610,5 @@ mod semantic_smoke;
 mod format_smoke;
 #[path = "hint_smoke.rs"]
 mod hint_smoke;
+#[path = "modal_smoke.rs"]
+mod modal_smoke;

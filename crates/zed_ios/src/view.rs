@@ -159,6 +159,39 @@ fn button(
         .when(!title.is_empty(), |element| element.child(title))
 }
 impl Workspace {
+    fn tabs_in_panes(&self) -> bool {
+        self.split.as_ref().is_some_and(|s| {
+            s.axis().is_some()
+                && self.tabs.len()
+                    <= if s.other_index(self) == Some(self.active) {
+                        1
+                    } else {
+                        2
+                    }
+        })
+    }
+
+    fn mode_button(&self, mode: &'static str, cx: &Cx) -> gpui::Stateful<gpui::Div> {
+        let normal = mode == "NORMAL";
+        let name = if self.settings.editing_mode == modal::EditingMode::Helix {
+            "HELIX"
+        } else {
+            "VIM"
+        };
+        button(cx, "editing-mode", "", "", TEXT, move |w, window, cx| {
+            w.modal_key(if normal { "i" } else { "escape" }, window, cx)
+        })
+        .w(px(78.))
+        .bg(rgb(SELECT))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().text_size(px(9.)).text_color(rgb(BLUE)).child(name))
+                .child(div().text_size(px(11.)).child(mode)),
+        )
+    }
     pub(super) fn header_title(&self, tabs_hidden: bool, file_visible: bool) -> String {
         if tabs_hidden
             && (file_visible || matches!(self.form, Some(Form::Find)))
@@ -1436,7 +1469,13 @@ impl Workspace {
                     |workspace, window, cx| workspace.present(Form::Address, window, cx),
                 ));
         };
-        if (self.tab_scroll.bounds().size.width - available).abs() >= px(1.) {
+        let modal = vim::ios_mode(active.editor.read(cx), cx);
+        let tab_width = if modal.is_some() {
+            available - px(78.)
+        } else {
+            available
+        };
+        if (self.tab_scroll.bounds().size.width - tab_width).abs() >= px(1.) {
             self.tab_scroll.scroll_to_item(self.active);
         }
         let mut tabs = row()
@@ -1528,7 +1567,9 @@ impl Workspace {
                 |workspace, window, cx| workspace.edit("redo", window, cx),
             ));
         let is_html = html::matches(&active.path) && self.market.html.is_some();
-        let keys = if active.editor.read(cx).in_snippet() {
+        let keys = if modal.is_some_and(|mode| !matches!(mode, "INSERT" | "REPLACE")) {
+            ["h", "j", "k", "l", "w", "v", "d", "y", "p"]
+        } else if active.editor.read(cx).in_snippet() {
             ["⇥", "⇤", "{", "}", "[", "]", "(", ")", ";"]
         } else if is_html {
             ["⇥", "<", ">", "/", "=", "\"", "{", "}", ";"]
@@ -1548,17 +1589,18 @@ impl Workspace {
                 move |workspace, window, cx| workspace.edit(key, window, cx),
             ));
         }
-        let visible_pair = self.split.as_ref().is_some_and(|s| {
-            s.axis().is_some()
-                && self.tabs.len()
-                    <= if s.other_index(self) == Some(self.active) {
-                        1
-                    } else {
-                        2
-                    }
-        });
+        let visible_pair = self.tabs_in_panes();
         let mut content = if tiny || visible_pair {
             body
+        } else if let Some(mode) = modal {
+            body.child(
+                row()
+                    .h(px(43.))
+                    .flex_none()
+                    .bg(rgb(PANEL))
+                    .child(tabs.flex_1().min_w_0())
+                    .child(self.mode_button(mode, cx)),
+            )
         } else {
             body.child(tabs)
         };
@@ -1740,9 +1782,11 @@ impl Workspace {
             ]);
         }
         if grouped {
+            commands.push(("keys-menu", "code", "Modes Vim et Helix…"));
             commands.push(("panes-menu", "split", "Volets…"));
             commands.push(("tabs-menu", "file_multiple", "Onglets…"));
         } else {
+            commands.extend(self.modal_options());
             commands.extend(self.pane_options());
             commands.extend(self.tab_options());
         }
@@ -1950,12 +1994,13 @@ impl Workspace {
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
         if matches!(
             command,
-            "git-menu" | "git-return" | "panes-menu" | "tabs-menu"
+            "git-menu" | "git-return" | "panes-menu" | "tabs-menu" | "keys-menu"
         ) {
             self.submenu = match command {
                 "git-menu" => Menu::Git,
                 "panes-menu" => Menu::Panes,
                 "tabs-menu" => Menu::Tabs,
+                "keys-menu" => Menu::Keys,
                 _ => Menu::File,
             };
             cx.notify();
@@ -1993,6 +2038,10 @@ impl Workspace {
             "md-view" => self.open_markdown(preview::Mode::Single, "", window, cx),
             "md-side" => self.open_markdown(preview::Mode::Side, "", window, cx),
             "md-follow" => self.open_markdown(preview::Mode::Follow, "", window, cx),
+            "workspace::ToggleVimMode" => self.toggle_modal(modal::EditingMode::Vim, window, cx),
+            "workspace::ToggleHelixMode" => {
+                self.toggle_modal(modal::EditingMode::Helix, window, cx)
+            }
             "save" => self.save(window, cx),
             "save-plain" => self.save_unformatted(None, window, cx),
             "format-on-save" => {
@@ -2099,7 +2148,11 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        let options = if matches!(self.submenu, Menu::Panes | Menu::Tabs) {
+        let options = if self.submenu == Menu::Keys {
+            let mut list = self.modal_options();
+            list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
+            list
+        } else if matches!(self.submenu, Menu::Panes | Menu::Tabs) {
             let mut list = if self.submenu == Menu::Panes {
                 self.pane_options()
             } else {
@@ -2676,7 +2729,7 @@ impl Workspace {
             Form::Model | Form::Provider => "Valider",
             Form::Address => "Connexion",
             Form::Find => {
-                use search::Command::*;
+                use super::search::Command::*;
                 use theme::ActiveTheme;
                 let Some(tab) = self.tabs.get(self.active) else {
                     return prompt;
@@ -3193,6 +3246,11 @@ impl Render for Workspace {
             );
         }
         if file_visible && let Some(tab) = self.tabs.get(self.active) {
+            if (tabs_hidden || self.tabs_in_panes())
+                && let Some(mode) = vim::ios_mode(tab.editor.read(cx), cx)
+            {
+                top = top.child(self.mode_button(mode, cx));
+            }
             let language = if self.embedded_kind().is_some() {
                 SharedString::from(languages::suffix(&tab.path).to_ascii_uppercase())
             } else {
@@ -3830,6 +3888,23 @@ impl Render for Workspace {
                     Some(workspace::SaveIntent::Skip) => {}
                     _ => w.message("Mode d’enregistrement groupé non pris en charge", true, cx),
                 }
+            }))
+            .when(
+                self.settings.editing_mode != modal::EditingMode::Standard,
+                |root| {
+                    root.on_action(cx.listener(|w, _: &vim::IosGoToTab, window, cx| {
+                        w.modal_tab(true, window, cx)
+                    }))
+                    .on_action(cx.listener(
+                        |w, _: &vim::IosGoToPreviousTab, window, cx| w.modal_tab(false, window, cx),
+                    ))
+                },
+            )
+            .on_action(cx.listener(|w, _: &vim::ToggleVimMode, window, cx| {
+                w.toggle_modal(modal::EditingMode::Vim, window, cx)
+            }))
+            .on_action(cx.listener(|w, _: &vim::ToggleHelixMode, window, cx| {
+                w.toggle_modal(modal::EditingMode::Helix, window, cx)
             }))
             .on_action(cx.listener(|w, action: &workspace::Save, window, cx| {
                 if w.form.is_some() || w.tabs.is_empty() {

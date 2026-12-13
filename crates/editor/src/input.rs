@@ -3214,6 +3214,13 @@ impl EntityInputHandler for Editor {
         // Prevent the IME menu from appearing when holding down an alphabetic key
         // while input is disabled.
         if !ignore_disabled_input && !self.input_enabled {
+            // UIKit resigns the keyboard when the selection disappears. Normal
+            // mode needs to keep the responder for commands, without enabling edits.
+            #[cfg(target_os = "ios")]
+            if !self.ios_modal_commands(cx) {
+                return None;
+            }
+            #[cfg(not(target_os = "ios"))]
             return None;
         }
 
@@ -3263,6 +3270,11 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         if !self.input_enabled {
+            #[cfg(target_os = "ios")]
+            if range_utf16.is_some() && self.ios_modal_commands(cx) {
+                // A correction of an existing range is not a typed command.
+                return;
+            }
             cx.emit(EditorEvent::InputIgnored { text: text.into() });
             return;
         }
@@ -3590,6 +3602,20 @@ impl EntityInputHandler for Editor {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "ios")]
+        if self.ios_modal_commands(_cx) {
+            return true;
+        }
         self.expects_character_input
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Editor {
+    fn ios_modal_commands(&self, cx: &App) -> bool {
+        !self.input_enabled
+            && self.use_modal_editing()
+            && (vim_mode_setting::VimModeSetting::is_enabled(cx)
+                || vim_mode_setting::HelixModeSetting::is_enabled(cx))
     }
 }

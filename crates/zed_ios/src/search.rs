@@ -1,25 +1,13 @@
 use super::*;
 use crate::buffer_find::{History, Options};
+pub(super) use ::search::{
+    FocusSearch, NextHistoryQuery, PreviousHistoryQuery, ReplaceAll, ReplaceNext, SelectAllMatches,
+    SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive, ToggleRegex, ToggleReplace,
+    ToggleSelection, ToggleWholeWord,
+};
 use editor::{HighlightKey, MultiBufferOffset, SelectionEffects, ToOffset};
 use std::ops::Range;
 use theme::ActiveTheme;
-pub(super) use zed_actions::search::{
-    FocusSearch, SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive,
-};
-gpui::actions!(
-    search,
-    [
-        ToggleRegex,
-        ToggleWholeWord,
-        ToggleSelection,
-        ToggleReplace,
-        SelectAllMatches,
-        ReplaceNext,
-        ReplaceAll,
-        PreviousHistoryQuery,
-        NextHistoryQuery
-    ]
-);
 
 #[derive(Default)]
 pub(super) struct Controls {

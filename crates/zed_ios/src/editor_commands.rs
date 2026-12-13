@@ -67,6 +67,8 @@ unsafe extern "C" {
     fn zed_editor_responder_target(view: &UIView) -> u64;
     #[cfg(target_env = "sim")]
     fn zed_send_editor_command(view: &UIView, command: u8) -> bool;
+    #[cfg(target_env = "sim")]
+    fn zed_insert_editor_text(view: &UIView, utf8: *const std::ffi::c_char) -> bool;
 }
 
 pub(super) struct EditorCommands(Retained<UIView>);
@@ -127,10 +129,14 @@ impl EditorCommands {
         } else {
             (0, false, false, false)
         };
+        let escape_only = document.is_some_and(|tab| {
+            !tab.editor.read(cx).context_menu_visible()
+                && vim::ios_mode(tab.editor.read(cx), cx).is_some()
+        });
         let signatures = document
             .filter(|tab| !tab.editor.read(cx).context_menu_visible())
             .and_then(|tab| tab.editor.read(cx).signature_help_popover())
-            .map_or(0, |p| p.signatures.len().min(2) as u8);
+            .map_or(u8::from(escape_only), |p| p.signatures.len().min(2) as u8);
         // SAFETY: Only scalar values are copied to the retained view's container.
         unsafe {
             zed_update_editor_commands(
@@ -153,6 +159,17 @@ impl EditorCommands {
     pub(super) fn responder_ready(&self, editor_id: gpui::EntityId) -> bool {
         // SAFETY: Read the responder and its registered editor on the main thread.
         unsafe { zed_editor_responder_target(&self.0) == editor_id.as_u64() }
+    }
+
+    #[cfg(target_env = "sim")]
+    pub(super) fn insert_text(&self, text: &str) -> Result<()> {
+        let utf8 = std::ffi::CString::new(text)?;
+        // SAFETY: UIKit copies the UTF-8 bytes synchronously on the main thread.
+        ensure!(
+            unsafe { zed_insert_editor_text(&self.0, utf8.as_ptr()) },
+            "No UIKit text responder"
+        );
+        Ok(())
     }
 
     /// Dispatch synchronously outside GPUI updates, just like a hardware command.

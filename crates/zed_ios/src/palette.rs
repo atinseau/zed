@@ -19,7 +19,8 @@ impl Workspace {
         if self.accepts_editor_commands(window, cx)
             && let Some(tab) = self.tabs.get(self.active)
             && (tab.editor.read(cx).context_menu_visible()
-                || tab.editor.read(cx).signature_help_popover().is_some())
+                || tab.editor.read(cx).signature_help_popover().is_some()
+                || vim::ios_mode(tab.editor.read(cx), cx).is_some())
             && tab
                 .editor
                 .update(cx, |e, cx| e.marked_text_range(window, cx))
@@ -114,6 +115,8 @@ impl Workspace {
                     Command::Dismiss => e.cancel(&editor::actions::Cancel, window, cx),
                     _ => {}
                 });
+            } else if command == Command::Dismiss {
+                self.modal_key("escape", window, cx);
             }
             return;
         }

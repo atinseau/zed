@@ -9,6 +9,7 @@ pub(crate) enum Menu {
     Git,
     Panes,
     Tabs,
+    Keys,
 }
 
 pub(crate) struct Split {
@@ -474,7 +475,7 @@ impl Workspace {
     pub(super) fn pane_field(&self, field: gpui::Div, cx: &Cx) -> gpui::Div {
         let Some(split) = &self.split else {
             #[cfg(target_env = "sim")]
-            let field=workspace_smoke::pane_viewport(field);
+            let field = workspace_smoke::pane_viewport(field);
             return field;
         };
         let Some(index) = split.other_index(self) else {

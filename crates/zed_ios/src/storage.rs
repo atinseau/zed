@@ -329,6 +329,7 @@ pub struct Settings {
     pub agent_model: Option<String>,
     pub agent_buffered: bool,
     pub disable_open_on_paste: bool,
+    pub editing_mode: crate::ios::modal::EditingMode,
 }
 
 fn container_path(value: Option<std::ffi::OsString>) -> Result<PathBuf> {

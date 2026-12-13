@@ -377,6 +377,34 @@ pub fn local_projects() -> Result<Vec<String>> {
         .map(|entry| entry.name)
         .collect())
 }
+pub fn check_clone_name(name: &str) -> Result<()> {
+    ensure!(
+        valid(name) && !name.starts_with('.') && name.trim() == name,
+        "Nom de projet non valide"
+    );
+    ensure!(
+        matches!(fs::symlink_metadata(projects().join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "Ce nom de projet est déjà utilisé"
+    );
+    local::Directory::open(&projects())?.list()?.require_space()
+}
+
+pub fn clone_project(
+    name: &str,
+    url: &str,
+    auth: &str,
+    progress: &source_control::clone::Progress,
+) -> Result<()> {
+    check_clone_name(name)?;
+    let parent = local::Directory::open(&projects())?;
+    let staging = tempfile::Builder::new()
+        .prefix("clone-")
+        .tempdir_in(data())?;
+    source_control::clone::download(&staging.path().join("project"), url, auth, progress)?;
+    progress.finish()?;
+    parent.install_project(staging.path(), name)
+}
+
 pub fn new_project(name: &str) -> Result<()> {
     ensure!(
         valid(name) && !name.starts_with('.'),

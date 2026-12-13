@@ -1688,6 +1688,9 @@ async fn save_and_close_on_disk(
         editor_shortcuts(&view, &directory, cx).await?;
         native_palette(&view, cx).await?;
         git_block_buttons(&view, cx).await?;
+        if let Some(base) = smoke::sync_fixture()? {
+            clone_buttons(&view, &project, &base, cx).await?;
+        }
         agent_buttons(&view, cx).await?;
         project_results(&view, &directory, cx).await?;
         quick_open(&view, &directory, cx).await?;
@@ -5240,32 +5243,7 @@ async fn sync_buttons(
     base: String,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<()> {
-    view.update_in(cx, |w, window, cx| {
-        w.compact_panel = false;
-        w.sidebar = false;
-        w.panel = Panel::Files;
-        w.focus(window, cx);
-        cx.notify();
-    })?;
-    // The compact Git panel replaces the editor. Dispatch only once GPUI
-    // has restored its focus node in the rendered frame.
-    for _ in 0..300 {
-        if view.update_in(cx, |w, window, cx| {
-            let action = zed_actions::git::CreateRemote;
-            let focus = w.tabs[w.active].editor.focus_handle(cx);
-            if window.is_action_available_in(&action, &focus, cx) && focus.is_focused(window) {
-                window.dispatch_action(Box::new(action), cx);
-                true
-            } else {
-                false
-            }
-        })? {
-            break;
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(10))
-            .await;
-    }
+    dispatch_git_action(view, zed_actions::git::CreateRemote, cx).await?;
     for _ in 0..400 {
         if view.read_with(cx, |w, _| matches!(w.form, Some(Form::RemoteName)))? {
             break;
@@ -5327,24 +5305,7 @@ async fn sync_buttons(
         cx.notify();
         Ok(())
     })??;
-    for _ in 0..300 {
-        if SYNC_POINT.get().is_some() {
-            break;
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(10))
-            .await;
-    }
-    let point = SYNC_POINT.get().context("Fetch target")?;
-    let (tx, rx) = futures::channel::oneshot::channel();
-    view.update_in(cx, |_, window, cx| {
-        window.on_next_frame(move |window, cx| {
-            tap(point, window, cx);
-            let _ = tx.send(());
-        });
-        cx.notify();
-    })?;
-    rx.await?;
+    tap_git(view, &SYNC_POINT, cx).await?;
     view.update_in(cx, |w, window, cx| -> Result<()> {
         ensure!(
             matches!(w.form, Some(Form::GitTransfer(SyncMode::Fetch, ..))),
@@ -5398,5 +5359,214 @@ async fn sync_buttons(
         Ok(())
     })??;
     eprintln!("ZED_IOS_SYNC_TOUCH_OK CreateRemote · confirm push · fetch · behind · pull · reload");
+    Ok(())
+}
+
+async fn dispatch_git_action(
+    view: &gpui::WeakEntity<Workspace>,
+    action: impl gpui::Action + Clone,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    view.update_in(cx, |w, window, cx| {
+        w.compact_panel = false;
+        w.sidebar = false;
+        w.panel = Panel::Files;
+        w.focus(window, cx);
+        cx.notify();
+    })?;
+    // The compact Git panel replaces the editor. Dispatch only once GPUI
+    // has restored its focus node in the rendered frame.
+    for _ in 0..300 {
+        if view.update_in(cx, |w, window, cx| {
+            let focus = w.tabs[w.active].editor.focus_handle(cx);
+            if window.is_action_available_in(&action, &focus, cx) && focus.is_focused(window) {
+                window.dispatch_action(Box::new(action.clone()), cx);
+                true
+            } else {
+                false
+            }
+        })? {
+            return Ok(());
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    anyhow::bail!("Git action unavailable")
+}
+
+async fn tap_git(
+    view: &gpui::WeakEntity<Workspace>,
+    target: &'static std::thread::LocalKey<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for _ in 0..300 {
+        if target.get().is_some() {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    let point = target.get().context("Git target")?;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            tap(point, window, cx);
+            let _ = tx.send(());
+        });
+        cx.notify();
+    })?;
+    rx.await?;
+    Ok(())
+}
+
+thread_local! {
+    static CLONE_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn locate_clone(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| {
+        CLONE_POINT.set(bounds.first().map(|b| b.center()));
+    })
+}
+
+async fn clone_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    project: &Project,
+    base: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    let path = storage::projects().join(project.name()).join("a.txt");
+    let original = std::fs::read(&path)?;
+    open_completion_file(view, "a.txt", cx).await?;
+    dispatch_git_action(view, git::Clone, cx).await?;
+    for _ in 0..300 {
+        if view.read_with(cx, |w, _| matches!(w.form, Some(Form::CloneUrl)))? {
+            break;
+        }
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    CLONE_POINT.set(None);
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            matches!(w.form, Some(Form::CloneUrl)),
+            "Missing Clone · {}",
+            w.notice
+        );
+        w.dismiss(window, cx);
+        window.dismiss_virtual_keyboard();
+        w.panel = Panel::Projects;
+        w.sidebar = true;
+        w.compact_panel = true;
+        cx.notify();
+        Ok(())
+    })??;
+    tap_git(view, &CLONE_POINT, cx).await?;
+    let name = format!("Atelier-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+    let destination = storage::projects().join(&name);
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(matches!(w.form, Some(Form::CloneUrl)), "Cloner tap");
+        w.input.update(cx, |e, cx| {
+            e.set_text(format!("{base}/private.git"), window, cx)
+        });
+        w.apply(window, cx)?;
+        ensure!(w.input.read(cx).text(cx) == "private");
+        w.input
+            .update(cx, |e, cx| e.set_text(project.name(), window, cx));
+        ensure!(w.apply(window, cx).is_err(), "Existing name accepted");
+        w.input
+            .update(cx, |e, cx| e.set_text(name.clone(), window, cx));
+        w.apply(window, cx)?;
+        ensure!(matches!(w.form, Some(Form::CloneConfirm(..))));
+        window.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    if std::env::var_os("ZED_IOS_CLONE_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_CLONE_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:wrong", window, cx));
+        w.apply(window, cx)?;
+        ensure!(w.busy && w.input.read(cx).text(cx).is_empty());
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.error
+                && matches!(w.form, Some(Form::CloneConfirm(..)))
+                && w.input.read(cx).text(cx).is_empty(),
+            "Retry · {}",
+            w.notice
+        );
+        ensure!(w.project.as_ref() == Some(project) && !destination.exists());
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:fixture", window, cx));
+        w.apply(window, cx)?;
+        ensure!(w.cloning.as_ref().is_some_and(|p| p.cancel()));
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.error && w.notice == "Clonage annulé" && !destination.exists());
+        w.begin_clone(window, cx);
+        w.input.update(cx, |e, cx| {
+            e.set_text(format!("{base}/private.git"), window, cx)
+        });
+        w.apply(window, cx)?;
+        w.input
+            .update(cx, |e, cx| e.set_text(name.clone(), window, cx));
+        w.apply(window, cx)?;
+        w.input
+            .update(cx, |e, cx| e.set_text("duo:fixture", window, cx));
+        w.apply(window, cx)?;
+        ensure!(w.busy && w.input.read(cx).text(cx).is_empty());
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.project.as_ref().is_some_and(|p| p.name() == name) && w.tabs.is_empty(),
+            "Project not opened · {}",
+            w.notice
+        );
+        ensure!(
+            w.entries.iter().any(|e| e.name == "src" && e.folder)
+                && w.entries.iter().any(|e| e.name == "README.md")
+        );
+        Ok(())
+    })??;
+    let report = storage::git(
+        &Project::local(name.clone()),
+        source_control::Request {
+            command: GitCommand::Status,
+            revision: String::new(),
+        },
+    )?;
+    ensure!(report.branch == "release/duo" && report.files.is_empty() && report.history.len() == 2);
+    let (editor, _) = open_completion_file(view, "src/demo.rs", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.tabs[0].dirty && editor.read(cx).text(cx) == "fn main() { /* duo */ }\n");
+        close_completion_file(w, window, cx)?;
+        w.open_project(project.clone(), window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.project.as_ref() == Some(project))?
+            && std::fs::read(path)? == original
+    );
+    std::fs::remove_dir_all(destination)?;
+    view.update(cx, |w, cx| w.refresh_projects(cx))?;
+    eprintln!(
+        "ZED_IOS_CLONE_TOUCH_OK git::Clone · Projects · collision · auth · cancel · retry · release/duo · clean editor"
+    );
     Ok(())
 }

@@ -8,6 +8,9 @@ use std::{fs, path::Path};
 pub mod blame;
 #[path = "git_branches.rs"]
 pub mod branches;
+#[cfg(any(target_os = "ios", test))]
+#[path = "git_clone.rs"]
+pub mod clone;
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_http.rs"]

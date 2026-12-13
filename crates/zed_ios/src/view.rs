@@ -155,6 +155,9 @@ impl Workspace {
         if let Some(form) = &self.form {
             return match form {
                 Form::Commit => "Commit Git".into(),
+                Form::CloneUrl => "Cloner un dépôt".into(),
+                Form::CloneName(_) => "Dossier de destination".into(),
+                Form::CloneConfirm(..) => "Cloner sur mon iPhone".into(),
                 Form::RemoteName => "Ajouter un distant".into(),
                 Form::RemoteUrl(name) => format!("Adresse de {name}"),
                 Form::GitTransfer(mode, ..) => match mode {
@@ -379,6 +382,7 @@ impl Workspace {
             }
             push("Espace de travail", PanelAction::Heading);
             push("Projets", PanelAction::Navigate(Panel::Projects));
+            push("Cloner un dépôt", PanelAction::File("clone"));
             if self.project.is_some() {
                 push("Fichiers", PanelAction::Navigate(Panel::Files));
                 push(
@@ -622,6 +626,22 @@ impl Workspace {
             }
             Panel::Projects => {
                 header = header.child(label("Sur mon iPhone"));
+                if self.cloning.is_none() {
+                    let clone = div().child(
+                        button(
+                            cx,
+                            "clone-project",
+                            "cloud_download",
+                            "Cloner",
+                            BLUE,
+                            |w, window, cx| w.begin_clone(window, cx),
+                        )
+                        .h(px(44.)),
+                    );
+                    #[cfg(target_env = "sim")]
+                    let clone = workspace_smoke::locate_clone(clone);
+                    header = header.child(clone);
+                }
                 if !self.previous_drafts.is_empty() {
                     list = list.child(catalogue_row(
                         div().child(button(
@@ -1300,6 +1320,7 @@ impl Workspace {
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
             "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
             "copy-branch" => self.branch_action(branch_switch::Intent::Copy, window, cx),
+            "clone" => self.begin_clone(window, cx),
             "fetch" => self.open_remotes(SyncMode::Fetch, false, window, cx),
             "pull" => self.open_remotes(SyncMode::Pull, false, window, cx),
             "push" => self.open_remotes(SyncMode::Push, false, window, cx),
@@ -1499,6 +1520,29 @@ impl Workspace {
         }
     }
     pub(super) fn notice_view(&self, height: gpui::Pixels, cx: &Cx) -> gpui::Div {
+        if let Some(state) = &self.cloning {
+            let state = state.clone();
+            return row()
+                .flex_none()
+                .h(px(44.))
+                .bg(rgb(SELECT))
+                .pl_3()
+                .child(label(state.label()))
+                .child(
+                    button(
+                        cx,
+                        "cancel-clone",
+                        "close",
+                        "Annuler",
+                        TEXT,
+                        move |_, _, cx| {
+                            state.cancel();
+                            cx.notify();
+                        },
+                    )
+                    .h(px(44.)),
+                );
+        }
         let expanded = self.notice_expanded;
         row()
             .flex_none()
@@ -1555,6 +1599,122 @@ impl Workspace {
 
     pub(super) fn copy_destination(&self) -> String {
         format!("Dossier · ./{}", self.directory)
+    }
+
+    // Keep the project list and its own Clone button out of the hit tree.
+    fn clone_sheet(&self, form: &Form, height: gpui::Pixels, cx: &Cx) -> gpui::Div {
+        let (step, hint) = match form {
+            Form::CloneUrl => (1, "Collez l’adresse HTTPS du dépôt sans identifiants."),
+            Form::CloneName(_) => (2, "Choisissez un nom disponible dans Projets."),
+            _ => (
+                3,
+                "Dépôt public ? Laissez le champ vide. Pour un dépôt privé, le jeton sert uniquement à ce transfert.",
+            ),
+        };
+        let mut content = div().w_full().max_w(px(580.)).p_2();
+        if let Form::CloneName(address) | Form::CloneConfirm(address, ..) = form {
+            let url = address.clone();
+            content = content.child(
+                row()
+                    .gap_2()
+                    .pl_2()
+                    .child(icon("cloud_download", BLUE))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_size(px(13.))
+                            .child(address.clone()),
+                    )
+                    .child(
+                        button(cx, "clone-url", "pencil", "", BLUE, move |w, window, cx| {
+                            w.present(Form::CloneUrl, window, cx);
+                            w.input
+                                .update(cx, |field, cx| field.set_text(url.clone(), window, cx));
+                        })
+                        .size(px(44.)),
+                    ),
+            );
+        }
+        if let Form::CloneConfirm(url, name) = form {
+            let url = url.clone();
+            let name = name.clone();
+            content = content.child(
+                row()
+                    .gap_2()
+                    .pl_2()
+                    .child(icon("folder", BLUE))
+                    .child(label(name.clone()))
+                    .child(
+                        button(
+                            cx,
+                            "clone-name",
+                            "pencil",
+                            "",
+                            BLUE,
+                            move |w, window, cx| {
+                                w.present(Form::CloneName(url.clone()), window, cx);
+                                w.input.update(cx, |field, cx| {
+                                    field.set_text(name.clone(), window, cx)
+                                });
+                            },
+                        )
+                        .size(px(44.)),
+                    ),
+            );
+        }
+        content = content.child(self.form_view(form, cx));
+        if !self.notice.is_empty() {
+            content = content.child(self.notice_view(height, cx));
+        }
+        let title = row()
+            .pl_3()
+            .pr_1()
+            .gap_2()
+            .flex_none()
+            .h(px(46.))
+            .bg(rgb(TITLE))
+            .child(
+                div()
+                    .text_color(rgb(BLUE))
+                    .text_size(px(12.))
+                    .child(format!("{step}/3")),
+            )
+            .child(label(self.header_title(false, false)))
+            .child(
+                button(cx, "cancel-form", "", "Annuler", BLUE, |w, window, cx| {
+                    w.dismiss(window, cx)
+                })
+                .h(px(44.)),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .text_size(px(14.))
+            .text_color(rgb(TEXT))
+            .child(title)
+            .child(
+                div()
+                    .id(("clone-step", step as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div().flex().justify_center().child(
+                            content.child(
+                                div()
+                                    .px_2()
+                                    .text_size(px(13.))
+                                    .whitespace_normal()
+                                    .text_color(rgb(MUTED))
+                                    .child(hint),
+                            ),
+                        ),
+                    ),
+            )
     }
 
     fn form_view(&self, form: &Form, cx: &Cx) -> gpui::Div {
@@ -1630,7 +1790,8 @@ impl Workspace {
                 ));
                 "Envoyer"
             }
-            Form::RemoteName => "Suivant",
+            Form::CloneUrl | Form::CloneName(_) | Form::RemoteName => "Suivant",
+            Form::CloneConfirm(..) => "Cloner",
             Form::RemoteUrl(_) => "Ajouter",
             Form::GitTransfer(mode, d, ..) => {
                 let head = self
@@ -1862,6 +2023,19 @@ impl Render for Workspace {
         let keyboard = keyboard_area(window);
         let width = window.viewport_size().width - safe.left - safe.right;
         let height = window.viewport_size().height - safe.top - safe.bottom.max(keyboard);
+        if let Some(form @ (Form::CloneUrl | Form::CloneName(_) | Form::CloneConfirm(..))) =
+            &self.form
+        {
+            if let Some(commands) = EditorCommands::for_window(window) {
+                commands.update(None, 0, cx);
+            }
+            return self
+                .clone_sheet(form, height, cx)
+                .pt(safe.top)
+                .pl(safe.left)
+                .pr(safe.right)
+                .pb(safe.bottom.max(keyboard));
+        }
         let wide = self.wide_layout(window);
         let closing = matches!(self.form, Some(Form::Close(..)));
         let show_panel = if wide {
@@ -2000,7 +2174,8 @@ impl Render for Workspace {
                     |workspace, window, cx| workspace.save(window, cx),
                 ));
         }
-        let inline_notice = !self.error && width >= px(800.) && self.form.is_none();
+        let inline_notice =
+            self.cloning.is_none() && !self.error && width >= px(800.) && self.form.is_none();
         if !self.notice.is_empty() && inline_notice {
             top = top.child(
                 div()
@@ -2073,7 +2248,7 @@ impl Render for Workspace {
         {
             surface = surface.child(self.form_view(form, cx));
         }
-        if !self.notice.is_empty() && !inline_notice {
+        if self.cloning.is_some() || (!self.notice.is_empty() && !inline_notice) {
             surface = surface.child(self.notice_view(height, cx));
         }
         if self.form.is_some() && !closing && (!filtering || wide) {
@@ -2119,6 +2294,14 @@ impl Render for Workspace {
             .text_color(rgb(TEXT))
             .pt(if top_nav { px(0.) } else { safe.top })
             .pb(safe.bottom.max(keyboard))
+            .capture_action(cx.listener(|w, _: &git::Clone, window, cx| {
+                if w.form.is_none() {
+                    cx.stop_propagation();
+                    w.begin_clone(window, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .when(self.git_supported(), |d| {
                 d.capture_action(cx.listener(|w, _: &git::Fetch, window, cx| {
                     if w.form.is_none() {
@@ -2665,6 +2848,7 @@ impl PanelAction {
             Self::File("branches") => "git::Switch".into(),
             Self::File("rename-branch") => "git::RenameBranch".into(),
             Self::File("copy-branch") => "git::CopyBranchName".into(),
+            Self::File("clone") => "git::Clone".into(),
             Self::File("fetch") => "git::Fetch".into(),
             Self::File("push") => "git::Push".into(),
             Self::File("pull") => "git::Pull".into(),

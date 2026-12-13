@@ -216,6 +216,27 @@ impl Directory {
         self.open_at(name, O_CREAT | O_EXCL | O_WRONLY)
     }
 
+    pub(super) fn install_project(&self, staging: &Path, name: &str) -> Result<()> {
+        self.directory(".")?.list()?.require_space()?;
+        let source = Self::open(staging)?;
+        let project = source.directory("project")?;
+        project.list()?;
+        let name = CString::new(name)?;
+        const RENAME_EXCL: u32 = 4;
+        // The destination may have appeared while Git was downloading.
+        // Never merge or replace another project's contents.
+        check(unsafe {
+            renameatx_np(
+                source.0.as_raw_fd(),
+                c"project".as_ptr(),
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                RENAME_EXCL,
+            )
+        })
+        .context("Installation impossible. Vérifiez le nom du projet et l’espace disponible")
+    }
+
     pub(super) fn create_folder(&self, name: &str) -> Result<()> {
         self.directory(".")?.list()?.require_space()?;
         let name = CString::new(name)?;

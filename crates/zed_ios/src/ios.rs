@@ -30,6 +30,8 @@ use theme::ActiveTheme;
 mod blame;
 #[path = "branch_switch.rs"]
 mod branch_switch;
+#[path = "clone_project.rs"]
+mod clone_project;
 #[path = "editor_commands.rs"]
 mod editor_commands;
 use editor_commands::{Command, EditorCommands};
@@ -184,6 +186,9 @@ enum Form {
     ProjectReplace,
     ProjectFilter,
     GitFilter,
+    CloneUrl,
+    CloneName(String),
+    CloneConfirm(String, String),
     RemoteName,
     RemoteUrl(String),
     GitTransfer(SyncMode, Destination, String),
@@ -355,6 +360,7 @@ struct Workspace {
     skipped: Vec<String>,
     active: usize,
     busy: bool,
+    cloning: Option<std::sync::Arc<source_control::clone::Progress>>,
     notice: String,
     notice_expanded: bool,
     clear_notice: Option<gpui::Task<()>>,
@@ -417,6 +423,7 @@ impl Workspace {
             skipped: vec![],
             active: 0,
             busy: false,
+            cloning: None,
             error: !notice.is_empty(),
             notice,
             notice_expanded: false,
@@ -486,6 +493,7 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         let prefill = match &form {
+            Form::CloneName(url) => Some(clone_project::suggestion(url)),
             Form::RemoteName => Some("origin"),
             Form::ProjectReplace => self.project_find.query.replacement.as_deref(),
             Form::ProjectFind(options) => Some(
@@ -515,9 +523,11 @@ impl Workspace {
         let hint = match &form {
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
+            Form::CloneUrl => "https://forge/organisation/projet.git",
+            Form::CloneName(_) => "Nom du projet sur l’iPhone",
             Form::RemoteName => "Nom du distant",
             Form::RemoteUrl(_) => "https://forge/organisation/projet.git",
-            Form::GitTransfer(..) => "Utilisateur:jeton · facultatif",
+            Form::GitTransfer(..) | Form::CloneConfirm(..) => "Utilisateur:jeton · facultatif",
             Form::TrackBranch(..) => "Nom de la branche locale",
             Form::RenameBranch(..) => "Nouveau nom",
             Form::BranchFilter => "Nom de branche ou distant",
@@ -557,7 +567,7 @@ impl Workspace {
             } else {
                 cx.new(|cx| {
                     let mut field = Editor::single_line(window, cx);
-                    if matches!(form, Form::GitTransfer(..)) {
+                    if matches!(form, Form::GitTransfer(..) | Form::CloneConfirm(..)) {
                         field.set_masked(true, cx);
                     }
                     field.set_placeholder_text(hint, window, cx);
@@ -659,7 +669,10 @@ impl Workspace {
         if let Some(state) = self.symbols.take() {
             (self.sidebar, self.compact_panel) = state.previous;
         }
-        if matches!(self.form, Some(Form::GitTransfer(..))) {
+        if matches!(
+            self.form,
+            Some(Form::GitTransfer(..) | Form::CloneConfirm(..))
+        ) {
             self.input = cx.new(|cx| Editor::single_line(window, cx));
         }
         self.form = None;
@@ -739,6 +752,15 @@ impl Workspace {
                     cx,
                 );
             }
+            Form::CloneUrl => {
+                source_control::http::check(&text)?;
+                self.present(Form::CloneName(text), window, cx);
+            }
+            Form::CloneName(url) => {
+                storage::check_clone_name(&text)?;
+                self.present(Form::CloneConfirm(url, text), window, cx);
+            }
+            Form::CloneConfirm(url, name) => self.run_clone(url, name, text, window, cx)?,
             Form::RemoteName => {
                 ensure!(!text.is_empty(), "Nom du distant requis");
                 self.present(Form::RemoteUrl(text), window, cx);

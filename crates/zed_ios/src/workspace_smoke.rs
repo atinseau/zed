@@ -113,20 +113,25 @@ fn check_documents(
         ensure!(workspace.market.query == "html" && workspace.market.pending == pending);
     }
     workspace.market = market::Market::default();
-    let mut menu_size = |path: &str| {
+    let mut menu_size = |path: &str, limit: f32| {
         workspace.open_document(path.into(), String::new(), window, cx);
         let size = workspace
-            .file_menu(false, px(400.), cx)
+            .file_menu(false, px(limit), cx)
             .into_any_element()
             .layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
         workspace.close(workspace.active, window, cx);
         size
     };
-    let short = menu_size("index.html");
+    // Once both paths reach the scroll limit the outer heights coincide.
+    let short = menu_size("index.html", 900.);
     for folder in ["dev", "prod"] {
-        let long = menu_size(&format!(
-            "a-very-long-shared-directory-name/{folder}/index.html"
-        ));
+        let path = format!("a-very-long-shared-directory-name/{folder}/index.html");
+        let long = menu_size(&path, 900.);
+        let constrained = menu_size(&path, 400.);
+        ensure!(
+            constrained.width == long.width && constrained.height == long.height.min(px(400.)),
+            "File menu exceeds available height"
+        );
         ensure!(
             long.width == short.width && long.height > short.height,
             "File menu did not wrap {folder} path"
@@ -1693,6 +1698,7 @@ async fn save_and_close_on_disk(
         }
         agent_buttons(&view, cx).await?;
         thread_buttons(&view, &directory, cx).await?;
+        pane_buttons(&view, &directory, cx).await?;
         if let Ok(port) = std::env::var("ZED_DUO_TEST_AGENT") {
             stream_buttons(&view, &directory, port.parse()?, cx).await?;
             tool_buttons(&view, &directory, port.parse()?, cx).await?;
@@ -6669,5 +6675,303 @@ mod feature_module {
         std::fs::remove_file(folder.join(name))?;
     }
     std::fs::remove_dir(folder)?;
+    Ok(())
+}
+
+thread_local! {
+    static PEER_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+
+thread_local! {
+    static GRIP_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+}
+pub(super) fn locate_grip(p: gpui::Point<gpui::Pixels>) {
+    GRIP_POINT.set(Some(p));
+}
+
+pub(super) fn locate_peer(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| PEER_POINT.set(bounds.last().map(|b| b.center())))
+}
+
+async fn pane_buttons(
+    view: &gpui::WeakEntity<Workspace>,
+    directory: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    use view::panes::layout;
+    use workspace::pane;
+    for (width, height, axis) in [
+        (376., 526., None),
+        (638., 294., Some(true)),
+        (624., 802., Some(false)),
+        (828., 504., Some(true)),
+        (380., 215., None),
+        (540., 380., None),
+    ] {
+        ensure!(
+            layout(width, height, true) == axis,
+            "Pane layout {width} {height}"
+        );
+    }
+    let path = "price.rs";
+    let next = "total.rs";
+    let source = "pub fn price() -> u32 {\n    12\n}\n";
+    let total = "use crate::price;\n\nfn total(n: u32) -> u32 {\n    price() * n\n}\n";
+    std::fs::write(directory.join(path), source)?;
+    std::fs::write(directory.join(next), total)?;
+    let (editor, _) = open_completion_file(view, path, cx).await?;
+    index_key(view, "cmd-\\", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let split = w.split.as_ref().context("SplitRight shortcut")?;
+        ensure!(split.second && split.mirror().is_some() && w.tabs.len() == 1);
+        editor.update(cx, |e, cx| e.set_selected_text_range(0..3, window, cx));
+        Ok(())
+    })??;
+    pane_transitions(view, cx).await?;
+    index_key(view, "cmd-1", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(!w.split.as_ref().context("First pane")?.second && w.tabs[0].editor == editor);
+        let sel = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("First cursor")?;
+        ensure!(
+            sel.range.start == source.len(),
+            "First cursor {:?}",
+            sel.range
+        );
+        editor.update(cx, |e, cx| {
+            e.replace_text_in_range(None, "// TVA\n", window, cx)
+        });
+        Ok(())
+    })??;
+    index_key(view, "cmd-2", cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        let split = w.split.as_ref().context("Second pane")?;
+        let clone = split.mirror().context("Second editor")?;
+        ensure!(
+            w.tabs[0].dirty
+                && clone != &editor
+                && clone.read(cx).text(cx) == format!("{source}// TVA\n")
+        );
+        let sel = editor
+            .update(cx, |e, cx| e.selected_text_range(false, window, cx))
+            .context("Second cursor")?;
+        ensure!(sel.range == (0..3), "Second cursor {:?}", sel.range);
+        w.save(window, cx);
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    ensure!(std::fs::read_to_string(directory.join(path))? == format!("{source}// TVA\n"));
+    dispatch_editor_action(view, pane::JoinAll, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.split.is_none())?);
+    PEER_POINT.set(None);
+    dispatch_editor_action(view, pane::SplitDown::default(), cx).await?;
+    view.update_in(cx, |w, window, cx| {
+        window.dismiss_virtual_keyboard();
+        w.choose(next.into(), false, window, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.tabs.len() == 2
+                && w.active == 1
+                && w.split.as_ref().context("Two files")?.other_index(w) == Some(0)
+        );
+        window.dismiss_virtual_keyboard();
+        cx.notify();
+        Ok(())
+    })??;
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(450))
+        .await;
+    for _ in 0..15 {
+        if view.read_with(cx, |w, _| w.split.as_ref().and_then(|s| s.axis()).is_some())? {
+            break;
+        }
+        view.update_in(cx, |_, window, cx| {
+            window.dismiss_virtual_keyboard();
+            cx.notify()
+        })?;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(150))
+            .await;
+    }
+    view.update_in(cx, |w, window, _| {
+        eprintln!(
+            "ZED_IOS_PANES_GEOMETRY {:?} {:?} {:?}",
+            window.viewport_size(),
+            window.insets().safe_area,
+            w.split.as_ref().map(|s| (s.axis(), s.size))
+        );
+    })?;
+    if std::env::var_os("ZED_IOS_PANES_CAPTURE").is_some() {
+        eprintln!("ZED_IOS_PANES_VISIBLE");
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+    }
+    ensure!(
+        view.read_with(cx, |w, _| w.split.as_ref().and_then(|s| s.axis()).is_some())?,
+        "Pane area"
+    );
+    let origin = GRIP_POINT.get().context("Rendered grip")?;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    view.update_in(cx, |_, window, cx| {
+        window.on_next_frame(move |window, cx| {
+            use gpui::TouchPhase::*;
+            for (phase, distance) in [(Started, 0.), (Moved, 14.), (Moved, 48.), (Ended, 48.)] {
+                window.dispatch_event(
+                    gpui::PlatformInput::Touch(gpui::TouchEvent {
+                        id: gpui::TouchId(3),
+                        phase,
+                        position: origin + gpui::point(px(0.), px(distance)),
+                        predicted_position: None,
+                        force: None,
+                    }),
+                    cx,
+                );
+            }
+            let _ = tx.send(());
+        });
+        cx.notify();
+    })?;
+    rx.await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.split.as_ref().is_some_and(|s| s.ratio > 0.54))?,
+        "Touch resize"
+    );
+    dispatch_editor_action(view, workspace::ResetPaneSizes, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.split.as_ref().is_some_and(|s| s.ratio == 0.5))?,
+        "Reset size"
+    );
+    tap_control(view, &PEER_POINT, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.active == 0 && editor.focus_handle(cx).is_focused(window),
+            "Pane touch active={} point={:?}",
+            w.active,
+            PEER_POINT.get()
+        );
+        Ok(())
+    })??;
+    index_key(view, "shift-escape", cx).await?;
+    ensure!(view.read_with(cx, |w, _| {
+        w.split
+            .as_ref()
+            .is_some_and(|s| s.zoom && s.axis().is_none())
+    })?);
+    dispatch_editor_action(view, workspace::ActivateNextPane, cx).await?;
+    dispatch_editor_action(view, workspace::ToggleZoom, cx).await?;
+    dispatch_editor_action(view, workspace::SwapPaneAdjacent, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.active == 1
+        && w.split.as_ref().is_some_and(|s| !s.zoom && !s.second))?);
+    dispatch_editor_action(view, pane::JoinIntoNext, cx).await?;
+    dispatch_editor_action(view, pane::SplitAndMoveLeft, cx).await?;
+    view.update_in(cx, |w, window, cx| -> Result<()> {
+        ensure!(
+            w.split
+                .as_ref()
+                .is_some_and(|s| !s.second && s.other_index(w) == Some(0))
+        );
+        w.close(1, window, cx);
+        ensure!(w.split.is_none() && w.tabs.len() == 1 && w.tabs[0].editor == editor);
+        close_completion_file(w, window, cx)
+    })??;
+    for p in [path, next] {
+        std::fs::remove_file(directory.join(p))?;
+    }
+    eprintln!(
+        "ZED_IOS_PANES_OK shared buffer · two selections · save · touch · resize · reset · zoom · swap · join · move · close · size matrix"
+    );
+    Ok(())
+}
+
+type PaneSize = gpui::Size<gpui::Pixels>;
+thread_local! {
+    static PANE_FRAME:std::cell::Cell<Option<PaneSize>>=const{std::cell::Cell::new(None)};
+    static PAIR:std::cell::Cell<Option<(PaneSize,PaneSize)>>=const{std::cell::Cell::new(None)};
+}
+
+pub(super) fn pane_viewport(d: gpui::Div) -> gpui::Div {
+    d.when_some(PANE_FRAME.get(), |d, s| {
+        d.flex_none().w(s.width).h(s.height)
+    })
+}
+
+pub(super) fn measure_pair(d: gpui::Div) -> gpui::Div {
+    d.on_children_prepainted(|bounds, _, _| {
+        if let [first, _, last] = bounds.as_slice() {
+            PAIR.set(Some((first.size, last.size)))
+        }
+    })
+}
+
+async fn pane_transitions(
+    view: &gpui::WeakEntity<Workspace>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<()> {
+    for (width, height, axis) in [
+        (828., 504., Some(true)),
+        (624., 802., Some(false)),
+        (376., 526., None),
+        (638., 294., Some(true)),
+        (828., 504., Some(true)),
+    ] {
+        let size = gpui::size(px(width), px(height));
+        PANE_FRAME.set(Some(size));
+        PAIR.set(None);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        view.update_in(cx, |_, window, cx| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = tx.send(());
+                    });
+                    window.refresh();
+                });
+                window.refresh();
+            });
+            cx.notify();
+        })?;
+        rx.await?;
+        view.update_in(cx, |w, _, _| -> Result<()> {
+            let s = w.split.as_ref().context("Lost pane after resize")?;
+            ensure!(
+                s.size == size && s.axis() == axis && s.second && s.mirror().is_some(),
+                "Viewport {:?} expected {:?}",
+                s.size,
+                size
+            );
+            if let Some(across) = axis {
+                let (a, b) = PAIR.get().context("Both pane bounds")?;
+                if across {
+                    ensure!(
+                        a.height == size.height
+                            && b.height == size.height
+                            && a.width + b.width + px(16.) == size.width,
+                        "Columns {:?} {:?}",
+                        a,
+                        b
+                    );
+                } else {
+                    ensure!(
+                        a.width == size.width
+                            && b.width == size.width
+                            && a.height + b.height + px(16.) == size.height,
+                        "Rows {:?} {:?}",
+                        a,
+                        b
+                    );
+                }
+            }
+            Ok(())
+        })??;
+    }
+    PANE_FRAME.set(None);
+    view.update_in(cx, |_, _, cx| cx.notify())?;
+    eprintln!(
+        "ZED_IOS_PANES_LAYOUT_OK GPUI · 828x504 columns · 624x802 rows · 376x526 single · 638x294 columns · 828x504 columns"
+    );
     Ok(())
 }

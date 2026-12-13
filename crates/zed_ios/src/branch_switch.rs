@@ -192,6 +192,11 @@ impl Workspace {
                     }
                 }
                 let active = w.tabs.get(w.active).map(|tab| tab.path.clone());
+                let other = w
+                    .split
+                    .as_ref()
+                    .and_then(|s| s.other_index(w))
+                    .map(|i| w.tabs[i].path.clone());
                 for (path, text) in updates {
                     let Some(i) = w.tabs.iter().position(|tab| tab.path == path) else {
                         continue;
@@ -234,6 +239,7 @@ impl Workspace {
                     .iter()
                     .position(|tab| Some(&tab.path) == active.as_ref())
                     .unwrap_or_else(|| w.active.min(w.tabs.len().saturating_sub(1)));
+                w.reconnect_panes(active.as_deref(), other.as_deref(), window, cx);
                 match listing {
                     Ok((dir, entries)) => {
                         w.directory = dir;

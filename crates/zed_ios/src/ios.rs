@@ -345,7 +345,8 @@ struct Workspace {
     html_generation: u64,
     menu_open: bool,
     file_menu_open: bool,
-    git_menu: bool,
+    submenu: view::panes::Menu,
+    split: Option<view::panes::Split>,
     market: market::Market,
     history_queue: thread_history::Queue,
     settings: WorkspaceSettings,
@@ -414,7 +415,8 @@ impl Workspace {
             html_generation: 0,
             menu_open: false,
             file_menu_open: false,
-            git_menu: false,
+            submenu: Default::default(),
+            split: None,
             project: None,
             locals: Vec::new(),
             project_refresh: None,
@@ -1188,6 +1190,7 @@ impl Workspace {
                                 return;
                             }
                             this.invalidate_html();
+                            this.split = None;
                             this.tabs.clear();
                             this.skipped.clear();
                             this.active = 0;
@@ -1356,6 +1359,7 @@ impl Workspace {
         }
         if index != self.active {
             self.record_location(cx);
+            self.select_pane_tab(index, window, cx);
             self.invalidate_html();
         }
         self.menu_open = false;
@@ -1394,6 +1398,15 @@ impl Workspace {
         }
         if index == self.active {
             self.invalidate_html();
+        }
+        let other = self.split.as_ref().and_then(|s| s.other_index(self));
+        if index == self.active || other == Some(index) {
+            self.split = None;
+            if index == self.active
+                && let Some(peer) = other
+            {
+                self.active = peer;
+            }
         }
         let closed = self.tabs.remove(index).editor.entity_id();
         for tab in &mut self.tabs {
@@ -1920,6 +1933,7 @@ impl Workspace {
         self.entries = session.entries;
         self.skipped = session.skipped;
         // Theme and HTML restoration can finish while these tabs are still private.
+        self.split = None;
         self.tabs = tabs;
         self.sync_html(cx);
         for language in self.syntax_languages() {
@@ -2108,6 +2122,78 @@ pub fn run() -> Result<()> {
                     KeyBinding::new("cmd-s", workspace::Save { save_intent: None }, None),
                     KeyBinding::new("cmd-alt-s", workspace::SaveAll { save_intent: None }, None),
                     KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
+                    KeyBinding::new(
+                        "cmd-\\",
+                        workspace::pane::SplitRight::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("shift-escape", workspace::ToggleZoom, Some("Editor")),
+                    KeyBinding::new("cmd-1", workspace::ActivatePane(0), Some("Editor")),
+                    KeyBinding::new("cmd-2", workspace::ActivatePane(1), Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k right",
+                        workspace::pane::SplitRight::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-alt-right",
+                        workspace::pane::SplitRight::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k cmd-right",
+                        workspace::ActivatePaneRight,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k shift-right",
+                        workspace::SwapPaneRight,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k left",
+                        workspace::pane::SplitLeft::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-alt-left",
+                        workspace::pane::SplitLeft::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k cmd-left",
+                        workspace::ActivatePaneLeft,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("cmd-k shift-left", workspace::SwapPaneLeft, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k down",
+                        workspace::pane::SplitDown::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-alt-down",
+                        workspace::pane::SplitDown::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "cmd-k cmd-down",
+                        workspace::ActivatePaneDown,
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("cmd-k shift-down", workspace::SwapPaneDown, Some("Editor")),
+                    KeyBinding::new(
+                        "cmd-k up",
+                        workspace::pane::SplitUp::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new(
+                        "ctrl-alt-up",
+                        workspace::pane::SplitUp::default(),
+                        Some("Editor"),
+                    ),
+                    KeyBinding::new("cmd-k cmd-up", workspace::ActivatePaneUp, Some("Editor")),
+                    KeyBinding::new("cmd-k shift-up", workspace::SwapPaneUp, Some("Editor")),
                     KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
                     KeyBinding::new("ctrl--", workspace::GoBack, None),
                     KeyBinding::new("ctrl-_", workspace::GoForward, None),

@@ -1,8 +1,11 @@
 use super::*;
+#[path = "panes.rs"]
+pub(super) mod panes;
 #[path = "snippets_view.rs"]
 mod snippets_view;
 #[path = "tools_view.rs"]
 mod tools_view;
+use panes::Menu;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
 const LINE: u32 = 0x1d2026;
@@ -342,8 +345,10 @@ impl Workspace {
                 push("Enregistrer", PanelAction::File("save"));
                 push("Enregistrer sans formater", PanelAction::File("save-plain"));
             }
-            for (name, _, caption) in self.file_commands(false, cx) {
+            for (name, _, caption) in self.file_commands(false, false, cx) {
                 if !read_only
+                    || name.contains("::")
+                    || name == "axis"
                     || Method::from_command(name).is_some()
                     || matches!(
                         name,
@@ -1079,7 +1084,20 @@ impl Workspace {
                 move |workspace, window, cx| workspace.edit(key, window, cx),
             ));
         }
-        let mut content = if tiny { body } else { body.child(tabs) };
+        let visible_pair = self.split.as_ref().is_some_and(|s| {
+            s.axis().is_some()
+                && self.tabs.len()
+                    <= if s.other_index(self) == Some(self.active) {
+                        1
+                    } else {
+                        2
+                    }
+        });
+        let mut content = if tiny || visible_pair {
+            body
+        } else {
+            body.child(tabs)
+        };
         if let Some(progress) = self.html_progress() {
             content = content.child(
                 div()
@@ -1191,12 +1209,17 @@ impl Workspace {
         };
         content
             .child(
-                field
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .capture_any_mouse_down(request_keyboard)
-                    .child(active.editor.clone()),
+                self.pane_field(
+                    field
+                        .flex()
+                        .min_w_0()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .capture_any_mouse_down(request_keyboard)
+                        .child(active.editor.clone()),
+                    cx,
+                ),
             )
             .children(self.blame_footer(cx))
             .when(show_keys, |element| {
@@ -1222,9 +1245,15 @@ impl Workspace {
     fn file_commands(
         &self,
         show_keys: bool,
+        grouped: bool,
         cx: &App,
     ) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut commands = Vec::new();
+        if grouped {
+            commands.push(("panes-menu", "split", "Volets…"));
+        } else {
+            commands.extend(self.pane_options());
+        }
         if self.html_active() {
             commands.push(("complete", "code", "Compléter"));
             commands.push(("check", "check", "Vérifier"));
@@ -1269,7 +1298,7 @@ impl Workspace {
             commands.push(("word-completion", "code", "Mots du fichier"));
         }
         if self.git_supported() {
-            if self.file_menu_open {
+            if grouped {
                 commands.push(("git-menu", "git_branch", "Git du fichier…"));
             } else {
                 commands.extend(self.git_file_commands());
@@ -1382,13 +1411,25 @@ impl Workspace {
     }
 
     fn run_file_command(&mut self, command: &'static str, window: &mut Window, cx: &mut Cx) {
-        if matches!(command, "git-menu" | "git-return") {
-            self.git_menu = command == "git-menu";
+        if matches!(command, "git-menu" | "git-return" | "panes-menu") {
+            self.submenu = match command {
+                "git-menu" => Menu::Git,
+                "panes-menu" => Menu::Panes,
+                _ => Menu::File,
+            };
             cx.notify();
             return;
         }
         self.file_menu_open = false;
-        self.git_menu = false;
+        self.submenu = Menu::File;
+        if command == "axis"
+            || self
+                .pane_options()
+                .iter()
+                .any(|(name, _, _)| *name == command)
+        {
+            return self.pane_command(command, window, cx);
+        }
         if let Some(method) = Method::from_command(command) {
             self.navigate_symbol(method, window, cx);
             return;
@@ -1481,12 +1522,16 @@ impl Workspace {
                     .child(tab.path.clone()),
             );
         }
-        let options = if self.git_menu && self.git_supported() {
+        let options = if self.submenu == Menu::Panes {
+            let mut list = self.pane_options();
+            list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
+            list
+        } else if self.submenu == Menu::Git && self.git_supported() {
             let mut list = self.git_file_commands();
             list.insert(0, ("git-return", "arrow_left", "Menu du fichier"));
             list
         } else {
-            self.file_commands(show_keys, cx)
+            self.file_commands(show_keys, true, cx)
         };
         for (command, glyph, caption) in options {
             menu = menu.child(
@@ -2309,7 +2354,7 @@ impl Render for Workspace {
                     ))
                     .on_click(cx.listener(|workspace, _, _, cx| {
                         workspace.menu_open = false;
-                        workspace.git_menu = false;
+                        workspace.submenu = Menu::File;
                         workspace.file_menu_open = !workspace.file_menu_open;
                         cx.notify();
                     })),
@@ -2447,74 +2492,75 @@ impl Render for Workspace {
                 },
             ))
             .when(self.tabs.get(self.active).is_some(), |d| {
-                d.capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
-                    if w.form.is_none() {
-                        cx.stop_propagation();
-                        w.thread_command("thread-new", window, cx)
-                    } else {
-                        cx.propagate()
-                    }
-                }))
-                .capture_action(cx.listener(
-                    |w, _: &thread_history::ToggleThreadHistory, window, cx| {
+                panes::actions(d, cx)
+                    .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
                         if w.form.is_none() {
                             cx.stop_propagation();
-                            w.thread_command("thread-history", window, cx)
+                            w.thread_command("thread-new", window, cx)
                         } else {
                             cx.propagate()
                         }
-                    },
-                ))
-                .capture_action(cx.listener(
-                    |w, _: &zed_actions::agents_sidebar::FocusSidebarFilter, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-filter", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    },
-                ))
-                .capture_action(cx.listener(
-                    |w, _: &thread_history::RenameSelectedThread, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-name", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    },
-                ))
-                .capture_action(cx.listener(
-                    |w, _: &thread_history::ArchiveSelectedThread, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-archive", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    },
-                ))
-                .capture_action(cx.listener(
-                    |w, _: &thread_history::CopyThreadToClipboard, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-copy", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    },
-                ))
-                .capture_action(cx.listener(
-                    |w, _: &thread_history::RemoveSelectedThread, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-delete", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    },
-                ))
+                    }))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::ToggleThreadHistory, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-history", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &zed_actions::agents_sidebar::FocusSidebarFilter, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-filter", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::RenameSelectedThread, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-name", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::ArchiveSelectedThread, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-archive", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::CopyThreadToClipboard, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-copy", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::RemoveSelectedThread, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.thread_command("thread-delete", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
             })
             .capture_action(cx.listener(|w, _: &git::Clone, window, cx| {
                 if w.form.is_none() {
@@ -3156,6 +3202,7 @@ impl PanelAction {
             Self::File("save-all") => "workspace::SaveAll".into(),
             Self::File("save-plain") => "workspace::SaveWithoutFormat".into(),
             Self::File("copy-as") => "workspace::SaveAs".into(),
+            Self::File(command) if command.contains("::") => command.into(),
             Self::File(command) if Method::from_command(command).is_some() => command.into(),
             Self::File(command) => format!("workspace::{command}"),
             Self::Navigate(Panel::Git) => "git_panel::ToggleFocus source control".into(),
@@ -3175,6 +3222,7 @@ impl PanelAction {
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
             Self::File("forward") => Some("⌃⇧−"),
+            Self::File(command) if command.contains("::") => command.into(),
             Self::File(command) if Method::from_command(command).is_some() => {
                 Method::from_command(command).map(|method| method.shortcut())
             }

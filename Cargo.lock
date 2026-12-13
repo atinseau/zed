@@ -24024,6 +24024,7 @@ dependencies = [
  "sqlez",
  "svg_preview",
  "tabular_data_preview",
+ "task",
  "tempfile",
  "theme",
  "theme_settings",

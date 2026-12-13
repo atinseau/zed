@@ -21,6 +21,8 @@ pub(crate) mod recents;
 pub(crate) mod remote_session;
 #[path = "tab_session.rs"]
 pub(crate) mod tab_session;
+#[path = "tasks.rs"]
+pub(crate) mod tasks;
 #[path = "thread_history.rs"]
 mod thread_history;
 use anyhow::{Context as _, Result, ensure};
@@ -200,6 +202,7 @@ impl Document {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Tasks,
     Search,
     Git,
     Agent,
@@ -383,6 +386,7 @@ impl Session {
 
 struct Workspace {
     previous_drafts: Vec<std::path::PathBuf>,
+    jobs: tasks::Jobs,
     git_report: Option<source_control::Report>,
     git_error: String,
     html_items: Vec<html::Item>,
@@ -468,6 +472,7 @@ impl Workspace {
             snippet_sheet: None,
             settings,
             position_task: None,
+            jobs: tasks::Jobs::default(),
             git_report: None,
             git_error: String::new(),
             profiles: Profiles::default(),
@@ -1573,7 +1578,7 @@ impl Workspace {
                         }
                     }
                     Ok(
-                        Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                        Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Some(item) = identity {
@@ -2464,6 +2469,7 @@ impl Workspace {
         self.history = Default::default();
         self.tree_selection = None;
         self.tree_menu = false;
+        self.jobs = tasks::Jobs::default();
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
@@ -2837,6 +2843,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
+        KeyBinding::new("cmd-shift-r", zed_actions::Spawn::modal(), Some("Editor")),
+        KeyBinding::new("cmd-alt-r", zed_actions::Rerun::default(), Some("Editor")),
         KeyBinding::new("cmd-y", git::StageFile, Some("Editor")),
         KeyBinding::new("cmd-f8", editor::actions::GoToHunk,Some("Editor")),
         KeyBinding::new("cmd-shift-f8",editor::actions::GoToPreviousHunk,Some("Editor")),
@@ -3186,7 +3194,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             },
             None,
         ),
-        KeyBinding::new("cmd-shift-r", ShowServers, None),
+        KeyBinding::new("cmd-ctrl-shift-r", ShowServers, None),
         KeyBinding::new("cmd-shift-p", ShowActions, None),
     ]);
     view::preview::embedded::bind(cx);

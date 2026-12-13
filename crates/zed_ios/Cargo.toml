@@ -31,6 +31,7 @@ extension.workspace = true
 futures.workspace = true
 fuzzy_nucleo.workspace = true
 workspace.workspace = true
+task.workspace = true
 search.workspace = true
 vim.workspace = true
 vim_mode_setting.workspace = true

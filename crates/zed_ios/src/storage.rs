@@ -753,6 +753,17 @@ pub enum Reply {
     Trust(String),
     Git(source_control::Report),
     Navigation(crate::ios::semantic::Report),
+    TaskComplete,
+}
+
+pub fn tasks_enabled(server: &Remote) -> bool {
+    paired().is_some_and(|pair| {
+        pair.tasks
+            && server
+                .paired_project
+                .as_ref()
+                .is_some_and(|p| p.id == pair.project_id)
+    })
 }
 
 pub fn paired_request(server: &Remote, request: ssh::PairedRequest) -> Result<Reply> {
@@ -945,6 +956,8 @@ pub(crate) fn check_regressions() -> Result<()> {
 
 #[derive(Deserialize)]
 pub struct Pairing {
+    #[serde(default)]
+    pub tasks: bool,
     pub server: Remote,
     pub pin: String,
     pub expires: u64,

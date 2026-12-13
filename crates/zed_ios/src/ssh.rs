@@ -185,6 +185,7 @@ async fn create(
 }
 
 pub enum PairedRequest {
+    Tasks(crate::ios::tasks::Request),
     Trash(storage::TrashRequest),
     Git(crate::source_control::Request),
     Navigation(crate::ios::semantic::Request),
@@ -248,6 +249,7 @@ async fn request(
         let subsystem = match &service {
             Some(PairedRequest::Trash(_)) => "zed-trash",
             Some(PairedRequest::Git(_)) => "zed-git",
+            Some(PairedRequest::Tasks(_)) => "zed-tasks",
             Some(PairedRequest::Navigation(_)) => "zed-navigation",
             None => "sftp",
         };
@@ -256,8 +258,11 @@ async fn request(
     })
     .await
     .context("Délai SSH dépassé")??;
-    let result = if let Some(request) = service {
+    let result = if let Some(PairedRequest::Tasks(request)) = service {
+        request.exchange(stream).await
+    } else if let Some(request) = service {
         let (data, limit, service_name) = match &request {
+            PairedRequest::Tasks(_) => unreachable!(),
             PairedRequest::Trash(q) => (serde_json::to_vec(q)?, 16384, "Corbeille"),
             PairedRequest::Git(q) => (serde_json::to_vec(q)?, 16384, "Git"),
             PairedRequest::Navigation(q) => (serde_json::to_vec(q)?, 4 * 1024 * 1024, "Navigation"),
@@ -278,6 +283,7 @@ async fn request(
             let mut data = vec![0; size];
             stream.read_exact(&mut data).await?;
             let result = match request {
+                PairedRequest::Tasks(_) => unreachable!(),
                 PairedRequest::Trash(_) => {
                     serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Trash)
                 }

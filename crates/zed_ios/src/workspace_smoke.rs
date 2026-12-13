@@ -7339,6 +7339,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-img-") {
         return picture_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-task-") {
+        return task_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-merge-") {
         return merge_smoke::run(view, mode, id, cx).await;
     }
@@ -9641,3 +9644,5 @@ pub(super) mod merge_smoke;
 mod modal_smoke;
 #[path = "prediction_smoke.rs"]
 mod prediction_smoke;
+#[path = "task_smoke.rs"]
+pub(super) mod task_smoke;

@@ -9,6 +9,8 @@ pub(super) mod picture;
 pub(super) mod preview;
 #[path = "snippets_view.rs"]
 mod snippets_view;
+#[path = "task_view.rs"]
+mod task_view;
 #[path = "tools_view.rs"]
 mod tools_view;
 use panes::Menu;
@@ -363,8 +365,10 @@ impl Workspace {
             if matches!(
                 self.form,
                 Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
-            ) || matches!(self.panel, Panel::Git | Panel::Agent | Panel::Search)
-            {
+            ) || matches!(
+                self.panel,
+                Panel::Tasks | Panel::Git | Panel::Agent | Panel::Search
+            ) {
                 300.
             } else if self.panel == Panel::Extensions {
                 270.
@@ -447,6 +451,7 @@ impl Workspace {
                             | "blame-refresh"
                             | "snippets"
                             | "check"
+                            | "tasks"
                             | "go-line"
                             | "outline"
                             | "project-symbols"
@@ -483,6 +488,9 @@ impl Workspace {
                     "Chercher dans le projet",
                     PanelAction::Navigate(Panel::Search),
                 );
+                if self.jobs.last.is_some() {
+                    push("Relancer la dernière tâche", PanelAction::File("rerun"));
+                }
                 push("Git", PanelAction::Navigate(Panel::Git));
                 if self.git_supported() {
                     push("Changer de branche", PanelAction::File("branches"));
@@ -645,6 +653,7 @@ impl Workspace {
             return self.finder_panel(panel, header, cx);
         }
         match self.panel {
+            Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
             Panel::Git => return self.git_panel(panel, header, cx),
             Panel::Agent => return self.agent_panel(panel, header, cx),
@@ -1413,7 +1422,11 @@ impl Workspace {
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
-                        Panel::Actions | Panel::Git | Panel::Agent | Panel::Search => {}
+                        Panel::Tasks
+                        | Panel::Actions
+                        | Panel::Git
+                        | Panel::Agent
+                        | Panel::Search => {}
                     }
                     cx.notify();
                 },
@@ -1855,6 +1868,7 @@ impl Workspace {
         }) {
             commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
         }
+        commands.push(("tasks", "play_outlined", "Tâches du projet…"));
         let predictions = self.prediction_options(cx);
         if grouped {
             if !predictions.is_empty() {
@@ -2198,6 +2212,8 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            "tasks" => self.open_jobs(&zed_actions::Spawn::modal(), window, cx),
+            "rerun" => self.rerun_job(&zed_actions::Rerun::default(), window, cx),
             "go-line" => self.present(Form::GoToLine, window, cx),
             "recents" => self.open_recents(&Default::default(), window, cx),
             "quick-open" => self.open_finder(&Default::default(), window, cx),
@@ -3194,9 +3210,11 @@ impl Workspace {
             (Panel::Agent, "agent", "zed_agent", "Agent"),
             (Panel::Extensions, "extensions", "blocks", "Extensions"),
             (Panel::Servers, "servers", "server", "SSH"),
+            (Panel::Tasks, "tasks", "play_outlined", "Tâches"),
             (Panel::Actions, "actions", "command", "Actions"),
         ] {
             if (matches!(page, Panel::Files | Panel::Git) && self.project.is_none())
+                || (page == Panel::Tasks && (!self.tabs.is_empty() || self.project.is_none()))
                 || (page == Panel::Actions && self.tabs.is_empty())
             {
                 continue;
@@ -3225,7 +3243,11 @@ impl Workspace {
                     .child(icon(glyph, if selected { BLUE } else { TEXT }))
                     .child(div().truncate().child(text))
                     .on_click(cx.listener(move |workspace, _, window, cx| {
-                        workspace.toggle(page, window, cx)
+                        if page == Panel::Tasks {
+                            workspace.open_jobs(&zed_actions::Spawn::modal(), window, cx);
+                        } else {
+                            workspace.toggle(page, window, cx)
+                        }
                     })),
             );
         }
@@ -4321,6 +4343,18 @@ impl Render for Workspace {
                     workspace.open_remote_action(action, window, cx)
                 }),
             )
+            .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {
+                if w.form.is_none() {
+                    cx.stop_propagation();
+                    w.open_jobs(action, window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|w, action: &zed_actions::Rerun, window, cx| {
+                if w.form.is_none() {
+                    cx.stop_propagation();
+                    w.rerun_job(action, window, cx);
+                }
+            }))
             .on_action(cx.listener(|workspace, _: &ShowServers, window, cx| {
                 workspace.toggle(Panel::Servers, window, cx)
             }))
@@ -4527,6 +4561,8 @@ impl PanelAction {
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
+            Self::File("tasks") => "task::Spawn".into(),
+            Self::File("rerun") => "task::Rerun".into(),
             Self::File("clone") => "git::Clone".into(),
             Self::File("fetch") => "git::Fetch".into(),
             Self::File("push") => "git::Push".into(),

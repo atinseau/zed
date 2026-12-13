@@ -990,8 +990,11 @@ impl Workspace {
 
 #[cfg(target_env = "sim")]
 fn check_transfer_deadline() -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+    // Allow for simulator scheduling and connection setup while keeping the
+    // full response five times longer than the total request deadline.
+    let deadline = Duration::from_secs(1);
     let mut market = Market::default();
     ensure!(market.submit_search("cat".into()).is_some());
     ensure!(market.submit_search("html".into()).is_none());
@@ -1002,29 +1005,44 @@ fn check_transfer_deadline() -> Result<()> {
         let mut sent = 0;
         let server = async {
             let (mut socket, _) = listener.accept().await?;
+            socket.set_nodelay(true)?;
+            // An unsolicited response can race the client's first request.
+            let mut headers = BufReader::new(&mut socket).lines();
+            loop {
+                let line = headers
+                    .next_line()
+                    .await?
+                    .context("Incomplete HTTP request")?;
+                if line.is_empty() {
+                    break;
+                }
+            }
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
                 .await?;
             for _ in 0..100 {
                 socket.write_all(b"x").await?;
                 sent += 1;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(deadline / 20).await;
             }
             Ok::<_, anyhow::Error>(())
         };
         let response = tokio::select! {
-            result = transfer(request, Duration::from_millis(200)) => result,
+            result = transfer(request, deadline) => result,
             result = server => {
                 result?;
                 anyhow::bail!("transfer exceeded deadline")
             }
         };
-        ensure!(sent > 1);
+        let error = response
+            .err()
+            .context("Transfer completed despite deadline")?;
         ensure!(
-            response
-                .err()
-                .is_some_and(|error| error.to_string().contains("Délai"))
+            error.to_string().contains("Délai"),
+            "Unexpected transfer error after {sent} bytes: {error:#}"
         );
+        ensure!(sent > 1 && sent < 100, "Deadline after {sent}/100 bytes");
+        eprintln!("Extension transfer timed out after {sent}/100 bytes");
         Ok(())
     })?;
     let query = market.finish().context("missing queued search")?;

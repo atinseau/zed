@@ -89,6 +89,10 @@ pub(super) fn remote_detail(remote: &Remote) -> String {
     format!("{}@{}\n{}", remote.user, remote.endpoint(), remote.root)
 }
 
+pub(super) fn close_prompt(path: &str) -> String {
+    format!("Fermer {path} ?")
+}
+
 fn file_icon(name: &str) -> gpui::Svg {
     match languages::suffix(name) {
         "rs" => icon("file_rust", ORANGE),
@@ -936,7 +940,8 @@ impl Workspace {
                         div()
                             .px_2()
                             .py_1()
-                            .child(format!("Fermer {} ?", leaf(path))),
+                            .whitespace_normal()
+                            .child(close_prompt(path)),
                     )
                     .child(
                         row()

@@ -255,6 +255,16 @@ fn close_dirty_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    for path in ["src/index.html", "test/index.html"] {
+        workspace.open_document(path.into(), String::new(), window, cx);
+        workspace.tabs[workspace.active].dirty = true;
+        workspace.close(workspace.active, window, cx);
+        let Some(Form::Close(_, target)) = &workspace.form else {
+            anyhow::bail!("Missing discard prompt")
+        };
+        ensure!(view::close_prompt(target) == format!("Fermer {path} ?"));
+        workspace.dismiss(window, cx);
+    }
     workspace.open_document("draft".into(), "mixed\r\nlines\n".into(), window, cx);
     let index = workspace.active;
     let editor = workspace.tabs[index].editor.clone();

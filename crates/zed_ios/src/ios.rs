@@ -83,6 +83,8 @@ struct Document {
     // Saving a single line removes all separators from the conflict base.
     line_endings: LineEndings,
     dirty: bool,
+    query: String,
+    find_draft: Option<Entity<Editor>>,
     _subscription: gpui::Subscription,
 }
 impl Document {
@@ -269,7 +271,6 @@ struct Workspace {
     form: Option<Form>,
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
-    query: String,
 }
 
 fn take_return(text: &mut String, inserted: &str, marked: bool) -> Result<bool> {
@@ -323,7 +324,6 @@ impl Workspace {
             form: None,
             input,
             input_events: None,
-            query: String::new(),
         }
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -350,6 +350,15 @@ impl Workspace {
         });
         cx.notify();
     }
+    fn suspend_find(&mut self) {
+        if matches!(self.form, Some(Form::Find))
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            // Keep the native field, including its selection and undo history, with its document.
+            tab.find_draft = Some(self.input.clone());
+        }
+    }
+
     fn present(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -364,14 +373,24 @@ impl Workspace {
             Form::Folder => "Nom du dossier",
             Form::Trust(..) | Form::Close(..) => "",
         };
-        self.input = cx.new(|cx| {
-            let mut field = Editor::single_line(window, cx);
-            field.set_placeholder_text(hint, window, cx);
-            if matches!(form, Form::Find) {
-                field.set_text(self.query.clone(), window, cx);
-            }
-            field
-        });
+        self.suspend_find();
+        let mut target = self
+            .tabs
+            .get_mut(self.active)
+            .filter(|_| matches!(form, Form::Find));
+        self.input =
+            if let Some(field) = target.as_deref_mut().and_then(|tab| tab.find_draft.take()) {
+                field
+            } else {
+                cx.new(|cx| {
+                    let mut field = Editor::single_line(window, cx);
+                    field.set_placeholder_text(hint, window, cx);
+                    if let Some(tab) = target {
+                        field.set_text(tab.query.clone(), window, cx);
+                    }
+                    field
+                })
+            };
         self.input_events = None;
         if !matches!(form, Form::Trust(..) | Form::Close(..)) {
             self.input_events = Some(cx.subscribe_in(
@@ -504,7 +523,10 @@ impl Workspace {
             }
             Form::Find => {
                 ensure!(!text.is_empty(), "Saisissez le texte à rechercher");
-                let tab = self.tabs.get(self.active).context("Ouvrez un fichier")?;
+                let tab = self
+                    .tabs
+                    .get_mut(self.active)
+                    .context("Ouvrez un fichier")?;
                 let full = tab.editor.read(cx).text(cx);
                 let selection = tab.editor.update(cx, |editor, cx| {
                     editor
@@ -512,7 +534,7 @@ impl Workspace {
                         .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
                         .range()
                 });
-                let start = if text == self.query
+                let start = if text == tab.query
                     && full.get(selection.start.0..selection.end.0) == Some(text.as_str())
                 {
                     selection.end.0
@@ -525,7 +547,7 @@ impl Workspace {
                     .map(|offset| offset + start)
                     .or_else(|| full.find(&text))
                     .context("Aucun résultat")?;
-                self.query = text;
+                tab.query = text;
                 tab.editor.update(cx, |editor, cx| {
                     editor.change_selections(
                         editor::SelectionEffects::scroll(Autoscroll::center()).unfold(),
@@ -533,7 +555,7 @@ impl Workspace {
                         cx,
                         |selections| {
                             selections.select_ranges([editor::MultiBufferOffset(offset)
-                                ..editor::MultiBufferOffset(offset + self.query.len())]);
+                                ..editor::MultiBufferOffset(offset + tab.query.len())]);
                         },
                     );
                 });
@@ -1001,6 +1023,8 @@ impl Workspace {
             line_endings: text.line_endings,
             base: text.base,
             dirty: false,
+            query: String::new(),
+            find_draft: None,
             _subscription: subscription,
         }
     }
@@ -1105,7 +1129,10 @@ impl Workspace {
     }
 
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() {
+        let browsing_actions =
+            panel == Panel::Actions && Self::wide(window) && matches!(self.form, Some(Form::Find));
+        if self.form.is_some() && !browsing_actions {
+            self.suspend_find();
             self.dismiss(window, cx);
         }
         if panel == Panel::Projects {

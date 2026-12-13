@@ -183,6 +183,7 @@ fn check_documents(
     line_endings(workspace, window, cx)?;
     unreadable_settings(workspace, window, cx)?;
     failed_profile_write(workspace, window, cx)?;
+    resume_find(workspace, window, cx)?;
     literal_find(workspace, window, cx)?;
     folded_targets(workspace, window, cx)?;
     full_directory(workspace, window, cx)?;
@@ -441,6 +442,65 @@ fn failed_profile_write(
     let write = settings.begin_change(|candidate| candidate.servers.clear())?;
     ensure!(settings.finish_change(write.write(fail)).is_err());
     ensure!(settings.servers == [remote] && settings.pins.len() == 1);
+    Ok(())
+}
+
+fn resume_find(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    workspace.open_document(
+        "postures.txt".into(),
+        "repere un\n🦀\nrepere deux".into(),
+        window,
+        cx,
+    );
+    let original = workspace.active;
+    workspace.present(Form::Find, window, cx);
+    workspace
+        .input
+        .update(cx, |field, cx| field.set_text("repere", window, cx));
+    workspace.apply(window, cx)?;
+    workspace.input.update(cx, |field, cx| {
+        field.set_text("repere deux", window, cx);
+        field.set_selected_text_range(7..11, window, cx);
+    });
+    workspace.toggle(Panel::Actions, window, cx);
+    if Workspace::wide(window) {
+        ensure!(matches!(workspace.form, Some(Form::Find)));
+        workspace.toggle(Panel::Files, window, cx);
+    }
+    ensure!(workspace.form.is_none());
+    workspace.open_document("elsewhere.txt".into(), String::new(), window, cx);
+    workspace.present(Form::Find, window, cx);
+    ensure!(workspace.input.read(cx).text(cx).is_empty());
+    workspace.dismiss(window, cx);
+    workspace.activate(original, window, cx);
+    workspace.present(Form::Find, window, cx);
+    ensure!(workspace.input.read(cx).text(cx) == "repere deux");
+    ensure!(
+        workspace
+            .input
+            .update(cx, |field, cx| field.selected_text_range(false, window, cx))
+            .map(|selection| selection.range)
+            == Some(7..11)
+    );
+    workspace.apply(window, cx)?;
+    ensure!(
+        workspace.tabs[original]
+            .editor
+            .update(cx, |editor, cx| editor
+                .selected_text_range(false, window, cx))
+            .map(|selection| selection.range)
+            == Some(13..24)
+    );
+    workspace.dismiss(window, cx);
+    workspace.close(original, window, cx);
+    workspace.open_document("postures.txt".into(), String::new(), window, cx);
+    workspace.present(Form::Find, window, cx);
+    ensure!(workspace.input.read(cx).text(cx).is_empty());
+    workspace.dismiss(window, cx);
     Ok(())
 }
 

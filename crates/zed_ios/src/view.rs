@@ -204,6 +204,14 @@ impl Workspace {
         })
         .detach();
     }
+    fn panel_width(&self) -> gpui::Pixels {
+        px(if self.panel == Panel::Extensions {
+            270.
+        } else {
+            214.
+        })
+    }
+
     fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
         let mut header = row()
             .h(px(43.))
@@ -225,15 +233,7 @@ impl Workspace {
             .bg(rgb(PANEL))
             .border_r_1()
             .border_color(rgb(LINE))
-            .when(wide, |element| {
-                element
-                    .w(px(if self.panel == Panel::Extensions {
-                        270.
-                    } else {
-                        214.
-                    }))
-                    .flex_none()
-            })
+            .when(wide, |element| element.w(self.panel_width()).flex_none())
             .when(!wide, |element| element.flex_1().min_w_0());
         match self.panel {
             Panel::Extensions => {
@@ -860,6 +860,10 @@ impl Workspace {
         menu
     }
     fn command(&mut self, name: &str, window: &mut Window, cx: &mut Cx) {
+        if matches!(self.form, Some(Form::Find)) {
+            self.suspend_find();
+            self.dismiss(window, cx);
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -1303,11 +1307,7 @@ impl Render for Workspace {
             center = center.child(self.editor_view(
                 width
                     - if wide && show_panel {
-                        px(if self.panel == Panel::Extensions {
-                            270.
-                        } else {
-                            214.
-                        })
+                        self.panel_width()
                     } else {
                         px(0.)
                     },
@@ -1330,9 +1330,17 @@ impl Render for Workspace {
         if self.form.is_some() && !closing {
             // Keep the search target and source panel visible without allowing
             // a background tap to change the destination of an open form.
-            center = center
-                .relative()
-                .child(div().absolute().inset_0().occlude());
+            let browsing_actions = wide
+                && show_panel
+                && self.panel == Panel::Actions
+                && matches!(self.form, Some(Form::Find));
+            center = center.relative().child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(browsing_actions, |overlay| overlay.left(self.panel_width()))
+                    .occlude(),
+            );
         }
         surface = surface.child(center);
 

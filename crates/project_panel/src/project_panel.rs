@@ -1292,9 +1292,11 @@ impl ProjectPanel {
                             .when(!should_hide_rename, |menu| {
                                 menu.separator().action("Rename", Box::new(Rename))
                             })
-                            .when(!is_root && !is_collab, |menu| {
-                                menu.action("Trash", Box::new(Trash { skip_prompt: false }))
-                            })
+                            // iOS has no trash for the files of the app.
+                            .when(
+                                !is_root && !is_collab && !(cfg!(target_os = "ios") && is_local),
+                                |menu| menu.action("Trash", Box::new(Trash { skip_prompt: false })),
+                            )
                             .when(!is_root, |menu| {
                                 menu.action("Delete", Box::new(Delete { skip_prompt: false }))
                             })

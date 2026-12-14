@@ -966,7 +966,7 @@ impl SettingsStore {
     }
 
     /// Parses the default settings JSON and folds any `dev`/`nightly`/`preview`/`stable`
-    /// release-channel overrides and `macos`/`linux`/`windows` platform overrides into
+    /// release-channel overrides and `macos`/`linux`/`windows`/`ios` platform overrides into
     /// the returned [`SettingsContent`].
     ///
     /// Unlike user settings, default settings are used directly as the base for all
@@ -1901,6 +1901,25 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false },
             "dev override from default settings should apply",
+        );
+    }
+
+    #[test]
+    fn test_default_settings_ios_overrides() {
+        let defaults = UserSettingsContent::parse_json_with_comments(&default_settings()).unwrap();
+        let ios = defaults
+            .platform_overrides
+            .get_by_key("ios")
+            .expect("default settings should have an ios block");
+        assert_eq!(
+            ios.tabs.as_ref().and_then(|tabs| tabs.show_close_button),
+            Some(crate::ShowCloseButton::Always),
+        );
+        assert_eq!(
+            ios.preview_tabs
+                .as_ref()
+                .and_then(|preview_tabs| preview_tabs.enable_preview_from_project_panel),
+            Some(false),
         );
     }
 

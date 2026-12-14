@@ -2972,6 +2972,17 @@
       },
     },
   },
+  // Settings overrides to use when using iOS.
+  "ios": {
+    "tabs": {
+      // A touch screen cannot hover a tab to reveal its close button.
+      "show_close_button": "always",
+    },
+    "preview_tabs": {
+      // A preview tab stays open only after a double click, which is unusual on a touch screen.
+      "enable_preview_from_project_panel": false,
+    },
+  },
   // Settings overrides to use when using Linux.
   "linux": {},
   // Settings overrides to use when using macOS.

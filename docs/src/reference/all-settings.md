@@ -7600,7 +7600,7 @@ To preview and enable a settings profile, open the command palette via {#kb comm
 Apply settings only on a specific operating system or release channel by nesting them under these keys in your user settings:
 
 - `stable` or `preview`: applies only to that release channel.
-- `linux`, `macos`, or `windows`: applies only to that operating system.
+- `ios`, `linux`, `macos`, or `windows`: applies only to that operating system.
 
 When the same setting is set in several places, Zed applies them in this order, with later layers taking precedence:
 

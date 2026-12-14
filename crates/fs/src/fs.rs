@@ -27,7 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 use std::mem::MaybeUninit;
 
 use async_tar::Archive;
@@ -251,6 +251,7 @@ struct TrashedEntry {
     pub original_parent: PathBuf,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl From<trash::TrashItem> for TrashedEntry {
     fn from(item: trash::TrashItem) -> Self {
         Self {
@@ -261,6 +262,7 @@ impl From<trash::TrashItem> for TrashedEntry {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl TrashedEntry {
     fn into_trash_item(self) -> trash::TrashItem {
         trash::TrashItem {
@@ -289,6 +291,7 @@ pub enum TrashRestoreError {
     Unknown { description: String },
 }
 
+#[cfg(not(target_os = "ios"))]
 impl From<trash::Error> for TrashRestoreError {
     fn from(err: trash::Error) -> Self {
         match err {
@@ -524,7 +527,7 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
 }
 
 impl FileHandle for std::fs::File {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn current_path(&self, _: &Arc<dyn Fs>) -> Result<PathBuf> {
         use std::{
             ffi::{CStr, OsStr},
@@ -723,12 +726,12 @@ impl RealFs {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 fn rename_without_replace(source: &Path, target: &Path) -> io::Result<()> {
     let source = path_to_c_string(source)?;
     let target = path_to_c_string(target)?;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let result = unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
 
     #[cfg(target_os = "linux")]
@@ -770,7 +773,7 @@ fn rename_without_replace(source: &Path, target: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::last_os_error())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 fn path_to_c_string(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(
@@ -927,7 +930,12 @@ impl Fs for RealFs {
         }
 
         let use_metadata_fallback = {
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "windows"
+            ))]
             {
                 let source = source.to_path_buf();
                 let target = target.to_path_buf();
@@ -960,7 +968,12 @@ impl Fs for RealFs {
                 }
             }
 
-            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "windows"
+            )))]
             {
                 // For platforms which do not have an atomic no-overwrite rename yet.
                 true
@@ -1045,6 +1058,7 @@ impl Fs for RealFs {
         Ok(locked.then(|| FileLock::new(file)))
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn trash(&self, path: &Path, _options: RemoveOptions) -> Result<TrashId> {
         // We must make the path absolute or trash will make a weird abomination
         // of the zed working directory (not usually the worktree) and whatever
@@ -1060,6 +1074,15 @@ impl Fs for RealFs {
             .into();
 
         Ok(self.trash.lock().insert(entry))
+    }
+
+    // iOS apps have no system trash: their files live in the app's sandbox.
+    #[cfg(target_os = "ios")]
+    async fn trash(&self, path: &Path, _options: RemoveOptions) -> Result<TrashId> {
+        anyhow::bail!(
+            "Could not trash {}: iOS has no system trash",
+            path.display()
+        )
     }
 
     async fn open_sync(&self, path: &Path) -> Result<Box<dyn ReadSeek + Send + Sync>> {
@@ -1564,6 +1587,7 @@ impl Fs for RealFs {
             .map(|entry| entry.original_parent.join(&entry.name))
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn restore(&self, trash_id: TrashId) -> std::result::Result<PathBuf, TrashRestoreError> {
         let trashed_entry = self
             .trash
@@ -1586,6 +1610,14 @@ impl Fs for RealFs {
         rx.await.expect("Restore all never panics")?;
         self.trash.lock().remove(trash_id);
         Ok(restored_item_path)
+    }
+
+    // `RealFs::trash` always fails on iOS, so no trashed item can be restored.
+    #[cfg(target_os = "ios")]
+    async fn restore(&self, _trash_id: TrashId) -> std::result::Result<PathBuf, TrashRestoreError> {
+        Err(TrashRestoreError::Unknown {
+            description: "iOS has no system trash".to_string(),
+        })
     }
 }
 

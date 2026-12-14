@@ -32,6 +32,7 @@ impl Workspace {
         let query = Query {
             filter,
             scope: Scope::Local,
+            compare: false,
             page: 0,
         };
         self.busy = true;

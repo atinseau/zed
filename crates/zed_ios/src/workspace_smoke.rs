@@ -2338,6 +2338,7 @@ async fn git_block_buttons(
             repo.remote("origin","/nonexistent/duo-remote")?;
             repo.reference("refs/remotes/origin/feature",repo.head()?.target().context("missing head")?,false,"test")?;
         }
+        comparison_smoke::run(view,&directory,&path,cx).await?;
         branch_buttons(view,&path,&work,cx).await?;
         let expected=if smoke::sync_fixture()?.is_some(){"const LIMIT: usize = 55;\n"}else{&work};
         ensure!(std::fs::read_to_string(&file)?==expected);
@@ -5097,6 +5098,9 @@ async fn blame_buttons(
     );
     Ok(())
 }
+
+#[path="comparison_smoke.rs"]
+pub(super) mod comparison_smoke;
 
 async fn branch_buttons(
     view: &gpui::WeakEntity<Workspace>,

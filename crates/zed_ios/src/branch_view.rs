@@ -46,24 +46,30 @@ impl Workspace {
                 })
                 .h(px(44.)),
             )
-            .child(label("Branches"))
+            .child(label(if page.query.compare {
+                "Comparer avec…"
+            } else {
+                "Branches"
+            }))
             .child(
                 button(cx, "branch-search", "filter", "", BLUE, |w, window, cx| {
                     w.present(Form::BranchFilter, window, cx)
                 })
                 .h(px(44.)),
             )
-            .child(
-                button(
-                    cx,
-                    "branch-create",
-                    "git_branch_plus",
-                    "",
-                    BLUE,
-                    |w, window, cx| w.present(Form::Branch, window, cx),
+            .when(!page.query.compare, |h| {
+                h.child(
+                    button(
+                        cx,
+                        "branch-create",
+                        "git_branch_plus",
+                        "",
+                        BLUE,
+                        |w, window, cx| w.present(Form::Branch, window, cx),
+                    )
+                    .h(px(44.)),
                 )
-                .h(px(44.)),
-            );
+            });
         let mut tabs = row().px_1().gap_1();
         for (i, (scope, title)) in [
             (Scope::All, "Toutes"),
@@ -177,6 +183,26 @@ impl Workspace {
                     if current { GREEN } else { MUTED },
                 ))
                 .child(entry);
+            if page.query.compare {
+                let base = source_control::comparison::Base::Branch {
+                    name: name.clone(),
+                    remote: b.remote,
+                    tip,
+                };
+                let cell = div().flex_1().min_w_0().child(main);
+                #[cfg(target_env = "sim")]
+                let cell = workspace_smoke::locate_branch(cell, &name);
+                list = list.child(
+                    line.child(
+                        cell.id(("compare-branch", i))
+                            .hover(|d| d.bg(rgb(SELECT)))
+                            .on_click(
+                                cx.listener(move |w, _, _, cx| w.load_comparison(base.clone(), cx)),
+                            ),
+                    ),
+                );
+                continue;
+            }
             if current || b.remote {
                 line = line.child(main);
             } else {

@@ -5,6 +5,8 @@ mod threads_view;
 use super::*;
 #[path = "branch_view.rs"]
 pub(super) mod branch_view;
+#[path = "comparison_view.rs"]
+pub(in crate::ios) mod comparison_view;
 #[path = "git_log_view.rs"]
 pub(super) mod git_log_view;
 #[path = "sync_view.rs"]
@@ -46,6 +48,11 @@ fn changes(diff: &str) -> gpui::Div {
 
 impl Workspace {
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if let Some(report) = &self.git_report
+            && let Some(comparison) = &report.comparison
+        {
+            return self.comparison_panel(panel,header,comparison,report,cx);
+        }
         if let Some(report) = &self.git_report
             && let Some(sync) = &report.sync
         {
@@ -130,7 +137,9 @@ impl Workspace {
                 ));
         }
         let header = header.when(report.diff.is_none(), |h| {
-            h.child(button(
+            h.child(button(cx, "git-compare","diff","",BLUE,
+                |w,window,cx| w.project_diff("git::Diff",window,cx)).h(px(44.)))
+            .child(button(
                 cx,
                 "git-sync",
                 "cloud_download",

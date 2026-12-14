@@ -11,6 +11,8 @@ pub mod branches;
 #[cfg(any(target_os = "ios", test))]
 #[path = "git_clone.rs"]
 pub mod clone;
+#[path = "git_comparison.rs"]
+pub mod comparison;
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_http.rs"]
@@ -34,6 +36,7 @@ pub enum Command {
     },
     Transfer(sync::Transfer),
     History(history::Query),
+    Compare(comparison::Query),
     Blame(String),
     BlameCommit(String),
     Init,
@@ -94,6 +97,8 @@ pub struct Report {
     pub history: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<history::Page>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<comparison::Comparison>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<blame::Source>,
     #[serde(skip)]
@@ -383,26 +388,37 @@ fn patch(repo: &Repository, path: &str, staged: bool) -> Result<String> {
     render_patch(&diff)
 }
 
-fn render_patch(diff: &git2::Diff<'_>) -> Result<String> {
-    let mut output = String::new();
-    let mut lines = 0;
-    diff.print(git2::DiffFormat::Patch, |_, _, line| {
-        if lines < 400 && output.len() < 60 * 1024 {
+#[derive(Default)]
+struct PatchText {
+    text: String,
+    lines: usize,
+}
+impl PatchText {
+    fn push(&mut self, line: git2::DiffLine<'_>) {
+        if self.lines < 400 && self.text.len() < 60 * 1024 {
             if matches!(line.origin(), '+' | '-' | ' ') {
-                output.push(line.origin());
+                self.text.push(line.origin());
             }
             let text = String::from_utf8_lossy(line.content());
-            output.extend(text.chars().take(600));
-            if text.chars().count() > 600 {
-                output.push_str("…\n");
+            let mut chars = text.chars();
+            self.text.extend(chars.by_ref().take(600));
+            if chars.next().is_some() {
+                self.text.push_str("…\n");
             }
-        } else if !output.ends_with("… extrait limité\n") {
-            output.push_str("… extrait limité\n");
+        } else if !self.text.ends_with("… extrait limité\n") {
+            self.text.push_str("… extrait limité\n");
         }
-        lines += 1;
+        self.lines += 1;
+    }
+}
+
+fn render_patch(diff: &git2::Diff<'_>) -> Result<String> {
+    let mut output = PatchText::default();
+    diff.print(git2::DiffFormat::Patch, |_, _, line| {
+        output.push(line);
         true
     })?;
-    Ok(output)
+    Ok(output.text)
 }
 
 fn show_diff(repo: &Repository, report: &mut Report, path: &str, staged: bool) -> Result<()> {
@@ -433,6 +449,14 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     }
     if let Remotes(mode) = request.command {
         current.sync = Some(sync::panel(&repo, &current, mode)?);
+        return Ok(current);
+    }
+    if let Compare(query) = request.command {
+        current.comparison = Some(comparison::browse(&repo, &current, query)?);
+        ensure!(
+            serde_json::to_vec(&current)?.len() < LIMIT as usize - 256,
+            "Comparaison trop volumineuse"
+        );
         return Ok(current);
     }
     if let Branches(query) = request.command {
@@ -565,6 +589,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
                 branches::Query {
                     filter: name,
                     scope: branches::Scope::Local,
+                    compare: false,
                     page: 0,
                 },
             )?);

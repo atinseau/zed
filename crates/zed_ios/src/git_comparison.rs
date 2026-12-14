@@ -1,0 +1,221 @@
+//! Read-only project diffs shared by the device and the paired Mac helper.
+use super::*;
+use git2::{BranchType, Delta, Oid};
+
+pub const PAGE: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Base {
+    #[default]
+    Head,
+    Staged,
+    Unstaged,
+    DefaultBranch,
+    Branch {
+        name: String,
+        remote: bool,
+        tip: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Query {
+    pub base: Base,
+    pub page: usize,
+    pub file: Option<String>,
+    // Pin both the worktree and the reference while paging. A comparison is
+    // never a checkout, and never accepts a free-form revision expression.
+    pub snapshot: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Comparison {
+    pub query: Query,
+    pub label: String,
+    pub ancestor: Option<String>,
+    pub files: Vec<history::File>,
+    pub total: usize,
+    pub patch: Option<String>,
+}
+
+fn branch_tip(repo: &Repository, name: &str, remote: bool) -> Result<Oid> {
+    ensure!(
+        name.len() <= 1024
+            && !name.chars().any(char::is_control)
+            && git2::Reference::is_valid_name(&format!("refs/heads/{name}")),
+        "Nom de branche incorrect"
+    );
+    let branch = repo.find_branch(
+        name,
+        if remote {
+            BranchType::Remote
+        } else {
+            BranchType::Local
+        },
+    )?;
+    branch
+        .get()
+        .target()
+        .context("Référence de branche indirecte")
+}
+
+fn default_branch(repo: &Repository) -> Result<(String, Oid)> {
+    // Match RealGitRepository::default_branch(true), including fork remotes.
+    for remote in ["upstream", "origin"] {
+        if let Ok(reference) = repo.find_reference(&format!("refs/remotes/{remote}/HEAD"))
+            && let Some(name) = reference
+                .symbolic_target()?
+                .and_then(|r| r.strip_prefix("refs/remotes/"))
+            && let Ok(tip) = branch_tip(repo, name, true)
+        {
+            return Ok((name.into(), tip));
+        }
+    }
+    let configured = repo.config()?.get_string("init.defaultBranch").ok();
+    for name in configured.as_deref().into_iter().chain(["main", "master"]) {
+        if let Ok(tip) = branch_tip(repo, name, false) {
+            return Ok((name.into(), tip));
+        }
+    }
+    anyhow::bail!("Branche par défaut introuvable. Choisissez une branche dans Comparer.")
+}
+
+fn resolve(
+    repo: &Repository,
+    head: Option<Oid>,
+    base: &Base,
+) -> Result<(String, Option<Oid>, Option<Oid>)> {
+    let (label, tip) = match base {
+        Base::Head => return Ok(("HEAD".into(), head, head)),
+        Base::Staged => return Ok(("Index".into(), head, head)),
+        Base::Unstaged => return Ok(("Hors index".into(), head, None)),
+        Base::DefaultBranch => default_branch(repo)?,
+        Base::Branch { name, remote, tip } => {
+            let current = branch_tip(repo, name, *remote)?;
+            ensure!(
+                current.to_string() == *tip,
+                "La branche a changé. Sélectionnez-la à nouveau."
+            );
+            (name.clone(), current)
+        }
+    };
+    let ancestor = repo
+        .merge_base(
+            head.context("Créez un premier commit avant de comparer les branches.")?,
+            tip,
+        )
+        .context("Aucun ancêtre commun disponible")?;
+    Ok((label, Some(tip), Some(ancestor)))
+}
+
+pub(super) fn browse(repo: &Repository, current: &Report, mut query: Query) -> Result<Comparison> {
+    let (label, tip, ancestor) = resolve(repo, current.head, &query.base)?;
+    let fingerprint = format!(
+        "{}:{label}:{}",
+        current.revision,
+        tip.map(|id| id.to_string()).unwrap_or_default()
+    );
+    if let Some(expected) = &query.snapshot {
+        ensure!(
+            expected == &fingerprint,
+            "Comparaison périmée. Actualisez le diff."
+        );
+    } else {
+        ensure!(
+            query.page == 0 && query.file.is_none(),
+            "Comparaison absente"
+        );
+    }
+    query.snapshot = Some(fingerprint);
+    let tree = ancestor
+        .map(|id| repo.find_commit(id)?.tree())
+        .transpose()?;
+    let mut options = git2::DiffOptions::new();
+    options
+        .ignore_submodules(true)
+        .include_untracked(true)
+        .show_untracked_content(true)
+        .recurse_untracked_dirs(true)
+        .max_size(LIMIT as i64);
+    let diff = match query.base {
+        Base::Staged => repo.diff_tree_to_index(tree.as_ref(), None, Some(&mut options))?,
+        Base::Unstaged => repo.diff_index_to_workdir(None, Some(&mut options))?,
+        _ => repo.diff_tree_to_workdir_with_index(tree.as_ref(), Some(&mut options))?,
+    };
+    let mut total = 0;
+    let start = query.page.checked_mul(PAGE).context("Page invalide")?;
+    let mut files = Vec::new();
+    let mut patch = None;
+    for (index, delta) in diff.deltas().enumerate() {
+        let file = if delta.status() == Delta::Deleted {
+            delta.old_file()
+        } else {
+            delta.new_file()
+        };
+        let path = file
+            .path()
+            .and_then(Path::to_str)
+            .filter(|path| history::valid_path(path))
+            .context("Chemin de comparaison invalide")?;
+        // libgit2 merges tree→index and index→worktree deltas. A staged
+        // change undone on disk can survive that merge as a phantom edit.
+        // Materialize only potential cancellations to compare the blob IDs.
+        if delta.status() == Delta::Modified
+            && delta.old_file().mode() == delta.new_file().mode()
+            && current
+                .files
+                .iter()
+                .any(|change| !change.staged && change.path == path)
+            && let Some(candidate) = git2::Patch::from_diff(&diff, index)?
+        {
+            let actual = candidate.delta();
+            if actual.old_file().id() == actual.new_file().id() {
+                continue;
+            }
+        }
+        total += 1;
+        if total <= start || files.len() >= PAGE {
+            continue;
+        }
+        let kind = match delta.status() {
+            Delta::Added | Delta::Untracked => "A",
+            Delta::Deleted => "D",
+            Delta::Typechange => "T",
+            Delta::Conflicted => "!",
+            _ => "M",
+        };
+        files.push(history::File {
+            path: path.to_owned(),
+            kind: kind.into(),
+        });
+        if query.file.as_deref() == Some(path) {
+            // Select by delta index. No pathspec can match sibling files.
+            let mut output = PatchText::default();
+            if let Some(mut item) = git2::Patch::from_diff(&diff, index)? {
+                item.print(&mut |_, _, line| {
+                    output.push(line);
+                    true
+                })?;
+            }
+            patch = Some(if output.text.is_empty() {
+                "Diff binaire, vide ou indisponible".into()
+            } else {
+                output.text
+            });
+        }
+    }
+    ensure!(start == 0 || start < total, "Page de comparaison absente");
+    ensure!(
+        query.file.is_none() || patch.is_some(),
+        "Fichier absent de cette page de comparaison"
+    );
+    Ok(Comparison {
+        query,
+        label,
+        ancestor: ancestor.map(|id| id.to_string()),
+        files,
+        total,
+        patch,
+    })
+}

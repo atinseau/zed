@@ -298,6 +298,14 @@ impl Project {
     }
 }
 
+#[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum GitDiffBase {
+    #[default]
+    Head,
+    DefaultBranch,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -331,6 +339,7 @@ pub struct Settings {
     )]
     pub python_toolchains: std::collections::BTreeMap<String, crate::ios::toolchains::Preferences>,
     pub editor_theme: Option<String>,
+    pub git_diff_base: GitDiffBase,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
     pub agent_buffered: bool,

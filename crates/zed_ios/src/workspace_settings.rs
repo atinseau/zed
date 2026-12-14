@@ -115,6 +115,7 @@ impl WorkspaceSettings {
             recents_initialized: self.recents_initialized,
             python_toolchains: self.python_toolchains.clone(),
             editor_theme: self.editor_theme.clone(),
+            git_diff_base: self.git_diff_base,
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
             agent_buffered: self.agent_buffered,

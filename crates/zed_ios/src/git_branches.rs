@@ -13,6 +13,8 @@ pub enum Scope {
 pub struct Query {
     pub scope: Scope,
     pub filter: String,
+    #[serde(default)]
+    pub compare: bool,
     pub page: usize,
 }
 

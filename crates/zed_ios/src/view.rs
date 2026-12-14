@@ -31,6 +31,7 @@ pub(super) mod thread_search;
 mod toolchain_view;
 #[path = "tools_view.rs"]
 mod tools_view;
+pub(super) use tools_view::comparison_view;
 use panes::Menu;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
@@ -547,6 +548,9 @@ impl Workspace {
                     push("Publier la branche", PanelAction::File("push"));
                     push("Ajouter un distant Git", PanelAction::File("add-remote"));
                     push("Historique du dépôt", PanelAction::File("git-log"));
+                    for &(command, label) in comparison_view::ACTIONS {
+                        push(label, PanelAction::File(command));
+                    }
                     push("Tout indexer", PanelAction::File("stage-all"));
                     push("Tout retirer de l’index", PanelAction::File("unstage-all"));
                 }
@@ -2340,6 +2344,7 @@ impl Workspace {
             "push" => self.open_remotes(SyncMode::Push, false, window, cx),
             "add-remote" => self.open_remotes(SyncMode::All, true, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
+            key if comparison_view::ACTIONS.iter().any(|(id,_)| *id == key) => self.project_diff(key,window,cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
             "save-all" => self.save_all(window, cx),
@@ -4134,6 +4139,33 @@ impl Render for Workspace {
                         cx.propagate()
                     }
                 }))
+                .capture_action(cx.listener(|w, _: &comparison_view::Diff, window, cx| {
+                    w.dispatch_comparison("git::Diff", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &comparison_view::DiffHead, window, cx| {
+                    w.dispatch_comparison("git::DiffHead", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &comparison_view::DiffBranch, window, cx| {
+                    w.dispatch_comparison("git::DiffBranch", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &comparison_view::ToggleDiffBase, window, cx| {
+                    w.dispatch_comparison("git::ToggleDiffBase", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &comparison_view::CompareWithBranch, window, cx| {
+                    w.dispatch_comparison("git::CompareWithBranch", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &comparison_view::Add, window, cx| {
+                    w.dispatch_comparison("git::DiffHead", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &zed_actions::git::ViewUncommittedChanges, window, cx| {
+                    w.dispatch_comparison("git::DiffHead", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &zed_actions::git::ViewStagedChanges, window, cx| {
+                    w.dispatch_comparison("git::ViewStagedChanges", window, cx)
+                }))
+                .capture_action(cx.listener(|w, _: &zed_actions::git::ViewUnstagedChanges, window, cx| {
+                    w.dispatch_comparison("git::ViewUnstagedChanges", window, cx)
+                }))
                 .capture_action(cx.listener(|w, _: &git::OpenFileDiff, window, cx| {
                     if w.form.is_none() {
                         cx.stop_propagation();
@@ -4945,6 +4977,8 @@ impl PanelAction {
     fn identifier(self) -> String {
         match self {
             Self::Editor(name) => format!("editor::{name}"),
+            Self::File("git::DiffBranch") => "git::DiffBranch git::BranchDiff".into(),
+            Self::File("git::DiffHead") => "git::DiffHead git::Add git::ViewUncommittedChanges".into(),
             Self::File("undo") => "editor::Undo".into(),
             Self::File("redo") => "editor::Redo".into(),
             Self::File("replace-project") => "pane::DeploySearch replace_enabled".into(),
@@ -5029,6 +5063,8 @@ impl PanelAction {
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
+            Self::File("git::Diff") => Some("⌃⇧D"),
+            Self::File(command) if command.starts_with("git::") => None,
             Self::File("forward") => Some("⌃⇧−"),
             Self::File("agent::AddSelectionToThread") => Some("⌘>"),
             Self::File("agent::OpenAddContextMenu") => Some("⌃;"),

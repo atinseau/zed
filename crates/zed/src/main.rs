@@ -472,7 +472,8 @@ fn main() {
 
     let shell_env_loaded = if !stdout_is_a_pty() {
         app.background_executor().spawn(async {
-            #[cfg(unix)]
+            // An iOS app has no login shell and cannot spawn one.
+            #[cfg(all(unix, not(target_os = "ios")))]
             util::load_login_shell_environment().await.log_err();
         })
     } else {

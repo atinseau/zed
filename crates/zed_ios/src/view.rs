@@ -540,7 +540,7 @@ impl Workspace {
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
             if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
-                if t.proposal.is_some() {
+                if t.proposal.is_some() || t.deferred() {
                     push(
                         "Examiner les modifications de l’agent",
                         PanelAction::File("agent::OpenAgentDiff"),

@@ -125,7 +125,13 @@ impl Workspace {
                 .when(selected, |r| r.bg(rgb(SELECT)))
                 .active(|r| r.bg(rgb(SELECT)))
                 .child(icon(
-                    if filter.archived { "archive" } else { "thread" },
+                    if entry.review {
+                        "file_diff"
+                    } else if filter.archived {
+                        "archive"
+                    } else {
+                        "thread"
+                    },
                     if selected { BLUE } else { MUTED },
                 ))
                 .child(
@@ -133,6 +139,14 @@ impl Workspace {
                         .min_w_0()
                         .flex_1()
                         .child(div().truncate().child(entry.title.clone()))
+                        .when(entry.review, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(BLUE))
+                                    .child("Revue de côté"),
+                            )
+                        })
                         .child(
                             div()
                                 .truncate()

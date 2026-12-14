@@ -87,6 +87,19 @@ impl Workspace {
         let Some(scope) = thread.namespace.clone() else {
             return;
         };
+        // Only a review explicitly set aside by its owner is durable.
+        if !thread.record.review.is_empty()
+            && let Some(p) = thread.proposal.as_ref()
+        {
+            match p.review.checkpoint() {
+                Ok(data) => thread.record.review = data,
+                Err(error) => {
+                    thread.failed = true;
+                    self.message(format!("Revue non enregistrée · {error}"), true, cx);
+                    return;
+                }
+            }
+        }
         // An applied or rejected proposal can follow its summary before the
         // first write completes. Queue both in order, even if the tab closes.
         let mut record = thread.record.clone();
@@ -304,11 +317,16 @@ impl Workspace {
             return self.message("Réessayez l’enregistrement dans Agent.", true, cx);
         }
         thread.options = false;
+        thread.confirm_forget = false;
         let record = &thread.record;
         let id = record.id.clone();
         let title = record.title.clone();
         match command {
             "thread-new" | "thread-private" => {
+                if !self.busy {
+                    self.notice.clear();
+                    self.error = false;
+                }
                 *thread = agent::Thread {
                     private: command == "thread-private",
                     ..Default::default()

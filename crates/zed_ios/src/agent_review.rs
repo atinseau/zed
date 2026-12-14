@@ -25,8 +25,13 @@ struct Replacement {
     text: String,
 }
 
+#[path = "review_checkpoint.rs"]
+mod checkpoint;
+pub use checkpoint::Checkpoint;
+
 pub struct Review {
     pub files: Vec<FileEdit>,
+    previous: (usize, usize),
 }
 
 pub struct FileEdit {
@@ -287,7 +292,10 @@ impl Review {
             files.push(FileEdit { input, blocks });
         }
         ensure!(!files.is_empty(), "Aucune modification exploitable");
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            previous: (0, 0),
+        })
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -311,7 +319,7 @@ impl Review {
         self.files
             .iter()
             .flat_map(|f| &f.blocks)
-            .fold((0, 0), |(kept, total), b| {
+            .fold(self.previous, |(kept, total), b| {
                 (kept + usize::from(b.state == State::Kept), total + 1)
             })
     }

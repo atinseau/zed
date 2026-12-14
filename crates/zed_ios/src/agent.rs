@@ -1,3 +1,5 @@
+#[path = "deferred_review.rs"]
+mod deferred_review;
 use super::agent_access::Permission;
 use super::*;
 use crate::agent_review::{Decision, Input, MAX_BYTES, Review};
@@ -35,6 +37,7 @@ pub(super) struct Thread {
     // In-memory only. A new turn or a permission change expires the undo.
     pub rejected: Option<Proposal>,
     pub review_menu: bool,
+    pub confirm_forget: bool,
     pub pending: Option<Pending>,
     pub retry: Option<(String, bool)>,
     pub attachments: Vec<gpui::EntityId>,
@@ -330,6 +333,8 @@ impl Workspace {
         if command == "agent::OpenAgentDiff" && t.proposal.is_some() {
             self.tabs[self.active].thread.review_menu = false;
             self.show_review(window, cx);
+        } else if command == "agent::OpenAgentDiff" && t.deferred() {
+            self.resume_review(t.record.id.clone(), window, cx);
         } else if let Some((_, _, op)) = REVIEWS.iter().find(|(name, _, _)| *name == command)
             && let Some(id) = t.review_target(*op)
         {
@@ -419,7 +424,9 @@ impl Workspace {
             .get_mut(self.active)
             .context("Ouvrez un fichier")?;
         ensure!(
-            tab.thread.pending.is_none() && tab.thread.proposal.is_none(),
+            tab.thread.pending.is_none()
+                && tab.thread.proposal.is_none()
+                && tab.thread.record.review.is_empty(),
             "Terminez la demande précédente"
         );
         ensure!(
@@ -622,6 +629,10 @@ impl Workspace {
             .filter(|p| p.id == id)
         {
             action(&mut proposal.review);
+            let owner = &self.tabs[self.active];
+            if !owner.thread.record.review.is_empty() {
+                self.save_thread(owner.editor.entity_id(), cx);
+            }
             cx.notify();
         }
     }
@@ -760,8 +771,11 @@ impl Workspace {
         thread.rejected = None;
         if remaining > 0 {
             thread.proposal = Some(proposal);
-        } else if proposal.review.can_undo() {
-            thread.rejected = Some(proposal);
+        } else {
+            thread.record.review.clear();
+            if proposal.review.can_undo() {
+                thread.rejected = Some(proposal);
+            }
         }
         if let Some((_, answer)) = thread.record.turns.last_mut() {
             *answer = if remaining > 0 {

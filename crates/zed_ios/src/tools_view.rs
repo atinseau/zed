@@ -666,6 +666,87 @@ impl Workspace {
                     BLUE,
                     |w, window, cx| w.thread_command("thread-archive", window, cx),
                 ));
+            } else if thread.deferred() {
+                let mut saved = div().flex().flex_col().py_2();
+                if thread.writing != 0 || self.busy {
+                    return panel.child(saved.child(note(
+                        if self.busy {
+                            "Vérification en cours…"
+                        } else {
+                            "Enregistrement de la revue…"
+                        },
+                        MUTED,
+                    )));
+                }
+                let id = thread.record.id.clone();
+                let confirm = thread.confirm_forget;
+                let proposal = crate::agent_review::Checkpoint::parse(&thread.record.review);
+                if confirm {
+                    saved=saved.child(note("Supprimer les changements en attente ? Les brouillons et les échanges seront conservés.", ORANGE));
+                } else if let Ok(p) = proposal {
+                    saved=saved.child(note("Revue de côté", BLUE))
+                        .child(note("La reprise vérifie les brouillons et ouvre les fichiers manquants du projet. Aucun envoi au modèle.", MUTED));
+                    for path in p.paths() {
+                        saved = saved.child(note(path.to_owned(), TEXT));
+                    }
+                } else {
+                    saved = saved.child(note("Impossible de lire la revue enregistrée.", ORANGE));
+                }
+                let resume_id = id.clone();
+                let controls = div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        button(
+                            cx,
+                            "review-resume",
+                            if confirm { "close" } else { "file_diff" },
+                            if confirm {
+                                "Annuler"
+                            } else {
+                                "Reprendre la revue"
+                            },
+                            BLUE,
+                            move |w, win, cx| {
+                                if confirm {
+                                    if let Some(t) = w
+                                        .tabs
+                                        .get_mut(w.active)
+                                        .map(|t| &mut t.thread)
+                                        .filter(|t| t.record.id == resume_id)
+                                    {
+                                        t.confirm_forget = false;
+                                        cx.notify();
+                                    }
+                                } else {
+                                    w.resume_review(resume_id.clone(), win, cx);
+                                }
+                            },
+                        )
+                        .h(px(44.)),
+                    )
+                    .child(
+                        button(
+                            cx,
+                            if confirm {
+                                "review-remove"
+                            } else {
+                                "review-forget"
+                            },
+                            "trash",
+                            if confirm {
+                                "Confirmer la suppression"
+                            } else {
+                                "Supprimer la revue…"
+                            },
+                            if confirm { 0xffb3ae } else { MUTED },
+                            move |w, _, cx| w.forget_review(&id, confirm, cx),
+                        )
+                        .h(px(44.)),
+                    );
+                #[cfg(target_env = "sim")]
+                let controls = workspace_smoke::checkpoint_smoke::mark(controls, false);
+                list = list.child(saved.child(controls));
             } else if thread.writing == 0 {
                 let owner = tab.editor.entity_id();
                 if thread.private {
@@ -1209,7 +1290,8 @@ impl Workspace {
             );
         #[cfg(target_env = "sim")]
         let testing_review = self.touch_test
-            || std::env::var("ZED_IOS_RECOVERY_STAGE").is_ok_and(|s| s.starts_with("tree-rv-"));
+            || std::env::var("ZED_IOS_RECOVERY_STAGE")
+                .is_ok_and(|s| s.starts_with("tree-rv-") || s.starts_with("tree-cp-"));
         #[cfg(target_env = "sim")]
         let controls = if testing_review {
             workspace_smoke::locate_agent(controls, true)
@@ -1277,7 +1359,31 @@ impl Workspace {
                 };
                 options = options.child(entry);
             }
-            return panel.child(options.child(note("Garder modifie les brouillons. Appliquer termine la revue et refuse les blocs décochés.", MUTED)));
+            if !self.tabs[self.active].thread.private {
+                let defer = div().child(
+                    button(
+                        cx,
+                        "review-defer",
+                        "file_diff",
+                        "Mettre de côté",
+                        BLUE,
+                        move |w, _, cx| w.defer_review(id, cx),
+                    )
+                    .h(px(44.))
+                    .w_full()
+                    .justify_start(),
+                );
+                #[cfg(target_env = "sim")]
+                let defer = workspace_smoke::checkpoint_smoke::mark(defer, true);
+                options = options.child(defer).child(note(
+                    "Mettre de côté enregistre les changements en attente dans ce fil sur l’iPhone.",
+                    MUTED,
+                ));
+            }
+            return panel.child(options.child(note(
+                "Garder modifie les brouillons. Appliquer termine la revue et refuse les blocs décochés.",
+                MUTED,
+            )));
         }
         if let Some(prompt) = prompt
             && prompt != &self.tabs[self.active].thread.record.title

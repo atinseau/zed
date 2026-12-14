@@ -7344,6 +7344,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-cp-") {
+        return checkpoint_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-rv-") {
         return review_smoke::run(view, mode, id, cx).await;
     }
@@ -9652,6 +9655,8 @@ mod fix_smoke;
 #[path = "semantic_smoke.rs"]
 mod semantic_smoke;
 
+#[path = "checkpoint_smoke.rs"]
+pub(super) mod checkpoint_smoke;
 #[path = "debug_smoke.rs"]
 mod debug_smoke;
 #[path = "ex_smoke.rs"]

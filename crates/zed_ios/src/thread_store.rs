@@ -1,4 +1,4 @@
-//! Local, scoped agent conversations. Only completed text turns are persisted.
+//! Local, scoped agent conversations and explicitly deferred review patches.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlez::connection::Connection;
@@ -28,6 +28,7 @@ pub struct Record {
     pub path: String,
     pub archived: bool,
     pub profile: String,
+    pub review: String,
     pub turns: Vec<(String, String)>,
 }
 impl Default for Record {
@@ -39,6 +40,7 @@ impl Default for Record {
             path: String::new(),
             archived: false,
             profile: String::new(),
+            review: String::new(),
             turns: vec![],
         }
     }
@@ -68,6 +70,7 @@ impl Record {
         ensure!(
             Uuid::parse_str(&self.id).is_ok()
                 && self.revision >= 0
+                && self.review.len() <= 1_048_576
                 && self.profile.len() <= 64
                 && !self.profile.chars().any(char::is_control)
                 && !self.title.trim().is_empty()
@@ -98,6 +101,7 @@ pub struct Summary {
     pub path: String,
     pub count: usize,
     pub updated: i64,
+    pub review: bool,
 }
 
 pub struct Store {
@@ -140,6 +144,13 @@ impl Store {
         {
             db.exec("ALTER TABLE threads ADD COLUMN profile TEXT NOT NULL DEFAULT ''")?()?;
         }
+        if db.select_row::<i64>(
+            "SELECT count(*) FROM pragma_table_info('threads') WHERE name='review'",
+        )?()?
+            == Some(0)
+        {
+            db.exec("ALTER TABLE threads ADD COLUMN review TEXT NOT NULL DEFAULT ''")?()?;
+        }
         db.exec(
             "CREATE INDEX IF NOT EXISTS scoped_threads ON threads(scope,archived,updated DESC,id)",
         )?()?;
@@ -152,8 +163,8 @@ impl Store {
         );
         let rows = self
             .db
-            .select_bound::<_, (String, String, String, usize, i64)>(
-                "SELECT id,title,path,count,updated FROM threads
+            .select_bound::<_, (String, String, String, usize, i64, bool)>(
+                "SELECT id,title,path,count,updated,review<>'' FROM threads
             WHERE scope=? AND archived=? AND instr(search,?)>0
             ORDER BY updated DESC,id LIMIT ? OFFSET ?",
             )?((
@@ -165,7 +176,8 @@ impl Store {
         ))?;
         Ok(rows
             .into_iter()
-            .map(|(id, title, path, count, updated)| Summary {
+            .map(|(id, title, path, count, updated, review)| Summary {
+                review,
                 id,
                 title,
                 path,
@@ -175,8 +187,8 @@ impl Store {
             .collect())
     }
     pub fn get(&self, id: &str) -> Result<Record> {
-        let (revision,title,path,archived,data,profile)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String)>(
-            "SELECT revision,title,path,archived,turns,profile FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000")?(
+        let (revision,title,path,archived,data,profile,review)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String)>(
+            "SELECT revision,title,path,archived,turns,profile,review FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576")?(
             (self.scope.as_str(),id))?.context("Conversation introuvable")?;
         let record = Record {
             id: id.into(),
@@ -185,6 +197,7 @@ impl Store {
             path,
             archived,
             profile,
+            review,
             turns: serde_json::from_str(&data).context("Historique illisible")?,
         };
         record.validate()?;
@@ -218,15 +231,15 @@ impl Store {
             timestamp,
             search.to_lowercase(),
             data.as_str(),
-            item.profile.as_str(),
+            (item.profile.as_str(), item.review.as_str()),
             self.scope.as_str(),
             item.id.as_str(),
         );
         if item.revision == 0 {
-            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,scope,id,revision)
-                VALUES(?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
+            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,review,scope,id,revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
         } else {
-            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,revision=revision+1
+            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,review=?,revision=revision+1
                 WHERE scope=? AND id=? AND revision=?")?((values,item.revision))?;
         }
         self.changed()

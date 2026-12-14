@@ -183,6 +183,7 @@ impl Workspace {
                 && !t.failed
                 && t.pending.is_none()
                 && t.proposal.is_none()
+                && !t.deferred()
                 && t.library.is_none()
                 && !t.record.archived,
             "Terminez l’action en cours avant de changer de profil"

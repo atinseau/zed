@@ -1718,7 +1718,6 @@ pub struct Workspace {
     last_active_center_pane: Option<WeakEntity<Pane>>,
     last_active_view_id: Option<proto::ViewId>,
     status_bar: Entity<StatusBar>,
-    rail_items: Vec<AnyView>,
     rail_panel_buttons: Vec<AnyView>,
     pub(crate) modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
@@ -2265,7 +2264,6 @@ impl Workspace {
             last_active_center_pane: Some(center_pane.downgrade()),
             last_active_view_id: None,
             status_bar,
-            rail_items: Vec::new(),
             rail_panel_buttons,
             modal_layer,
             toast_layer,
@@ -3226,30 +3224,15 @@ impl Workspace {
         &self.status_bar
     }
 
-    /// Adds an item to the rail of the window, before the panel buttons. See [`rail_side`].
-    pub fn add_rail_item(&mut self, item: impl Into<AnyView>, cx: &mut Context<Self>) {
-        self.rail_items.push(item.into());
-        cx.notify();
-    }
-
-    /// Lays out the rail items and the panel buttons along a rail on `side`, away from the
-    /// system status bar, which iOS draws at the top of a side and at the right of the top.
-    pub(crate) fn render_rail(&self, side: RailSide, window: &Window) -> AnyElement {
-        let safe_area = window.insets().safe_area;
-        let items = self
-            .rail_items
-            .iter()
-            .chain(&self.rail_panel_buttons)
-            .cloned();
-        match side.axis() {
-            Axis::Vertical => v_flex().justify_end().pb(safe_area.bottom + px(8.)),
-            Axis::Horizontal => h_flex().pl(safe_area.left + px(16.)),
+    /// The panel buttons shown in the rail of the window, see [`rail_side`].
+    pub(crate) fn rail_panel_buttons(&self, axis: Axis) -> AnyElement {
+        match axis {
+            Axis::Vertical => v_flex(),
+            Axis::Horizontal => h_flex(),
         }
-        .size_full()
         .items_center()
         .gap_2()
-        .debug_selector(|| "workspace-rail".into())
-        .children(items)
+        .children(self.rail_panel_buttons.iter().cloned())
         .into_any_element()
     }
 
@@ -13081,6 +13064,30 @@ pub fn client_side_decorations(
 /// room for the system status bar only. The side of an iPhone Duo is 84 points thick.
 const MIN_RAIL_THICKNESS: Pixels = px(72.);
 
+/// The length that the system status bar takes at the start of a rail. On the side of an
+/// iPhone Duo, it shows the time and the connectivity indicators in a column, below the
+/// camera housing when the phone is folded, which takes 160 points in all.
+const RAIL_STATUS_BAR_LENGTH: Pixels = px(168.);
+
+/// Builds the item that leads the rail of every window, such as a button that closes what
+/// the window shows. It is given the workspace of the window, which windows other than
+/// workspaces don't have. See [`rail_side`].
+#[derive(Clone)]
+pub struct RailLeadingItem(
+    Rc<dyn Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> AnyElement>,
+);
+
+impl Global for RailLeadingItem {}
+
+impl RailLeadingItem {
+    pub fn set_global(
+        build: impl Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> AnyElement + 'static,
+        cx: &mut App,
+    ) {
+        cx.set_global(Self(Rc::new(build)));
+    }
+}
+
 /// The edge of a window where the system reserves a strip wide enough for a column or a row
 /// of buttons, the rail. The workspace shows the panel buttons there instead of in the
 /// status bar.
@@ -13124,7 +13131,8 @@ pub fn rail_side(window: &Window) -> Option<RailSide> {
 /// Keeps the window content out of the areas that the system reserves, such as the
 /// status bar, the camera housing and the home indicator on iOS. The reserved areas
 /// show the title bar background, and the edge given by [`rail_side`] shows `rail`.
-/// Desktop windows have no safe area insets.
+/// The content reaches the bottom of the window, behind the home indicator, which only
+/// takes swipes that start at the very edge. Desktop windows have no safe area insets.
 fn inset_by_safe_area(
     content: impl IntoElement,
     rail: Option<AnyElement>,
@@ -13150,11 +13158,36 @@ fn inset_by_safe_area(
         .bg(cx.theme().colors().title_bar_background)
         .pt(safe_area.top)
         .pr(safe_area.right)
-        .pb(safe_area.bottom)
         .pl(safe_area.left)
         .child(content)
         .children(rail)
         .into_any_element()
+}
+
+/// Lays out a rail on `side`, with `leading_item` right after the system status bar and
+/// `trailing_item` at the other end.
+fn render_rail(
+    side: RailSide,
+    leading_item: Option<AnyElement>,
+    trailing_item: Option<AnyElement>,
+    window: &Window,
+) -> AnyElement {
+    let safe_area = window.insets().safe_area;
+    match side.axis() {
+        Axis::Vertical => v_flex()
+            .pt(RAIL_STATUS_BAR_LENGTH)
+            .pb(safe_area.bottom + px(8.)),
+        Axis::Horizontal => h_flex()
+            .pl(safe_area.left + px(16.))
+            .pr(RAIL_STATUS_BAR_LENGTH),
+    }
+    .size_full()
+    .items_center()
+    .justify_between()
+    .debug_selector(|| "workspace-rail".into())
+    .child(div().children(leading_item))
+    .child(div().children(trailing_item))
+    .into_any_element()
 }
 
 /// Returns the space that [`client_side_decorations`] leaves between the edges of `window`
@@ -13190,11 +13223,20 @@ pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
 
 pub(crate) fn client_side_decorations_with_rounded_corners(
     element: impl IntoElement,
-    rail: Option<AnyElement>,
+    workspace: Option<&Entity<Workspace>>,
     rounded_corners: Corners<bool>,
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
+    let rail = rail_side(window).map(|side| {
+        let leading_item = cx
+            .try_global::<RailLeadingItem>()
+            .cloned()
+            .map(|item| (item.0)(workspace, window, cx));
+        let panel_buttons =
+            workspace.map(|workspace| workspace.read(cx).rail_panel_buttons(side.axis()));
+        render_rail(side, leading_item, panel_buttons, window)
+    });
     let decorations = window.window_decorations();
     let is_resizable = window.is_resizable();
     let tiling = match decorations {
@@ -15399,8 +15441,19 @@ mod tests {
         let (_multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        cx.update(|_, cx| {
+            RailLeadingItem::set_global(
+                |_, _, _| {
+                    div()
+                        .size(px(44.))
+                        .debug_selector(|| "rail-leading-item".into())
+                        .into_any_element()
+                },
+                cx,
+            )
+        });
 
-        let mut rail_bounds_with_safe_area = |safe_area: Edges<Pixels>| {
+        let rail_bounds_with_safe_area = |cx: &mut VisualTestContext, safe_area: Edges<Pixels>| {
             cx.simulate_insets_change(gpui::WindowInsets {
                 safe_area,
                 ..Default::default()
@@ -15412,29 +15465,45 @@ mod tests {
 
         // The status bar and the home indicator of an iPhone leave no room for a rail.
         assert_eq!(
-            rail_bounds_with_safe_area(Edges {
-                top: px(62.),
-                bottom: px(34.),
-                ..Default::default()
-            }),
+            rail_bounds_with_safe_area(
+                cx,
+                Edges {
+                    top: px(62.),
+                    bottom: px(34.),
+                    ..Default::default()
+                }
+            ),
             None
         );
 
         // The side of an iPhone Duo does.
-        let rail = rail_bounds_with_safe_area(Edges {
-            right: px(84.),
-            bottom: px(20.),
-            ..Default::default()
-        })
+        let rail = rail_bounds_with_safe_area(
+            cx,
+            Edges {
+                right: px(84.),
+                bottom: px(20.),
+                ..Default::default()
+            },
+        )
         .expect("rail bounds");
         assert_eq!(rail.origin.x, px(466. - 84.));
         assert_eq!(rail.size, gpui::size(px(84.), px(678.)));
+        let leading_item = cx
+            .debug_bounds("rail-leading-item")
+            .expect("leading item bounds");
+        assert_eq!(
+            leading_item.origin,
+            gpui::point(px(466. - 84. + 20.), RAIL_STATUS_BAR_LENGTH)
+        );
 
-        let rail = rail_bounds_with_safe_area(Edges {
-            top: px(78.),
-            bottom: px(20.),
-            ..Default::default()
-        })
+        let rail = rail_bounds_with_safe_area(
+            cx,
+            Edges {
+                top: px(78.),
+                bottom: px(20.),
+                ..Default::default()
+            },
+        )
         .expect("rail bounds");
         assert_eq!(rail.origin, gpui::point(px(0.), px(0.)));
         assert_eq!(rail.size, gpui::size(px(466.), px(78.)));

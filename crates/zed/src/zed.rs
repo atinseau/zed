@@ -447,6 +447,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     init_global_config_error_notifications(cx);
     #[cfg(target_os = "ios")]
     ios::layout::init(cx);
+    #[cfg(target_os = "ios")]
+    ios::back_button::init(cx);
 
     cx.observe_new(|_multi_workspace: &mut MultiWorkspace, window, cx| {
         let Some(window) = window else {

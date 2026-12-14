@@ -24,7 +24,10 @@ fn main() {
         }
     }
 
-    if cfg!(target_os = "macos") {
+    // Build scripts run on the host, so check the target: an iOS build also runs on macOS,
+    // and iOS has no ScreenCaptureKit to link against.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
+    if target_os.as_deref() == Ok("macos") {
         println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET=12.0");
 
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ReplayKit");
@@ -36,6 +39,12 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-ObjC");
 
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    }
+
+    if target_os.as_deref() == Ok("ios") {
+        // Register exported Objective-C selectors, protocols, etc. WebRTC adds
+        // methods to UIKit classes in categories that are otherwise not linked.
+        println!("cargo:rustc-link-arg=-Wl,-ObjC");
     }
 
     // Populate git sha environment variable if git is available

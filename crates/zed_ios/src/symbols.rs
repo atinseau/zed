@@ -56,10 +56,22 @@ impl Builder {
         }
     }
 }
-struct Index {
-    outline: Outline<usize>,
+pub(super) struct Index {
+    pub(super) outline: Outline<usize>,
     locations: Vec<Location>,
-    partial: bool,
+    pub(super) partial: bool,
+}
+
+impl Index {
+    pub(super) fn document(path: String, snapshot: language::BufferSnapshot) -> Self {
+        let mut builder = Builder::default();
+        builder.append(path, snapshot);
+        builder.finish()
+    }
+
+    pub(super) fn line(&self, id: usize) -> u32 {
+        self.locations[id].line
+    }
 }
 
 pub(super) struct Row {
@@ -235,11 +247,7 @@ impl Workspace {
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
                 Ok(cx
                     .background_executor()
-                    .spawn(async move {
-                        let mut builder = Builder::default();
-                        builder.append(path, snapshot);
-                        builder.finish()
-                    })
+                    .spawn(async move { Index::document(path, snapshot) })
                     .await)
             })
         };
@@ -402,11 +410,7 @@ impl Workspace {
             }
             _ => return,
         }
-        if state
-            .lookup
-            .as_ref()
-            .is_some_and(|l| l.method.diagnostic())
-        {
+        if state.lookup.as_ref().is_some_and(|l| l.method.diagnostic()) {
             self.action_scroll.scroll_to_item(state.selected);
         } else {
             state
@@ -444,7 +448,8 @@ impl Workspace {
             return;
         };
         let annotations = if !self.tabs.iter().any(|tab| tab.path == dest.path) {
-            self.symbols.as_mut()
+            self.symbols
+                .as_mut()
                 .and_then(|state| state.lookup.as_mut())
                 .filter(|lookup| lookup.method == Method::ProjectDiagnostics)
                 .and_then(|lookup| lookup.report.take())

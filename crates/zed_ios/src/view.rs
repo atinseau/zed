@@ -31,6 +31,8 @@ mod context_view;
 mod composer_view;
 #[path = "agent_thinking.rs"]
 pub(super) mod agent_thinking;
+#[path = "outline_panel.rs"]
+pub(super) mod outline_panel;
 #[path = "queue_view.rs"]
 mod queue_view;
 #[path = "thread_search.rs"]
@@ -425,6 +427,7 @@ impl Workspace {
                     | Panel::Git
                     | Panel::Agent
                     | Panel::Search
+                    | Panel::Outline
             ) {
                 300.
             } else if self.panel == Panel::Extensions {
@@ -548,6 +551,11 @@ impl Workspace {
             push("Cloner un dépôt", PanelAction::File("clone"));
             if self.project.is_some() {
                 push("Fichiers", PanelAction::Navigate(Panel::Files));
+                if !self.tabs.is_empty() {
+                    for (key,title,_) in outline_panel::COMMANDS {
+                        push(title, PanelAction::File(key));
+                    }
+                }
                 push(
                     "Chercher dans le projet",
                     PanelAction::Navigate(Panel::Search),
@@ -748,7 +756,7 @@ impl Workspace {
         }
         line
     }
-    fn panel_view(&self, wide: bool, cx: &Cx) -> gpui::Div {
+    fn panel_view(&self, wide: bool, window: &Window, cx: &Cx) -> gpui::Div {
         let mut header = row()
             .h(px(43.))
             .flex_none()
@@ -793,6 +801,7 @@ impl Workspace {
             Panel::Debug => return self.debug_panel(panel, header, cx),
             Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
+            Panel::Outline => return self.outline_panel(panel,header,self.outline.editing(window,cx),cx),
             Panel::Git => return self.git_panel(wide, panel, header, cx),
             Panel::Agent => return self.agent_panel(panel, header, cx),
             Panel::Extensions => {
@@ -1311,7 +1320,10 @@ impl Workspace {
                                     |this, window, cx| this.open_project_find(window, cx),
                                 )
                                 .h(px(44.)),
-                            ),
+                            )
+                            .when(!self.tabs.is_empty(),|r|r.child(button(cx,"open-outline-panel","list_tree",if wide {""} else {"Plan"},BLUE,|w,win,cx| {
+                                w.outline_command(outline_panel::Command::Focus,win,cx)
+                            }).h(px(44.)))),
                     );
                 }
                 if self.tabs.is_empty() && !self.closed.is_empty() {
@@ -1607,6 +1619,7 @@ impl Workspace {
                         | Panel::Actions
                         | Panel::Git
                         | Panel::Agent
+                        | Panel::Outline
                         | Panel::Search => {}
                     }
                     cx.notify();
@@ -2364,6 +2377,9 @@ impl Workspace {
         if let Some(method) = Method::from_command(command) {
             self.navigate_symbol(method, window, cx);
             return;
+        }
+        if let Some((_, _, command)) = outline_panel::COMMANDS.iter().find(|(name, _, _)| *name == command) {
+            return self.outline_command(*command, window, cx);
         }
         if let Some((_, _, change)) = agent_thinking::COMMANDS.iter().find(|(name, _, _)| *name == command) {
             return self.change_thinking(*change, window, cx);
@@ -3538,7 +3554,7 @@ impl Workspace {
                 && if matches!(self.form, Some(Form::Recents)) {
                     page == Panel::Projects
                 } else {
-                    self.panel == page || self.panel == Panel::Search && page == Panel::Files
+                    self.panel == page || matches!(self.panel,Panel::Search|Panel::Outline) && page == Panel::Files
                 };
             strip = strip.child(
                 div()
@@ -3640,6 +3656,7 @@ impl Render for Workspace {
             !matches!(self.form, Some(Form::Close(..)))
                 && (self.compact_panel || self.tabs.is_empty())
         };
+        self.sync_outline(show_panel,window,cx);
         let rail = safe.left.max(safe.right) >= px(70.) && height >= px(320.);
         let top_nav = !rail && safe.top >= px(64.) && width >= px(535.);
         if rail || top_nav {
@@ -3885,7 +3902,7 @@ impl Render for Workspace {
         }
         if show_panel {
             let panel = self
-                .panel_view(wide, cx)
+                .panel_view(wide, window, cx)
                 .when(environment, |p| {
                     p.track_focus(&self.environment_focus)
                         .key_context("DuoToolchain")
@@ -4872,6 +4889,12 @@ impl Render for Workspace {
                     workspace.deploy_search(action.clone(), window, cx)
                 }),
             )
+            .on_action(cx.listener(|w, _: &outline_panel::ToggleFocus, win, cx| {
+                w.outline_command(outline_panel::Command::Focus,win,cx)
+            }))
+            .on_action(cx.listener(|w, _: &outline_panel::Toggle, win, cx| {
+                w.outline_command(outline_panel::Command::Toggle,win,cx)
+            }))
             .on_action(cx.listener(
                 |workspace, _: &zed_actions::outline::ToggleOutline, window, cx| {
                     workspace.open_symbols(false, window, cx)
@@ -5386,6 +5409,7 @@ impl PanelAction {
             }
             Self::File("word-completion") => Some("⌃⇧Espace"),
             Self::File("quick-open") => Some("⌘P"),
+            Self::File("outline_panel::ToggleFocus") => Some("⇧⌘B"),
             Self::File("outline") => Some("⇧⌘O"),
             Self::File("project-symbols") => Some("⌘T"),
             Self::File("go-line") => Some("⌃G"),

@@ -242,6 +242,7 @@ enum Panel {
     Debug,
     Tasks,
     Search,
+    Outline,
     Git,
     Agent,
     Extensions,
@@ -517,6 +518,7 @@ struct Workspace {
     snippet_sheet: Option<snippets::Sheet>,
     finder: finder::Finder,
     symbols: Option<symbols::Picker>,
+    outline: view::outline_panel::State,
     rename: Option<rename::Session>,
     rename_history: VecDeque<rename::Group>,
     project_find: project_find::State,
@@ -620,6 +622,7 @@ impl Workspace {
             history: Default::default(),
             finder: Default::default(),
             symbols: None,
+            outline: view::outline_panel::State::new(window, cx),
             rename: None,
             rename_history: Default::default(),
             project_find: Default::default(),
@@ -2213,6 +2216,9 @@ impl Workspace {
                     event,
                     EditorEvent::BufferEdited | EditorEvent::SelectionsChanged { local: true }
                 ) {
+                    if this.panel == Panel::Outline {
+                        cx.notify();
+                    }
                     this.sync_markdown(
                         editor,
                         matches!(event, EditorEvent::BufferEdited),
@@ -3578,6 +3584,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
     composer::bind(cx);
     context_picker::bind(cx);
     view::thread_search::bind(cx);
+    view::outline_panel::bind(cx);
 
     if modal {
         match settings::KeymapFile::load_asset_allow_partial_failure(settings::VIM_KEYMAP_PATH, cx)

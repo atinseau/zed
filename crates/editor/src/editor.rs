@@ -1074,6 +1074,9 @@ pub struct Editor {
     workspace: Option<(WeakEntity<Workspace>, Option<WorkspaceId>)>,
     input_enabled: bool,
     expects_character_input: bool,
+    /// Whether a line break received as text input is being dispatched as the enter key, see
+    /// `EntityInputHandler::replace_text_in_range`.
+    dispatching_text_input_enter: bool,
     use_modal_editing: bool,
     read_only: bool,
     leader_id: Option<CollaboratorId>,
@@ -2459,6 +2462,7 @@ impl Editor {
             workspace: None,
             input_enabled: !is_minimap,
             expects_character_input: !is_minimap,
+            dispatching_text_input_enter: false,
             use_modal_editing: full_mode,
             read_only: is_minimap,
             use_autoclose: true,

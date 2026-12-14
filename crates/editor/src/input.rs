@@ -2835,6 +2835,12 @@ impl EntityInputHandler for Editor {
         })
     }
 
+    fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        // Platforms that keep their own model of the document, such as iOS, only accept text
+        // input for a handler whose selection lies within a document of known length.
+        Some(self.buffer.read(cx).read(cx).text_summary().len_utf16.0)
+    }
+
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
         let snapshot = self.buffer.read(cx).read(cx);
         let range = self
@@ -2858,6 +2864,35 @@ impl EntityInputHandler for Editor {
     ) {
         if !self.input_enabled {
             cx.emit(EditorEvent::InputIgnored { text: text.into() });
+            return;
+        }
+
+        // Software keyboards deliver their return key as text input, and so do hardware
+        // keyboards on iOS, whose GPUI platform reports no key events. The line break runs the
+        // action bound to enter, such as `editor::Newline`, `editor::ConfirmCompletion` or
+        // `menu::Confirm`, as the key does on the desktop. When no binding handles it, GPUI
+        // inserts it back here as text. The dispatch waits until this editor is no longer being
+        // updated.
+        if text == "\n"
+            && !self.dispatching_text_input_enter
+            && self.marked_text_ranges(cx).is_none()
+        {
+            let editor = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let set_dispatching = |dispatching, cx: &mut App| {
+                    editor
+                        .update(cx, |editor, _| {
+                            editor.dispatching_text_input_enter = dispatching
+                        })
+                        .ok();
+                };
+                set_dispatching(true, cx);
+                window.dispatch_keystroke(
+                    gpui::Keystroke::parse("enter").expect("enter is a valid keystroke"),
+                    cx,
+                );
+                set_dispatching(false, cx);
+            });
             return;
         }
 

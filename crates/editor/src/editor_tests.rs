@@ -641,6 +641,103 @@ fn test_ime_composition(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_text_input_document_length(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    cx.add_window(|window, cx| {
+        let multi_buffer = MultiBuffer::build_multi(
+            [
+                ("añ😀\nb\nc\n", vec![Point::row_range(0..2)]),
+                ("é\nf\n", vec![Point::row_range(0..1)]),
+            ],
+            cx,
+        );
+        let mut editor = build_editor(multi_buffer, window, cx);
+        let text = editor.text(cx);
+        let length = text.encode_utf16().count();
+
+        // Platform text input reads the whole document in UTF-16 code units.
+        assert_eq!(editor.text_length_utf16(window, cx), Some(length));
+        let mut adjusted_range = None;
+        assert_eq!(
+            editor.text_for_range(0..length, &mut adjusted_range, window, cx),
+            Some(text)
+        );
+        assert_eq!(adjusted_range, None);
+
+        // The selection lies within the document, up to its end.
+        editor.move_to_end(&Default::default(), window, cx);
+        let selection = editor.selected_text_range(false, window, cx).unwrap();
+        assert_eq!(selection.range, length..length);
+
+        editor.replace_text_in_range(None, "ü", window, cx);
+        assert_eq!(editor.text_length_utf16(window, cx), Some(length + 1));
+
+        editor
+    });
+}
+
+#[gpui::test]
+async fn test_return_key_text_input(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "enter",
+            SelectAll,
+            Some("Editor && mode == single_line"),
+        )])
+    });
+
+    // The return key of a software keyboard arrives as a line break, which runs the action
+    // bound to enter.
+    {
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text("abc", window, cx);
+            editor
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, "\n", window, cx);
+        });
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "abc");
+            assert_eq!(
+                editor.selected_text_range(false, window, cx).unwrap().range,
+                0..3
+            );
+
+            // Other text is inserted as before.
+            editor.replace_text_in_range(None, "d", window, cx);
+            assert_eq!(editor.text(cx), "d");
+        });
+    }
+
+    // Without a binding for enter, the line break is inserted once.
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let mut editor = Editor::auto_height(1, 4, window, cx);
+        editor.set_text("abc", window, cx);
+        editor.move_to_end(&Default::default(), window, cx);
+        editor
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.replace_text_in_range(None, "\n", window, cx);
+    });
+    cx.run_until_parked();
+    editor.update(cx, |editor, cx| assert_eq!(editor.text(cx), "abc\n"));
+}
+
+#[gpui::test]
 fn test_selection_with_mouse(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

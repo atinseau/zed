@@ -1826,6 +1826,12 @@ impl Workspace {
                             }));
                     }
                 }
+                #[cfg(target_env = "sim")]
+                let strip = if predicted && status.is_none() {
+                    workspace_smoke::prediction_smoke::mark_accept(strip)
+                } else {
+                    strip
+                };
                 element.child(strip.child(button(
                     cx,
                     "predict-close",

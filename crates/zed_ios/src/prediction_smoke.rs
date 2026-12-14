@@ -3,6 +3,18 @@ use super::*;
 use editor::actions as action;
 use gpui::{AsyncWindowContext, WeakEntity};
 
+thread_local! {
+    static ALL:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const {std::cell::Cell::new(None)};
+}
+
+// The provider can finish before the next layout. Record the last action before
+// the close button is appended, regardless of optional cycling controls.
+pub(in crate::ios) fn mark_accept(strip: gpui::Div) -> gpui::Div {
+    strip.on_children_prepainted(|children, _, _| {
+        ALL.set(children.iter().rev().nth(1).map(|child| child.center()));
+    })
+}
+
 fn end(e: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
     let n = e.text(cx).encode_utf16().count();
     e.set_selected_text_range(n..n, window, cx);
@@ -186,6 +198,7 @@ pub(super) async fn run(
         "late {:?}",
         state(cx)
     );
+    ALL.set(None);
     view.update_in(cx, |w, window, cx| w.predict("predict-model", window, cx))?;
     for _ in 0..100 {
         pause(cx, 100).await;
@@ -200,7 +213,14 @@ pub(super) async fn run(
         state(cx)
     );
     capture("pred", mode, id, "model", cx).await?;
-    touch(view, 250., cx).await?;
+    for _ in 0..80 {
+        if ALL.get().is_some() {
+            break;
+        }
+        pause(cx, 25).await;
+    }
+    let target = ALL.take().context("Qwen · bouton Tout absent")?;
+    press(view, target.x.into(), target.y.into(), cx).await?;
     let result = other.read_with(cx, |e, cx| e.text(cx));
     ensure!(result == format!("{start}a + b"), "model {result:?}");
     keys.send(Command::Undo)?;

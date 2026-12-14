@@ -9654,7 +9654,7 @@ pub(super) mod merge_smoke;
 #[path = "modal_smoke.rs"]
 mod modal_smoke;
 #[path = "prediction_smoke.rs"]
-mod prediction_smoke;
+pub(super) mod prediction_smoke;
 #[path = "repl_smoke.rs"]
 mod repl_smoke;
 #[path = "task_smoke.rs"]

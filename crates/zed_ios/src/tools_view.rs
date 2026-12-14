@@ -47,6 +47,52 @@ fn changes(diff: &str) -> gpui::Div {
 }
 
 impl Workspace {
+    fn git_options_list(&self, cx: &Cx) -> gpui::Stateful<gpui::Div> {
+        let mut list = div().id("git-options").flex_1().min_h_0().overflow_y_scroll();
+        let base = match self.settings.git_diff_base {
+            storage::GitDiffBase::Head => "Utiliser la branche par défaut",
+            storage::GitDiffBase::DefaultBranch => "Utiliser HEAD par défaut",
+        };
+        for (command, glyph, caption) in [
+            ("git::OpenModifiedFiles", "file_diff", "Ouvrir les fichiers modifiés"),
+            ("remotes", "cloud_download", "Distants"),
+            ("git::CompareWithBranch", "git_branch", "Comparer avec une branche…"),
+            ("git::ToggleDiffBase", "diff", base),
+        ] {
+            let item = row()
+                .id(command)
+                .px_3()
+                .gap_2()
+                .min_h(px(44.))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .hover(|style| style.bg(rgb(SELECT)))
+                .child(icon(glyph, BLUE))
+                .child(label(caption))
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    if !workspace.git_options || workspace.busy {
+                        return;
+                    }
+                    workspace.git_options = false;
+                    match command {
+                        "remotes" => workspace.open_remotes(SyncMode::All, false, window, cx),
+                        "git::OpenModifiedFiles" => workspace.open_modified_files(window, cx),
+                        _ => workspace.project_diff(command, window, cx),
+                    }
+                    cx.notify();
+                }));
+            let control = div().child(item);
+            #[cfg(target_env = "sim")]
+            let control = if command == "git::OpenModifiedFiles" {
+                workspace_smoke::git_documents_smoke::menu_control(control, false)
+            } else {
+                control
+            };
+            list = list.child(control);
+        }
+        list
+    }
+
     pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
         if let Some(report) = &self.git_report
             && let Some(comparison) = &report.comparison
@@ -125,31 +171,37 @@ impl Workspace {
             ));
         };
         if !report.initialized {
-            return panel
-                .child(header)
+            let control = div().child(
+                button(cx, "git-init", "git_branch_plus", "Initialiser Git", BLUE, |_, window, cx| {
+                    window.dispatch_action(Box::new(git::Init), cx);
+                }).h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let control = workspace_smoke::git_documents_smoke::init_control(control);
+            return panel.child(header)
                 .child(note("Ce projet n’a pas encore de dépôt Git.", MUTED))
-                .child(button(
-                    cx,
-                    "git-init",
-                    "git_branch_plus",
-                    "Initialiser Git",
-                    BLUE,
-                    |this, _, cx| this.run_git(GitCommand::Init, cx),
-                ));
+                .child(control);
         }
         let header = header.when(report.diff.is_none(), |h| {
-            h.child(button(cx, "git-compare","diff","",BLUE,
-                |w,window,cx| w.project_diff("git::Diff",window,cx)).h(px(44.)))
-            .child(button(
-                cx,
-                "git-sync",
-                "cloud_download",
-                "Distants",
-                BLUE,
-                |w, window, cx| w.open_remotes(SyncMode::All, false, window, cx),
-            ))
+            let more = div().flex_none().child(
+                button(cx, "git-more", if self.git_options { "chevron_up" } else { "ellipsis" },
+                    "", BLUE, |w, _, cx| {
+                        if !w.busy {
+                            w.git_options = !w.git_options;
+                            cx.notify();
+                        }
+                    }).size(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let more = workspace_smoke::git_documents_smoke::menu_control(more, true);
+            h.child(button(cx, "git-compare", "diff", "Diff", BLUE,
+                |w, window, cx| w.project_diff("git::Diff", window, cx)).h(px(44.)))
+                .child(more)
         });
         let mut panel = panel.child(header);
+        if self.git_options && report.diff.is_none() {
+            return panel.child(self.git_options_list(cx));
+        }
         if let Some(diff) = &report.diff {
             let mut body = div().id("git-diff").flex_1().min_h_0().overflow_y_scroll();
             if let Some((path, staged)) = &report.diff_target {

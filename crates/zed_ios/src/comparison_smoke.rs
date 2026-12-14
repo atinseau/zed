@@ -6,11 +6,13 @@ use view::comparison_view as action;
 type View = WeakEntity<Workspace>;
 
 thread_local! {
-    static FILE:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    pub(super) static FILE:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
 }
 
 pub(in crate::ios) fn locate(row: gpui::Div, path: &str) -> gpui::Div {
-    if path == "settings.rs" && std::env::var_os("ZED_IOS_SMOKE").is_some() {
+    if path == "settings.rs"
+        && (std::env::var_os("ZED_IOS_SMOKE").is_some() || git_documents_smoke::active())
+    {
         row.on_children_prepainted(|b, _, _| FILE.set(b.last().map(|b| b.center())))
     } else {
         row

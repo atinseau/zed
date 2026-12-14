@@ -536,6 +536,9 @@ impl Workspace {
                 }
                 push("Git", PanelAction::Navigate(Panel::Git));
                 if self.git_supported() {
+                    if self.git_report.as_ref().is_none_or(|report| !report.initialized) {
+                        push("Initialiser Git", PanelAction::File("git::Init"));
+                    }
                     push("Changer de branche", PanelAction::File("branches"));
                     push("Renommer la branche", PanelAction::File("rename-branch"));
                     push(
@@ -2347,8 +2350,6 @@ impl Workspace {
             "push" => self.open_remotes(SyncMode::Push, false, window, cx),
             "add-remote" => self.open_remotes(SyncMode::All, true, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
-            "git::OpenModifiedFiles" => self.open_modified_files(window, cx),
-            key if comparison_view::ACTIONS.iter().any(|(id,_)| *id == key) => self.project_diff(key,window,cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
             "save-all" => self.save_all(window, cx),
@@ -2507,6 +2508,11 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         match action {
+            PanelAction::File("git::Init") => return self.initialize_git(window, cx),
+            PanelAction::File("git::OpenModifiedFiles") => return self.open_modified_files(window, cx),
+            PanelAction::File(name) if comparison_view::ACTIONS.iter().any(|(id,_)| *id == name) => {
+                return self.project_diff(name, window, cx);
+            }
             PanelAction::File("zed::CopyInstalledExtensionsIntoClipboard") => return self.copy_extensions(cx),
             PanelAction::File("zed::ReloadExtensions") => return self.reload_extensions(cx),
             PanelAction::File("extension-updates")=>{
@@ -3385,8 +3391,6 @@ impl Workspace {
             strip
                 .flex_col()
                 .w(width)
-                // Keep the first touch target clear of the Duo clock and radio indicators.
-                .pt(px(if short { 160. } else { 166. }))
                 .gap(px(if short { 3. } else { 8. }))
         } else {
             strip.h(px(60.)).justify_around()
@@ -3439,7 +3443,27 @@ impl Workspace {
                     })),
             );
         }
-        strip
+        if let Some(width) = width {
+            // Reserve the clock and radios outside the scrollable area so a
+            // swipe never moves a command under the system status indicators.
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(width)
+                .pt(px(if short { 160. } else { 166. }))
+                .bg(rgb(PANEL))
+                .child(
+                    div()
+                        .id("duo-rail")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(strip),
+                )
+        } else {
+            strip
+        }
     }
 }
 impl Render for Workspace {
@@ -3493,7 +3517,7 @@ impl Render for Workspace {
             !matches!(self.form, Some(Form::Close(..)))
                 && (self.compact_panel || self.tabs.is_empty())
         };
-        let rail = (safe.left.max(safe.right) >= px(70.)) && height >= px(530.);
+        let rail = safe.left.max(safe.right) >= px(70.) && height >= px(320.);
         let top_nav = !rail && safe.top >= px(64.) && width >= px(535.);
         if rail || top_nav {
             self.menu_open = false;
@@ -3702,7 +3726,11 @@ impl Render for Workspace {
                     .tabs
                     .get(self.active)
                     .is_some_and(|t| t.thread.profiles.is_some()));
-        let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
+        // Without an editor, the sidebar is the only focus target for Git actions.
+        let focus_git_panel = show_panel
+            && (!wide || self.tabs.is_empty())
+            && self.form.is_none()
+            && self.panel == Panel::Git;
         let compact_debug = show_panel
             && !wide
             && self.form.is_none()
@@ -3718,7 +3746,7 @@ impl Render for Workspace {
             if !self.debug_focus.is_focused(window) {
                 window.focus(&self.debug_focus, cx)
             }
-        } else if compact_git {
+        } else if focus_git_panel {
             if !self.git_focus.is_focused(window) {
                 window.focus(&self.git_focus, cx);
             }
@@ -3760,7 +3788,7 @@ impl Render for Workspace {
                             "DuoDebug"
                         })
                 })
-                .when(compact_git, |p| {
+                .when(focus_git_panel, |p| {
                     p.track_focus(&self.git_focus).key_context("DuoGit")
                 });
             let decision = self
@@ -4110,6 +4138,14 @@ impl Render for Workspace {
                         cx.stop_propagation();
                         w.prompt_commit(window, cx);
                     }
+                }))
+                .capture_action(cx.listener(|w, _: &git::Init, window, cx| {
+                    if w.form.is_some() {
+                        cx.propagate();
+                        return;
+                    }
+                    cx.stop_propagation();
+                    w.initialize_git(window, cx);
                 }))
                 .capture_action(cx.listener(|w, _: &git::OpenModifiedFiles, window, cx| {
                     if w.form.is_some() {

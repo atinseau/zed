@@ -349,7 +349,7 @@ impl Workspace {
                     }));
                 let wrapper = div().child(control);
                 #[cfg(target_env = "sim")]
-                let wrapper = if self.touch_test && i == 0 {
+                let wrapper = if (self.touch_test || workspace_smoke::git_documents_smoke::active()) && i == 0 {
                     workspace_smoke::locate_log(wrapper, true)
                 } else {
                     wrapper
@@ -439,7 +439,7 @@ impl Workspace {
                     }));
             let wrapper = div().child(control);
             #[cfg(target_env = "sim")]
-            let wrapper = if self.touch_test && i == 0 {
+            let wrapper = if (self.touch_test || workspace_smoke::git_documents_smoke::active()) && i == 0 {
                 workspace_smoke::locate_log(wrapper, false)
             } else {
                 wrapper

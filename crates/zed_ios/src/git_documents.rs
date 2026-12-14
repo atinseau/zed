@@ -134,6 +134,14 @@ fn read_batch(
 }
 
 impl Workspace {
+    pub(super) fn initialize_git(&mut self, window: &mut Window, cx: &mut Cx) {
+        if self.busy || self.form.is_some() || !self.git_supported() {
+            return;
+        }
+        self.reveal_git(window, cx);
+        self.run_git(GitCommand::Init, cx);
+    }
+
     pub(super) fn open_git_document(&mut self, history: bool, window: &mut Window, cx: &mut Cx) {
         if self.busy || self.form.is_some() || self.panel != Panel::Git {
             return;
@@ -204,7 +212,7 @@ impl Workspace {
                 Ok::<_, anyhow::Error>((paths.len(), skipped))
             }
             .await;
-            let _ = view.update(cx, |w, cx| {
+            if let Err(error) = view.update(cx, |w, cx| {
                 w.busy = false;
                 match result {
                     Err(e) => w.message(format!("Git · {e:#}"), true, cx),
@@ -223,7 +231,9 @@ impl Workspace {
                         cx.notify();
                     }
                 }
-            });
+            }) {
+                eprintln!("Git tabs: {error:#}");
+            }
         })
         .detach();
     }

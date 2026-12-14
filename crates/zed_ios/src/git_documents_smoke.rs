@@ -8,7 +8,7 @@ thread_local! {
 }
 
 pub(in crate::ios) fn locate(control: gpui::Div, history: bool) -> gpui::Div {
-    if std::env::var_os("ZED_IOS_SMOKE").is_none() {
+    if std::env::var_os("ZED_IOS_SMOKE").is_none() && !active() {
         return control;
     }
     control.on_children_prepainted(move |bounds, _, _| {
@@ -175,5 +175,238 @@ pub(super) async fn batch(view: &View, cx: &mut Cx) -> Result<()> {
     eprintln!(
         "ZED_GIT_DOCUMENTS_OK local · OpenModifiedFiles · cmd-alt-g m · 14 tabs · draft · CRLF · binary skipped · index unchanged"
     );
+    Ok(())
+}
+
+type Point = std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>;
+thread_local! {
+    static MORE: Point = const {std::cell::Cell::new(None)};
+    static BATCH: Point = const {std::cell::Cell::new(None)};
+    static INIT: Point = const {std::cell::Cell::new(None)};
+}
+
+pub(in crate::ios) fn active() -> bool {
+    std::env::var("ZED_IOS_RECOVERY_STAGE")
+        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-"))
+}
+
+pub(in crate::ios) fn init_control(control: gpui::Div) -> gpui::Div {
+    control.when(active(), |d| {
+        d.on_children_prepainted(|b, _, _| INIT.set(b.first().map(|b| b.center())))
+    })
+}
+
+pub(in crate::ios) fn menu_control(control: gpui::Div, more: bool) -> gpui::Div {
+    control.when(active(), |d| {
+        d.on_children_prepainted(move |b, _, _| {
+            let point = if more { &MORE } else { &BATCH };
+            point.set(b.first().map(|b| b.center()));
+        })
+    })
+}
+
+async fn touch(
+    view: &View,
+    target: &'static std::thread::LocalKey<Point>,
+    cx: &mut Cx,
+) -> Result<()> {
+    target.set(None);
+    view.update(cx, |_, cx| cx.notify())?;
+    tap_control(view, target, cx).await?;
+    semantic_smoke::pause(cx, 110).await;
+    wait_for_storage(view, cx).await
+}
+
+async fn status(view: &View, cx: &mut Cx) -> Result<()> {
+    view.update_in(cx, |w, win, cx| {
+        w.reveal_git(win, cx);
+        w.run_git(GitCommand::Status, cx);
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.git_report.is_some(),
+            "Status · {} · {}",
+            w.git_error,
+            w.notice
+        );
+        Ok(())
+    })?
+}
+
+pub(super) async fn project(
+    view: &View,
+    mode: &str,
+    id: uuid::Uuid,
+    init: bool,
+    cx: &mut Cx,
+) -> Result<()> {
+    use super::{semantic_smoke::pause, task_smoke::capture};
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        if mode != "local" {
+            let server = if mode == "mac" {
+                storage::paired().context("Pair")?.server
+            } else {
+                w.settings.servers.first().cloned().context("SFTP")?
+            };
+            w.open_project(Project::Server(server), win, cx);
+        }
+        Ok(())
+    })??;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        ensure!(
+            matches!(
+                (&w.project, mode),
+                (Some(Project::Local(_)), "local") | (Some(Project::Server(_)), "mac" | "sftp")
+            ),
+            "Wrong workspace · {}",
+            w.notice
+        );
+        for i in (0..w.tabs.len()).rev() {
+            w.close(i, win, cx);
+        }
+        ensure!(w.tabs.is_empty(), "Clean start");
+        eprintln!(
+            "ZED_GIT_LAYOUT {mode} · {:?} · {:?} · wide={}",
+            win.viewport_size(),
+            win.insets().safe_area,
+            w.wide_layout(win)
+        );
+        Ok(())
+    })??;
+    if mode == "sftp" {
+        view.update_in(cx, |w, win, cx| -> Result<()> {
+            ensure!(!w.git_supported());
+            w.command(view::PanelAction::File("git::Init"), win, cx);
+            w.command(view::PanelAction::File("git::OpenModifiedFiles"), win, cx);
+            ensure!(!w.busy && w.git_report.is_none());
+            w.choose("settings.rs".into(), false, win, cx);
+            Ok(())
+        })??;
+        wait_for_storage(view, cx).await?;
+        ensure!(view.read_with(cx, |w, _| {
+            w.tabs.first().is_some_and(|t| t.path == "settings.rs")
+        })?);
+        return Ok(());
+    }
+
+    status(view, cx).await?;
+    if init {
+        ensure!(view.read_with(cx, |w, _| {
+            w.git_report.as_ref().is_some_and(|r| !r.initialized)
+        })?);
+        touch(view, &INIT, cx).await?;
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                w.git_report.as_ref().is_some_and(|r| r.initialized
+                    && r.branch == "main"
+                    && r.files.iter().any(|f| f.path == "settings.rs" && !f.staged)),
+                "Git init · {} · {}",
+                w.notice,
+                w.git_error
+            );
+            Ok(())
+        })??;
+        return Ok(());
+    }
+
+    touch(view, &MORE, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.git_options)?, "Options missing");
+    capture("gp", mode, id, "options", cx).await?;
+    touch(view, &BATCH, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let paths = w.tabs.iter().map(|t| t.path.as_str()).collect::<Vec<_>>();
+        ensure!(
+            paths == ["settings.rs", "theme.txt"],
+            "Modified {paths:?} · {}",
+            w.notice
+        );
+        ensure!(
+            w.tabs[0].base == "const LIMIT: usize = 42;\n"
+                && w.tabs[1].base == "café 🦀\r\n"
+                && !w.git_options
+        );
+        Ok(())
+    })??;
+    // Force ViewFile to read a closed path, then check OpenFileAtHead with
+    // an unsaved change to that same document.
+    view.update_in(cx, |w, win, cx| {
+        w.close(0, win, cx);
+        w.project_diff("git::DiffHead", win, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    touch(view, &comparison_smoke::FILE, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.comparison.as_ref())
+            .and_then(|p| p.patch.as_deref())
+            .is_some_and(|text| text.contains("+const LIMIT: usize = 42;")))?,
+        "Wrong comparison"
+    );
+    capture("gp", mode, id, "diff", cx).await?;
+    touch(view, &WORKING, cx).await?;
+    let editor = view.update_in(cx, |w, win, cx| -> Result<_> {
+        let tab = w.tabs.get(w.active).context("No active tab")?;
+        ensure!(
+            w.tabs.len() == 2
+                && tab.path == "settings.rs"
+                && !w.compact_panel
+                && tab.base.contains("42;"),
+            "Open file · {}",
+            w.notice
+        );
+        let editor = tab.editor.clone();
+        w.edit("// brouillon\n", win, cx);
+        win.dismiss_virtual_keyboard();
+        Ok(editor)
+    })??;
+    pause(cx, 200).await;
+    let draft = editor.read_with(cx, |e, cx| e.text(cx));
+    ensure!(draft.contains("brouillon"), "Draft missing");
+    view.update_in(cx, |w, win, cx| w.open_git_history(true, win, cx))?;
+    wait_for_storage(view, cx).await?;
+    for detail in [false, true] {
+        LOG_BUTTON.set(None);
+        view.update(cx, |_, cx| cx.notify())?;
+        for _ in 0..200 {
+            if LOG_BUTTON.get().is_some_and(|(d, _)| d == detail) {
+                break;
+            }
+            pause(cx, 15).await;
+        }
+        let (actual, p) = LOG_BUTTON.take().context("Missing log row")?;
+        ensure!(actual == detail, "Wrong log target");
+        semantic_smoke::press(view, p.x.into(), p.y.into(), cx).await?;
+        wait_for_storage(view, cx).await?;
+    }
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .git_report
+            .as_ref()
+            .and_then(|r| r.log.as_ref())
+            .and_then(|p| p.detail.as_ref())
+            .and_then(|d| d.patch.as_deref())
+            .is_some_and(|text| text.contains("+const LIMIT: usize = 20;")))?,
+        "Commit preview"
+    );
+    capture("gp", mode, id, "history", cx).await?;
+    touch(view, &HISTORY, cx).await?;
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        let tab = w.tabs.get(w.active).context("Missing tab")?;
+        ensure!(
+            tab.editor == editor
+                && tab.dirty
+                && tab.editor.read(cx).text(cx) == draft
+                && w.tabs.len() == 2
+                && !w.compact_panel,
+            "Draft lost"
+        );
+        win.dismiss_virtual_keyboard();
+        Ok(())
+    })??;
+    capture("gp", mode, id, "editor", cx).await?;
     Ok(())
 }

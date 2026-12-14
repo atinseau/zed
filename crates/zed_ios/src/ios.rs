@@ -427,6 +427,7 @@ struct Workspace {
     jobs: tasks::Jobs,
     git_report: Option<source_control::Report>,
     git_error: String,
+    git_options: bool,
     language_items: Vec<language_tools::Item>,
     language_generation: u64,
     menu_open: bool,
@@ -519,6 +520,7 @@ impl Workspace {
             jobs: tasks::Jobs::default(),
             git_report: None,
             git_error: String::new(),
+            git_options: false,
             profiles: Profiles::default(),
             recents: Default::default(),
             market: market::Market::default(),
@@ -2327,6 +2329,7 @@ impl Workspace {
         if self.busy {
             return;
         }
+        self.git_options = false;
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -2457,6 +2460,7 @@ impl Workspace {
     }
 
     fn toggle(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_options = false;
         self.tree_selection = None;
         self.tree_menu = false;
         let wide = self.wide_layout(window);

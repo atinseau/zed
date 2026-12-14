@@ -35,6 +35,28 @@ struct BookmarkTarget {
     buffer_anchor: text::Anchor,
 }
 
+#[cfg(target_os = "ios")]
+#[derive(Clone)]
+pub struct StandaloneBookmarks {
+    pub entries: std::rc::Rc<std::cell::RefCell<Vec<project::bookmark_store::Bookmark>>>,
+    pub toggle: std::rc::Rc<dyn Fn(u32, &mut gpui::App)>,
+}
+
+#[cfg(target_os = "ios")]
+impl crate::Addon for StandaloneBookmarks {
+    fn to_any(&self) -> &dyn std::any::Any { self }
+}
+
+/// Paths for read-only excerpts without a worktree file handle.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+pub struct ExcerptTitles(pub std::collections::HashMap<text::BufferId, String>);
+
+#[cfg(target_os = "ios")]
+impl crate::Addon for ExcerptTitles {
+    fn to_any(&self) -> &dyn std::any::Any { self }
+}
+
 impl Editor {
     fn bookmark_exists_for_target(
         bookmark_store: &Entity<BookmarkStore>,
@@ -147,6 +169,14 @@ impl Editor {
         let Some(buffer) = self.buffer.read(cx).buffer(position.buffer_id) else {
             return;
         };
+
+        #[cfg(target_os = "ios")]
+        if let Some(bookmarks) = self.addon::<StandaloneBookmarks>() {
+            let toggle = bookmarks.toggle.clone();
+            let row = position.summary::<Point>(&buffer.read(cx).text_snapshot()).row;
+            cx.defer(move |cx| toggle(row, cx));
+            return;
+        }
 
         let Some(bookmark_store) = self.bookmark_store.clone() else {
             return;

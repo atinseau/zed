@@ -2157,6 +2157,7 @@ impl Workspace {
         state: &symbols::Picker,
         cx: &Cx,
     ) -> gpui::Div {
+        let marks=state.bookmarks.is_some();
         let hierarchy=state.lookup.as_ref().is_some_and(|l|l.method.hierarchy());
         let diagnostics_view = state.lookup.as_ref().is_some_and(|l| l.method.diagnostic());
         let project = state.lookup.as_ref().is_some_and(|l| l.method == Method::ProjectDiagnostics);
@@ -2182,7 +2183,7 @@ impl Workspace {
                     MUTED,
                     move |w, window, cx| {
                         if w.input.focus_handle(cx).is_focused(window) {
-                            if diagnostics_view || hierarchy { window.focus(&w.diagnostic_focus, cx); } else { window.blur(cx); }
+                            if diagnostics_view || hierarchy || marks { window.focus(&w.diagnostic_focus, cx); } else { window.blur(cx); }
                             window.dismiss_virtual_keyboard();
                         } else {
                             window.focus(&w.input.focus_handle(cx), cx);
@@ -2212,6 +2213,25 @@ impl Workspace {
         } else {
             panel.child(header)
         };
+        if let Some(browser)=&state.bookmarks {
+            panel=panel.track_focus(&self.diagnostic_focus);
+            if !state.pending && !state.rows.is_empty(){
+                let preview=div().child(button(cx,"marks-preview","eye","Aperçu",if browser.preview{BLUE}else{MUTED},|w,win,cx|{
+                    if let Some(b)=w.symbols.as_mut().and_then(|s|s.bookmarks.as_mut()){b.preview=!b.preview;}
+                    w.follow_bookmark(win,cx);
+                    cx.notify();
+                }).h(px(44.)));
+                #[cfg(target_env="sim")]
+                let preview=workspace_smoke::agent_diagnostics_smoke::locate("marks-preview",preview);
+                let count=state.rows.len();
+                panel=panel.child(row().px_1().flex_none().justify_between()
+                    .child(label(format!("{count} signet{}",if count>1{"s"}else{""})).pl_1().text_size(px(14.)))
+                    .child(preview));
+                if browser.preview && let Some(viewer)=&browser.viewer {
+                    panel=panel.child(div().min_h_0().flex_1().w_full().overflow_hidden().child(viewer.clone()));
+                }
+            }
+        }
         if let Some(lookup)=state.lookup.as_ref().filter(|l|l.method.hierarchy()){
             panel=self.calls_bar(panel,state,lookup,cx);
         }
@@ -2245,7 +2265,7 @@ impl Workspace {
         }
         if state.pending {
             return panel.child(note(
-                if state.lookup.is_some() {
+                if marks {"Lecture des signets…"} else if state.lookup.is_some() {
                     "Analyse sur le Mac…"
                 } else {
                     "Analyse des symboles…"
@@ -2404,7 +2424,7 @@ impl Workspace {
             return panel.child(note("Recherche trop longue", ORANGE));
         }
         if state.rows.is_empty() {
-            return panel.child(note("Aucun symbole trouvé", MUTED));
+            return panel.child(note(if marks {"Aucun signet trouvé"}else{"Aucun symbole trouvé"}, MUTED));
         }
         let revision = state.revision;
         let list = gpui::uniform_list(
@@ -2493,6 +2513,8 @@ impl Workspace {
                         } else {
                             controls
                         };
+                        #[cfg(target_env = "sim")]
+                        let controls=if marks && index==0 {workspace_smoke::agent_diagnostics_smoke::locate("marks-first",controls)}else{controls};
                         Some(controls)
                     })
                     .collect::<Vec<_>>()

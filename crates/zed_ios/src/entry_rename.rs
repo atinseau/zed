@@ -755,6 +755,7 @@ impl Workspace {
         self.finder.rename_entry(&change);
         self.history.rename_entry(&change);
         self.rename_closed(&change);
+        self.move_bookmarks(&change,false,cx);
         self.skipped.retain(|p| !change.occupied(p));
         for p in &mut self.skipped {
             change.rebase(p);

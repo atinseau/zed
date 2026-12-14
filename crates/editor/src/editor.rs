@@ -50,6 +50,8 @@ mod split;
 pub mod split_editor_view;
 
 mod bookmarks;
+#[cfg(target_os = "ios")]
+pub use bookmarks::{ExcerptTitles, StandaloneBookmarks};
 #[cfg(test)]
 mod code_completion_tests;
 #[cfg(test)]
@@ -1941,6 +1943,11 @@ impl Editor {
         clone.needs_initial_data_update = self.enable_lsp_data;
         clone.enable_runnables = self.enable_runnables;
         clone.enable_code_lens = self.enable_code_lens;
+        #[cfg(target_os = "ios")]
+        if let Some(marks) = self.addon::<StandaloneBookmarks>() {
+            clone.register_addon(marks.clone());
+            clone.show_bookmarks = self.show_bookmarks;
+        }
         if let Some(bookmarks_tab_state) = self.bookmarks_tab_state.clone() {
             clone.set_bookmarks_tab_state(bookmarks_tab_state, cx);
         }
@@ -4344,6 +4351,20 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> HashSet<DisplayRow> {
         let mut bookmark_display_points = HashSet::default();
+
+        #[cfg(target_os = "ios")]
+        if let Some(marks) = self.addon::<StandaloneBookmarks>() {
+            let buffer = snapshot.buffer_snapshot();
+            for entry in marks.entries.borrow().iter() {
+                if let Some(anchor) = buffer.anchor_in_buffer(entry.anchor) {
+                    let row = anchor.to_point(buffer).to_display_point(snapshot).row();
+                    if range.contains(&row) {
+                        bookmark_display_points.insert(row);
+                    }
+                }
+            }
+            return bookmark_display_points;
+        }
 
         let Some(bookmark_store) = self.bookmark_store.clone() else {
             return bookmark_display_points;

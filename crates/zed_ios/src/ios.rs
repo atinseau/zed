@@ -114,6 +114,8 @@ pub(crate) mod semantic;
 mod smoke;
 #[path = "snippets.rs"]
 mod snippets;
+#[path = "bookmarks.rs"]
+pub(crate) mod bookmarks;
 #[path = "symbols.rs"]
 mod symbols;
 #[path = "trash.rs"]
@@ -178,6 +180,7 @@ impl LineEndings {
 }
 
 struct Document {
+    marks: bookmarks::Marks,
     draft_title: Option<String>,
     notebook: Option<notebook::State>,
     conflicts: Option<view::conflicts::Review>,
@@ -259,6 +262,7 @@ enum Form {
     QuickOpen,
     Recents,
     Symbols,
+    Bookmark(bookmarks::Prompt),
     Rename,
     RenameEntry(std::sync::Arc<storage::RenameSource>),
     AddToolchain,
@@ -701,6 +705,7 @@ impl Workspace {
         };
         let prefill = match &form {
             Form::Draft(..) => Some("conversation.md"),
+            Form::Bookmark(p) => Some(p.label.as_str()),
             Form::RenameEntry(source) => Some(leaf(&source.path)),
             Form::CloneName(url) => Some(clone_project::suggestion(url)),
             Form::RemoteName => Some("origin"),
@@ -732,6 +737,7 @@ impl Workspace {
         }
         .map(str::to_owned);
         let hint = match &form {
+            Form::Bookmark(_) => "Nom du signet",
             Form::RenameEntry(_) => "Nouveau nom ou chemin relatif",
             Form::StashFilter => "Message, SHA ou numéro",
             Form::Stash(_) => "Message facultatif",
@@ -756,6 +762,7 @@ impl Workspace {
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
             Form::Model => "Identifiant du modèle",
+            Form::Symbols if self.symbols.as_ref().is_some_and(|s| s.bookmarks.is_some()) => "Chercher un signet",
             Form::Symbols if self.symbols.as_ref().is_some_and(|s| s.lookup.is_some()) => {
                 "Filtrer les résultats"
             }
@@ -830,7 +837,7 @@ impl Workspace {
                 | Form::Close(..)
                 | Form::Trash(..)
                 | Form::TrashList(_)
-                | Form::ThreadDelete(..) | Form::ThreadImport(_)
+                | Form::Bookmark(bookmarks::Prompt { clear: true, .. }) | Form::ThreadDelete(..) | Form::ThreadImport(_)
         ) {
             // UIKit can still deliver edits to the last painted handler until focus changes.
             if matches!(form, Form::Trash(..) | Form::TrashList(_)) {
@@ -859,6 +866,7 @@ impl Workspace {
                                 this.filter_recents(cx);
                             } else if matches!(this.form, Some(Form::Symbols)) {
                                 this.filter_symbols(cx);
+                                this.follow_bookmark(window,cx);
                             } else if matches!(this.form, Some(Form::Rename)) {
                                 this.rename_input_changed(cx);
                             } else if matches!(this.form, Some(Form::ActionFilter)) {
@@ -896,12 +904,12 @@ impl Workspace {
                 && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
             if ending {
                 window.focus(&self.ending_focus, cx);
-            } else if lookup.is_some_and(|method|method.diagnostic() || method.hierarchy()) {
+            } else if self.browsing_marks() || lookup.is_some_and(|method|method.diagnostic() || method.hierarchy()) {
                 window.focus(&self.diagnostic_focus, cx);
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
             }
-            if lookup.is_some() || ending || matches!(form, Form::SwitchTabs) {
+            if self.browsing_marks() || lookup.is_some() || ending || matches!(form, Form::SwitchTabs) {
                 window.dismiss_virtual_keyboard();
             } else {
                 window.request_virtual_keyboard();
@@ -1006,7 +1014,7 @@ impl Workspace {
                 Form::GitTransfer(SyncMode::Push, ..)
                     | Form::Trash(..)
                     | Form::TrashList(_)
-                    | Form::ThreadDelete(..) | Form::ThreadImport(_)
+                    | Form::Bookmark(bookmarks::Prompt { clear: true, .. }) | Form::ThreadDelete(..) | Form::ThreadImport(_)
             )
         ) {
             window.dismiss_virtual_keyboard();
@@ -1060,6 +1068,7 @@ impl Workspace {
             return Ok(());
         }
         match form {
+            Form::Bookmark(p) => self.submit_bookmark(p,text,window,cx)?,
             Form::RenameEntry(source) => self.submit_entry_rename(source, input, window, cx)?,
             Form::Stash(kind) => {
                 ensure!(text.len()<=1024 && !text.chars().any(char::is_control),"Message de 1 024 octets maximum");
@@ -2166,6 +2175,7 @@ impl Workspace {
             }
             editor
         });
+        let marks = self.attach_bookmarks(staged.or(self.project.as_ref()),&path,&buffer,&editor,cx);
         let mut menu_visible = (false, false, 0, false, false, None, false);
         let completion_observer = cx.observe(&editor, move |_, editor, cx| {
             let visible = (
@@ -2252,6 +2262,7 @@ impl Workspace {
                 tab.dirty = tab.draft_title.is_some() || buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
                 tab.checkpoint(matches!(this.project, Some(Project::Server(_))), cx);
+                this.store_marks(editor,cx);
                 this.remap_blame(editor, window, cx);
                 let active = this
                     .tabs
@@ -2287,6 +2298,7 @@ impl Workspace {
             },
         );
         Document {
+            marks,
             draft_title: None,
             notebook: notebook::State::open(&path, &editor, cx).ok(),
             pinned: false,

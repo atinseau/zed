@@ -96,11 +96,22 @@ pub(super) struct Picker {
     cancelled: Arc<AtomicBool>,
     index: Option<Arc<Index>>,
     pub lookup: Option<semantic::Lookup>,
+    pub bookmarks: Option<bookmarks::Browser>,
     cursor: Option<usize>,
 }
 
 impl Picker {
     pub fn lookup(previous: (bool, bool), method: Method) -> Self {
+        let mut picker=Self::empty(previous,Arc::new(AtomicBool::new(false)));
+        picker.lookup=Some(semantic::Lookup {calls:None,method,report:None});
+        picker
+    }
+    pub fn bookmarks(previous:(bool,bool),overview:bool,stop:Arc<AtomicBool>)->Self{
+        let mut picker=Self::empty(previous,stop);
+        picker.bookmarks=Some(bookmarks::Browser::new(overview));
+        picker
+    }
+    fn empty(previous:(bool,bool),cancelled:Arc<AtomicBool>)->Self{
         Self {
             previous,
             project: true,
@@ -111,14 +122,8 @@ impl Picker {
             scroll: gpui::UniformListScrollHandle::new(),
             revision: 0,
             input: String::new(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            index: None,
-            cursor: None,
-            lookup: Some(semantic::Lookup {
-                calls: None,
-                method,
-                report: None,
-            }),
+            cancelled,
+            index:None, cursor:None, bookmarks:None, lookup:None,
         }
     }
 }
@@ -262,6 +267,7 @@ impl Workspace {
             message: String::new(),
             index: None,
             lookup: None,
+            bookmarks: None,
             revision: 0,
             scroll: gpui::UniformListScrollHandle::new(),
             cursor,
@@ -303,6 +309,15 @@ impl Workspace {
         let Some(state) = self.symbols.as_mut() else {
             return;
         };
+        if let Some(browser)=&state.bookmarks {
+            state.input=self.input.read(cx).text(cx);
+            state.rows=browser.rows(&state.input);
+            state.revision=state.revision.wrapping_add(1);
+            state.selected=0;
+            state.scroll.scroll_to_item(0,gpui::ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        }
         if let Some(lookup) = &state.lookup {
             state.input = self.input.read(cx).text(cx);
             state.revision = state.revision.wrapping_add(1);
@@ -418,6 +433,7 @@ impl Workspace {
                 .scroll
                 .scroll_to_item(state.selected, gpui::ScrollStrategy::Nearest);
         }
+        self.follow_bookmark(window,cx);
         cx.notify();
     }
 
@@ -437,7 +453,10 @@ impl Workspace {
             return;
         }
         let Some(row) = state.rows.get(i) else { return };
-        let dest = if let Some(lookup) = &state.lookup {
+        let dest = if let Some(browser)=&state.bookmarks {
+            let Some(dest)=browser.destination(row.id) else{return};
+            dest
+        } else if let Some(lookup) = &state.lookup {
             let Some(dest) = lookup.destination(row.id) else {
                 return;
             };

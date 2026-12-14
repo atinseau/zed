@@ -267,6 +267,7 @@ impl Workspace {
                 Form::BranchFilter => "Filtrer les branches".into(),
                 Form::Branch => "Nouvelle branche".into(),
                 Form::ThreadFilter(_) => "Chercher dans les conversations".into(),
+                Form::Bookmark(p) => if p.clear{"Effacer tous les signets ?".into()}else{"Nom du signet".into()},
                 Form::ThreadName(..) => "Renommer la conversation".into(),
                 Form::Trash(..) | Form::TrashList(_) => "Corbeille".into(),
                 Form::ThreadImport(_) => "Importer un fil Zed ?".into(),
@@ -294,7 +295,7 @@ impl Workspace {
                 }
                 Form::Rename => "Renommer le symbole".into(),
                 Form::Symbols => {
-                    if let Some(lookup) = self.symbols.as_ref().and_then(|s| s.lookup.as_ref()) {
+                    if self.browsing_marks() { "Signets du projet".into() } else if let Some(lookup) = self.symbols.as_ref().and_then(|s| s.lookup.as_ref()) {
                         lookup.method.caption().into()
                     } else if self.symbols.as_ref().is_some_and(|s| s.project) {
                         "Symboles du projet".into()
@@ -2113,10 +2114,12 @@ impl Workspace {
             if !predictions.is_empty() {
                 commands.push(("prediction-menu", "code", "Prédictions…"));
             }
+            commands.push(("bookmarks-menu","bookmark","Signets…"));
             commands.push(("keys-menu", "code", "Modes Vim et Helix…"));
             commands.push(("panes-menu", "split", "Volets…"));
             commands.push(("tabs-menu", "file_multiple", "Onglets…"));
         } else {
+            commands.extend(bookmarks::COMMANDS.iter().map(|(key,title,_)|(*key,"bookmark",*title)));
             commands.extend(predictions);
             commands.extend(self.modal_options());
             commands.extend(self.pane_options());
@@ -2343,6 +2346,7 @@ impl Workspace {
                 | "git-return"
                 | "panes-menu"
                 | "tabs-menu"
+                | "bookmarks-menu"
                 | "keys-menu"
                 | "prediction-menu"
         ) {
@@ -2351,6 +2355,7 @@ impl Workspace {
                 "panes-menu" => Menu::Panes,
                 "tabs-menu" => Menu::Tabs,
                 "prediction-menu" => Menu::Predictions,
+                "bookmarks-menu" => Menu::Bookmarks,
                 "keys-menu" => Menu::Keys,
                 _ => Menu::File,
             };
@@ -2373,6 +2378,9 @@ impl Workspace {
                 .any(|(name, _, _)| *name == command)
         {
             return self.pane_command(command, window, cx);
+        }
+        if let Some((_,_,action)) = bookmarks::COMMANDS.iter().find(|(key,_,_)|*key==command) {
+            return self.bookmark_action(*action,window,cx);
         }
         if let Some(method) = Method::from_command(command) {
             self.navigate_symbol(method, window, cx);
@@ -2549,7 +2557,11 @@ impl Workspace {
                     .child(tab.draft_title.clone().unwrap_or_else(||tab.path.clone())),
             );
         }
-        let options = if matches!(self.submenu, Menu::Keys | Menu::Predictions) {
+        let options = if self.submenu==Menu::Bookmarks {
+            let mut list=vec![("git-return","arrow_left","Menu du fichier")];
+            list.extend(bookmarks::COMMANDS.iter().map(|(key,title,_)|(*key,"bookmark",*title)));
+            list
+        } else if matches!(self.submenu, Menu::Keys | Menu::Predictions) {
             let mut list = if self.submenu == Menu::Keys {
                 self.modal_options()
             } else {
@@ -3174,6 +3186,11 @@ impl Workspace {
                         .whitespace_normal().child(format!("« {excerpt} »\n{origin} Un nouveau fil sera enregistré sur cet iPhone. Aucun envoi au modèle.")))
                     .child(row().child(accept));
             }
+            Form::Bookmark(p) if p.clear => {
+                prompt = prompt.child(div().px_2().py_1().whitespace_normal().child("Tous les signets de ce projet seront effacés sur cet iPhone."));
+                "Effacer"
+            }
+            Form::Bookmark(_) => "Valider",
             Form::ThreadDelete(_, title) => {
                 prompt = prompt.child(div().px_2().py_1().whitespace_normal().child(format!(
                     "Supprimer définitivement « {title} » et tous ses échanges sur cet iPhone ?"
@@ -3504,7 +3521,7 @@ impl Workspace {
         let mut bar = row().gap_2();
         if !matches!(
             form,
-            Form::Trust(..) | Form::Close(..) | Form::ThreadDelete(..)
+            Form::Trust(..) | Form::Close(..) | Form::ThreadDelete(..) | Form::Bookmark(bookmarks::Prompt{clear:true,..})
         ) {
             use theme::ActiveTheme;
             bar = bar.child(form_field(cx.theme()).child(self.input.clone()));
@@ -4768,6 +4785,54 @@ impl Render for Workspace {
                     w.capture_navigation(Method::Implementation, window, cx)
                 },
             ))
+            .capture_action(cx.listener(|w, _: &editor::actions::ToggleBookmark, win, cx| {
+                if w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Toggle,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &editor::actions::ToggleBookmarkWithLabel, win, cx| {
+                if w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Name,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &editor::actions::EditBookmark, win, cx| {
+                if w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Edit,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &editor::actions::GoToNextBookmark, win, cx| {
+                if w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Next,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &editor::actions::GoToPreviousBookmark, win, cx| {
+                if w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Previous,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &bookmarks::Toggle, win, cx| {
+                if w.project.is_some() && (w.form.is_none() || w.browsing_marks()) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Find,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &editor::actions::ViewBookmarks, win, cx| {
+                if w.project.is_some() && (w.form.is_none()) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::View,win,cx);
+                } else { cx.propagate() }
+            }))
+            .capture_action(cx.listener(|w, _: &workspace::ClearBookmarks, win, cx| {
+                if w.project.is_some() && (w.form.is_none()) {
+                    cx.stop_propagation();
+                    w.bookmark_action(bookmarks::Action::Clear,win,cx);
+                } else { cx.propagate() }
+            }))
             .capture_action(cx.listener(|w, _: &zed_actions::ShowIncomingCalls, win, cx| {
                 w.capture_navigation(Method::IncomingCalls,win,cx)
             }))

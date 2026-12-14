@@ -264,7 +264,7 @@ impl Project {
 
     // Never use a display label alone as the history namespace. Local opens pin
     // the directory identity. A paired Mac may renew its listener and host key.
-    pub fn agent_scope(&self, settings: &Settings) -> Result<String> {
+    fn project_identity(&self, settings: &Settings) -> Result<String> {
         let identity = match self {
             Self::Local(p) => serde_json::to_string(&(
                 "local",
@@ -283,8 +283,16 @@ impl Project {
                 }
             }
         };
+        Ok(identity)
+    }
+
+    pub fn bookmark_scope(&self, settings: &Settings) -> Result<String> {
+        Ok(crate::thread_store::scope(&self.project_identity(settings)?, "bookmarks", "v1"))
+    }
+
+    pub fn agent_scope(&self, settings: &Settings) -> Result<String> {
         Ok(crate::thread_store::scope(
-            &identity,
+            &self.project_identity(settings)?,
             settings.endpoint(),
             settings.model(),
         ))
@@ -338,6 +346,8 @@ pub struct Settings {
         deserialize_with = "crate::ios::toolchains::read_settings"
     )]
     pub python_toolchains: std::collections::BTreeMap<String, crate::ios::toolchains::Preferences>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bookmarks: crate::ios::bookmarks::Catalog,
     pub editor_theme: Option<String>,
     pub git_diff_base: GitDiffBase,
     pub git_panel: crate::git_listing::Preferences,

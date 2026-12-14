@@ -714,6 +714,10 @@ pub(crate) fn render_buffer_header(
         (Some(path), None) => (None, Some(path.clone())),
         (None, _) => (None, None),
     };
+    #[cfg(target_os = "ios")]
+    let filename = filename.or_else(|| {
+        editor_read.addon::<crate::ExcerptTitles>()?.0.get(&buffer_id).cloned()
+    });
     let focus_handle = editor_read.focus_handle(cx);
     let colors = cx.theme().colors();
     // On transparent windows, only render an opaque `editor_subheader_background` so it masks

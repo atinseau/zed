@@ -114,6 +114,7 @@ impl WorkspaceSettings {
             recent_projects: self.recent_projects.clone(),
             recents_initialized: self.recents_initialized,
             python_toolchains: self.python_toolchains.clone(),
+            bookmarks: self.bookmarks.clone(),
             editor_theme: self.editor_theme.clone(),
             git_diff_base: self.git_diff_base,
             git_panel: self.git_panel,

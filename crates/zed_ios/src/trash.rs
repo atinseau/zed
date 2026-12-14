@@ -130,6 +130,7 @@ impl Workspace {
             self.finder.rename_entry(&remove);
             self.history.rename_entry(&remove);
             self.rename_closed(&remove);
+            self.move_bookmarks(&remove,true,cx);
             self.skipped.retain(|p| !remove.occupied(p));
             if self
                 .entry_history

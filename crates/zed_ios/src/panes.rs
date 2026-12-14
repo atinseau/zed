@@ -10,6 +10,7 @@ pub(crate) enum Menu {
     Panes,
     Tabs,
     Predictions,
+    Bookmarks,
     Keys,
 }
 

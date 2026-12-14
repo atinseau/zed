@@ -13046,6 +13046,37 @@ fn inset_by_safe_area(content: impl IntoElement, window: &Window, cx: &App) -> A
         .into_any_element()
 }
 
+/// Returns the space that [`client_side_decorations`] leaves between the edges of `window`
+/// and the content: the shadow and the border of client-side decorations on the edges that
+/// are not tiled, then the safe area.
+pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
+    let safe_area = window.insets().safe_area;
+    let decorations = match window.window_decorations() {
+        Decorations::Server => Edges::default(),
+        Decorations::Client { tiling } => {
+            let decoration = |tiled: bool| {
+                if tiled {
+                    Pixels::ZERO
+                } else {
+                    theme::CLIENT_SIDE_DECORATION_SHADOW + theme::CLIENT_SIDE_DECORATION_BORDER
+                }
+            };
+            Edges {
+                top: decoration(tiling.top),
+                right: decoration(tiling.right),
+                bottom: decoration(tiling.bottom),
+                left: decoration(tiling.left),
+            }
+        }
+    };
+    Edges {
+        top: decorations.top + safe_area.top,
+        right: decorations.right + safe_area.right,
+        bottom: decorations.bottom + safe_area.bottom,
+        left: decorations.left + safe_area.left,
+    }
+}
+
 pub(crate) fn client_side_decorations_with_rounded_corners(
     element: impl IntoElement,
     rounded_corners: Corners<bool>,

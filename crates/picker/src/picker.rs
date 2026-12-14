@@ -615,7 +615,8 @@ impl<D: PickerDelegate> Picker<D> {
         let mut size_bounds = shape::SizeBounds::default();
         // For a plain picker the whole-picker minimum is just its opening width,
         // so it can't be resized/clamped narrower than it opens. Preview pickers
-        // keep the standard per-pane minimums.
+        // keep the standard per-pane minimums. In a window too narrow for the
+        // minimum, the picker takes the width of the modal layer instead.
         if !has_preview && let Some(width) = default_shape.width.as_rems() {
             size_bounds.min_results.width = width;
         }
@@ -675,7 +676,8 @@ impl<D: PickerDelegate> Picker<D> {
     /// different width (e.g. narrow popover selectors).
     ///
     /// For a plain (no-preview) picker the opening width is also its minimum, so
-    /// it can't be resized or clamped narrower than it opens.
+    /// it can't be resized or clamped narrower than it opens, unless the window is
+    /// too narrow for it (see [`workspace::max_modal_width`]).
     pub fn initial_width(mut self, width: impl Into<RelativeWidth>) -> Self {
         let width = width.into();
         self.default_shape.width = width;
@@ -2093,6 +2095,72 @@ mod tests {
                 "leaving the mode should clear the selection"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_picker_fits_in_modal_layer(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                Picker::uniform_list(TestDelegate::new(vec![true, true, true]), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<Picker<TestDelegate>>(cx)
+                .expect("the picker is open")
+        });
+        // The left and right edges of the picker, its border included.
+        let picker_edges = |cx: &mut gpui::VisualTestContext| {
+            let results = picker
+                .read_with(cx, |picker, _| picker.picker_bounds.get())
+                .expect("the picker was laid out");
+            (results.left() - px(1.), results.right() + px(1.))
+        };
+        let rem_size = cx.update(|window, _| window.rem_size());
+        let margin = rem_size * 0.5;
+
+        // Where it fits, the picker keeps its opening width.
+        let (left, right) = picker_edges(cx);
+        assert_eq!(right - left, DEFAULT_MODAL_WIDTH * rem_size + px(2.));
+
+        // In a window narrower than the opening width, the picker takes the width of the
+        // modal layer, inside its margins.
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        cx.run_until_parked();
+        assert_eq!(picker_edges(cx), (margin, px(466.) - margin));
+
+        // Client-side decorations take more of the window.
+        let window_handle = cx.update(|window, _| window.window_handle());
+        cx.simulate_window_decorations_change(
+            window_handle,
+            gpui::Decorations::Client {
+                tiling: gpui::Tiling::default(),
+            },
+        );
+        cx.run_until_parked();
+        let decoration =
+            theme::CLIENT_SIDE_DECORATION_SHADOW + theme::CLIENT_SIDE_DECORATION_BORDER;
+        assert_eq!(
+            picker_edges(cx),
+            (decoration + margin, px(466.) - decoration - margin)
+        );
+
+        // The picker gets its opening width back when the window grows.
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        let (left, right) = picker_edges(cx);
+        assert_eq!(right - left, DEFAULT_MODAL_WIDTH * rem_size + px(2.));
     }
 
     struct TestPreview(Arc<Mutex<Vec<SharedString>>>);

@@ -1,8 +1,18 @@
 use gpui::Window;
-use gpui::{Pixels, Rems, Size};
+use gpui::{Pixels, Rems, Size, px};
 use ui::{Div, Styled, rems_from_px};
 
 use crate::preview::Layout;
+
+/// The border that modal and popover pickers draw on each side of the results and the
+/// preview, with `elevation_3`.
+const CONTAINER_BORDER_WIDTH: Pixels = px(1.);
+
+/// The widest that the results and the preview together can be without the picker exceeding
+/// the modal layer, see [`workspace::max_modal_width`].
+fn max_width_in_modal_layer(window: &Window) -> Pixels {
+    (workspace::max_modal_width(window) - CONTAINER_BORDER_WIDTH * 2.).max(Pixels::ZERO)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PositionAndShape {
@@ -280,7 +290,9 @@ impl SizeBounds {
         }
     }
 
-    /// Clamps a width in pixels to the configured min/max width.
+    /// Clamps a width in pixels to the configured min/max width, and then to the width that
+    /// the modal layer leaves to modals. In a window too narrow for the minimum width, the
+    /// picker takes the whole width of the modal layer, and elsewhere it keeps its size.
     pub(crate) fn clamp_width(
         &self,
         width: Pixels,
@@ -290,6 +302,7 @@ impl SizeBounds {
         width
             .min(self.max_width.as_pixels(window))
             .max(self.min_width(layout, window))
+            .min(max_width_in_modal_layer(window))
     }
 
     /// Clamps a height in pixels to the configured min/max height.
@@ -392,7 +405,7 @@ impl SizeBounds {
             .picker_position_and_size(Some(Layout::Right), window)
             .width();
 
-        unbounded_width <= min_width
+        unbounded_width <= min_width || max_width_in_modal_layer(window) < min_width
     }
 
     /// Clamps a whole picker rect (results + preview) into bounds: the total size

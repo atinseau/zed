@@ -4,6 +4,23 @@ use gpui::{
 };
 use ui::prelude::*;
 
+use crate::window_content_insets;
+
+/// The space that the modal layer keeps between modals and the sides of the window content.
+const MODAL_MARGIN: Rems = Rems(0.5);
+
+/// Returns the widest that a modal can be in `window` without exceeding the modal layer:
+/// the width of the window content, inside the client-side decorations and the safe area,
+/// minus the margin that the modal layer keeps on each side.
+///
+/// The modal layer limits modals to this width, which shrinks modals whose content can wrap.
+/// Modals that size their content themselves, such as pickers, use it to fit.
+pub fn max_modal_width(window: &Window) -> Pixels {
+    let insets = window_content_insets(window);
+    let margins = MODAL_MARGIN.to_pixels(window.rem_size()) * 2.;
+    (window.viewport_size().width - insets.left - insets.right - margins).max(Pixels::ZERO)
+}
+
 #[derive(Debug)]
 pub enum DismissDecision {
     Dismiss(bool),
@@ -302,7 +319,7 @@ impl Render for ModalLayer {
                 v_flex()
                     .h(px(0.0))
                     .w_full()
-                    .px_2()
+                    .px(MODAL_MARGIN)
                     .top_20()
                     .items_center()
                     .track_focus(&active_modal.focus_handle)

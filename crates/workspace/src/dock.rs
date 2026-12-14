@@ -277,6 +277,10 @@ pub struct Dock {
     panel_entries: Vec<PanelEntry>,
     workspace: WeakEntity<Workspace>,
     is_open: bool,
+    /// Whether the dock was last opened through [`Dock::set_open`], which is how
+    /// user commands open docks, rather than by restoring a session or by a
+    /// panel that starts open.
+    opened_explicitly: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
@@ -444,6 +448,7 @@ impl Dock {
                 panel_entries: Default::default(),
                 active_panel_index: None,
                 is_open: false,
+                opened_explicitly: false,
                 focus_handle: focus_handle.clone(),
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
@@ -568,19 +573,37 @@ impl Dock {
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.restoration.discard_pending();
+            self.opened_explicitly = open;
         }
         self.set_open_internal(open, window, cx);
     }
 
-    fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_open_internal(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if open != self.is_open {
             self.is_open = open;
+            if !open {
+                self.opened_explicitly = false;
+            }
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(open, window, cx);
             }
 
             cx.notify();
         }
+    }
+
+    pub(crate) fn opened_explicitly(&self) -> bool {
+        self.opened_explicitly
+    }
+
+    /// Returns whether the dock was opened explicitly since the last call.
+    pub(crate) fn take_opened_explicitly(&mut self) -> bool {
+        std::mem::take(&mut self.opened_explicitly)
     }
 
     pub fn set_panel_zoomed(

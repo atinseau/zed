@@ -79,15 +79,19 @@ pub trait StyledExt: Styled + Sized {
     /// Sets `bg()`, `rounded_lg()`, `border()`, `border_color()`, `shadow()`
     ///
     /// Examples: Settings Modal, Channel Management, Wizards/Setup UI, Dialogs
+    ///
+    /// Also sets `min_w_0()`, so that the modal layer can narrow a modal of a fixed width to a
+    /// window narrower than it. Without it, a modal could not become narrower than its longest
+    /// line of text, which GPUI measures without wrapping.
     fn elevation_3(self, cx: &App) -> Self {
-        elevated(self, cx, ElevationIndex::ModalSurface)
+        elevated(self, cx, ElevationIndex::ModalSurface).min_w_0()
     }
 
     /// See [`elevation_3`](Self::elevation_3).
     ///
     /// Renders a borderless version [`elevation_3`](Self::elevation_3).
     fn elevation_3_borderless(self, cx: &mut App) -> Self {
-        elevated_borderless(self, cx, ElevationIndex::ModalSurface)
+        elevated_borderless(self, cx, ElevationIndex::ModalSurface).min_w_0()
     }
 
     /// The theme's primary border color.

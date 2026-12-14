@@ -173,7 +173,14 @@ impl Render for RemoteConnectionPrompt {
                             h_flex()
                                 .w_full()
                                 .justify_between()
-                                .child(MarkdownElement::new(prompt.0.clone(), markdown_style))
+                                // The prompt wraps to the width of the modal, which can be
+                                // narrower than its lines, such as a host key fingerprint.
+                                .child(
+                                    div().flex_1().min_w_0().child(MarkdownElement::new(
+                                        prompt.0.clone(),
+                                        markdown_style,
+                                    )),
+                                )
                                 .when(is_password_prompt, |this| {
                                     this.child(
                                         IconButton::new("toggle_mask", masked_password_icon)

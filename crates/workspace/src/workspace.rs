@@ -18712,6 +18712,72 @@ mod tests {
         }
     }
 
+    struct UnwrappedTextTestModal(FocusHandle);
+
+    impl EventEmitter<DismissEvent> for UnwrappedTextTestModal {}
+
+    impl Focusable for UnwrappedTextTestModal {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl ModalView for UnwrappedTextTestModal {}
+
+    impl Render for UnwrappedTextTestModal {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // Like the remote connection modal, a modal surface of 34 rems that does not clip
+            // its content, with a header that truncates a path wider than a narrow window.
+            v_flex()
+                .debug_selector(|| "unwrapped-text-test-modal".into())
+                .track_focus(&self.0)
+                .elevation_3(cx)
+                .w(rems(34.))
+                .child(h_flex().w_full().gap_1().child(
+                    div().overflow_x_hidden().text_ellipsis().child(Label::new(
+                        "/Users/someone/Documents/Projects/a-project-with-a-long-name/src",
+                    )),
+                ))
+                .child(Label::new(
+                    "ED25519 key fingerprint is SHA256:g77foDAHbva5zvkHJxGtB0y4xLpV2rQe8nWm3s.",
+                ))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_modal_surface_fits_in_narrow_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |_, cx| {
+                UnwrappedTextTestModal(cx.focus_handle())
+            });
+        });
+        cx.run_until_parked();
+        let modal = cx.debug_bounds("unwrapped-text-test-modal").unwrap();
+        assert!(
+            modal.size.width > px(466.),
+            "the modal is {:?} wide",
+            modal.size.width
+        );
+
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        cx.run_until_parked();
+        let modal = cx.debug_bounds("unwrapped-text-test-modal").unwrap();
+        assert!(
+            modal.left() >= px(0.) && modal.right() <= px(466.),
+            "the modal spans {:?} to {:?}",
+            modal.left(),
+            modal.right()
+        );
+    }
+
     // Registers its focus handle as a reopenable picker on construction, like a real
     // `Picker` does, so the modal layer recognizes it by focus identity.
     struct ReopenableTestModal(FocusHandle);

@@ -7396,6 +7396,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(stage) = stage.strip_prefix("tree-th-") {
+        return thinking_smoke::run(view, stage, id, cx).await;
+    }
     if let Some(stage) = stage.strip_prefix("tree-br-") {
         return branch_review_smoke::run(view, stage, id, cx).await;
     }
@@ -9787,6 +9790,8 @@ mod repl_smoke;
 pub(super) mod review_smoke;
 #[path = "context_smoke.rs"]
 pub(super) mod context_smoke;
+#[path = "thinking_smoke.rs"]
+mod thinking_smoke;
 #[path = "branch_review_smoke.rs"]
 mod branch_review_smoke;
 #[path = "agent_diagnostics_smoke.rs"]

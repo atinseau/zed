@@ -33,6 +33,7 @@ static PRESETS: LazyLock<BTreeMap<String, Profile>> = LazyLock::new(|| {
 #[serde(default)]
 pub(crate) struct Catalog {
     pub default_profile: String,
+    pub thinking: crate::thread_store::Thinking,
     profiles: BTreeMap<String, Profile>,
 }
 // Settings also hold trusted SSH identities. A broken customization must not
@@ -49,7 +50,8 @@ pub(crate) fn read_settings<'de, D: serde::Deserializer<'de>>(
         let parsed = serde_json::from_value::<Catalog>(raw.clone())
             .ok()
             .filter(|c| {
-                c.profiles.len() <= 35
+                c.thinking.valid()
+                    && c.profiles.len() <= 35
                     && c.get(c.default_id()).is_some()
                     && c.profiles.iter().all(|(id, p)| {
                         (Catalog::builtin(id) || uuid::Uuid::parse_str(id).is_ok())
@@ -60,6 +62,7 @@ pub(crate) fn read_settings<'de, D: serde::Deserializer<'de>>(
             });
         let restricted = || Catalog {
             default_profile: "minimal".into(),
+            thinking: Default::default(),
             profiles: BASE
                 .iter()
                 .map(|&id| {
@@ -148,6 +151,17 @@ pub(super) enum Op {
     Confirm,
 }
 impl Workspace {
+    pub(super) fn thread_thinking(&self, thread: &agent::Thread) -> crate::thread_store::Thinking {
+        thread.record.thinking.unwrap_or_else(|| {
+            if thread.record.turns.is_empty() {
+                self.agent_catalog().thinking
+            } else {
+                // Older saved conversations predate explicit model configuration.
+                crate::thread_store::Thinking::Automatic
+            }
+        })
+    }
+
     pub(super) fn agent_catalog(&self) -> &Catalog {
         self.agent_scope()
             .ok()
@@ -171,7 +185,7 @@ impl Workspace {
             Allowed::from_profile(|key| thread.explore && permits(profile, key)),
         ))
     }
-    fn can_change_profile(&self) -> Result<()> {
+    pub(super) fn can_change_profile(&self) -> Result<()> {
         let t = &self
             .tabs
             .get(self.active)
@@ -190,7 +204,7 @@ impl Workspace {
         );
         Ok(())
     }
-    fn update_catalog(
+    pub(super) fn update_catalog(
         &mut self,
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut Catalog) -> Result<()>,
@@ -277,7 +291,10 @@ impl Workspace {
             )),
             Close => None,
             Cycle => {
-                ensure!(thread.queue.first().is_none(), "Terminez la file avant de changer de profil");
+                ensure!(
+                    thread.queue.first().is_none(),
+                    "Terminez la file avant de changer de profil"
+                );
                 let index = ids.iter().position(|id| *id == current);
                 let next = index.map_or(0, |index| (index + 1) % ids.len());
                 return self.do_profile_op(Choose(ids[next].to_owned()), win, cx);

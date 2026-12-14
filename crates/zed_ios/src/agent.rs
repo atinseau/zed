@@ -21,6 +21,7 @@ struct Live {
 pub(super) enum ThreadMenu {
     New,
     Options,
+    Thinking,
 }
 
 #[derive(Default)]
@@ -131,6 +132,7 @@ pub(super) fn summarize(
         documents: vec![],
         diagnostics: None,
         edit: false,
+        thinking: Default::default(),
         purpose: Purpose::Summary,
         prompt: include_str!(
             "../../agent_settings/src/prompts/summarize_thread_detailed_prompt.txt"
@@ -150,6 +152,7 @@ pub(super) fn summarize(
 }
 
 struct Request {
+    thinking: crate::thread_store::Thinking,
     purpose: Purpose,
     url: url::Url,
     model: String,
@@ -287,6 +290,9 @@ fn run_request(
         let mut ids = std::collections::HashSet::new();
         loop {
             let mut body = json!({"model":input.model,"messages":messages,"temperature":0,"max_tokens":2048,"stream":streaming});
+            if let Some(effort) = input.thinking.parameter() {
+                body["reasoning_effort"] = json!(effort);
+            }
             if allowed.enabled() {
                 body["tools"] = allowed.schemas();
                 body["parallel_tool_calls"] = json!(false);
@@ -316,8 +322,15 @@ fn run_request(
                 })?;
             ensure!(
                 reply.status().is_success(),
-                "Serveur IA · HTTP {}",
-                reply.status().as_u16()
+                "Serveur IA · HTTP {}{}",
+                reply.status().as_u16(),
+                if input.thinking.parameter().is_some()
+                    && matches!(reply.status().as_u16(), 400 | 422)
+                {
+                    " · Vérifiez le niveau de raisonnement ou choisissez Automatique."
+                } else {
+                    ""
+                }
             );
             let events = reply
                 .headers()
@@ -524,7 +537,9 @@ impl Workspace {
             _ => self.active_sources(index),
         };
         let (documents, targets) = self.resolve_sources(index, edit, &sources, cx)?;
-        let stamp = self.agent_stamp(&profile, &allowed, &documents, &targets, &sources)?;
+        let thinking = self.thread_thinking(&self.tabs.get(index).context("Fichier fermé")?.thread);
+        let stamp =
+            self.agent_stamp(thinking, &profile, &allowed, &documents, &targets, &sources)?;
         let namespace = self.agent_scope();
         let tab = self.tabs.get_mut(index).context("Ouvrez un fichier")?;
         ensure!(
@@ -579,8 +594,10 @@ impl Workspace {
         tab.thread.rejected = None;
         tab.thread.review_menu = false;
         tab.thread.record.profile = profile;
+        tab.thread.record.thinking = Some(thinking);
         tab.thread.profiles = None;
         let input = Request {
+            thinking,
             purpose: Purpose::Message(sources.threads.clone(), sources.branch.clone()),
             diagnostics: sources.diagnostics.as_ref().map(|d| d.text.clone()),
             url,
@@ -973,6 +990,7 @@ pub(super) fn check(
     let change = if let Ok(port) = std::env::var("ZED_IOS_MODEL_PORT") {
         let port = port.parse::<u16>()?;
         let (answer, _) = request(Request {
+            thinking: Default::default(),
             purpose: Purpose::Message(Vec::new(), None),
             diagnostics: None,
             url: endpoint(&format!("http://127.0.0.1:{port}/v1/chat/completions"))?,
@@ -985,6 +1003,7 @@ pub(super) fn check(
         ensure!(answer.contains('9'), "Unexpected answer for test.py");
         eprintln!("ZED_IOS_AGENT_CHAT_OK");
         let (_, result) = request(Request {
+            thinking: Default::default(),
             purpose: Purpose::Message(Vec::new(), None),
             diagnostics: None,
             url: endpoint(&format!("http://127.0.0.1:{port}/v1/chat/completions"))?,
@@ -1032,6 +1051,7 @@ pub(super) fn check(
     ensure!(documents.len() == 2 && documents[0].path == "a.py" && documents[1].path == "b.py");
     let review = if let Ok(port) = std::env::var("ZED_IOS_MODEL_PORT") {
         let (_, review) = request(Request {
+            thinking: Default::default(),
             purpose: Purpose::Message(Vec::new(), None),
             diagnostics: None,
             url: endpoint(&format!(

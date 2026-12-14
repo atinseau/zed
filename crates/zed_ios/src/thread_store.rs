@@ -53,6 +53,53 @@ impl std::fmt::Debug for Access {
     }
 }
 
+pub(crate) use language_model_core::ReasoningEffort as Effort;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Thinking {
+    #[default]
+    Automatic,
+    Enabled(Effort),
+    Disabled(Effort),
+}
+
+impl Thinking {
+    pub fn valid(self) -> bool {
+        !matches!(
+            self,
+            Self::Disabled(Effort::None) | Self::Enabled(Effort::None)
+        )
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Enabled(level) => Self::Disabled(level),
+            Self::Disabled(level) => Self::Enabled(level),
+            Self::Automatic => Self::Enabled(Effort::Medium),
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        let levels = Effort::OPENAI_COMPATIBLE_SELECTABLE;
+        match self {
+            Self::Disabled(_) => self,
+            Self::Automatic => Self::Enabled(levels[0]),
+            Self::Enabled(current) => {
+                let index = levels.iter().position(|&item| item == current);
+                Self::Enabled(levels[index.map_or(0, |i| (i + 1) % levels.len())])
+            }
+        }
+    }
+
+    pub fn parameter(self) -> Option<&'static str> {
+        match self {
+            Self::Automatic => None,
+            Self::Disabled(_) => Some(Effort::None.value()),
+            Self::Enabled(level) => Some(level.value()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Record {
     pub id: String,
@@ -61,6 +108,7 @@ pub struct Record {
     pub path: String,
     pub archived: bool,
     pub profile: String,
+    pub thinking: Option<Thinking>,
     pub review: String,
     pub saved_tools: Vec<Access>,
     pub turns: Vec<(String, String)>,
@@ -74,6 +122,7 @@ impl Default for Record {
             path: String::new(),
             archived: false,
             profile: String::new(),
+            thinking: None,
             review: String::new(),
             saved_tools: vec![],
             turns: vec![],
@@ -230,6 +279,7 @@ impl Record {
             Uuid::parse_str(&self.id).is_ok()
                 && self.revision >= 0
                 && self.review.len() <= 1_048_576
+                && self.thinking.is_none_or(Thinking::valid)
                 && self.profile.len() <= 64
                 && !self.profile.chars().any(char::is_control)
                 && !self.title.trim().is_empty()
@@ -318,6 +368,13 @@ impl Store {
         {
             db.exec("ALTER TABLE threads ADD COLUMN review TEXT NOT NULL DEFAULT ''")?()?;
         }
+        if db.select_row::<i64>(
+            "SELECT count(*) FROM pragma_table_info('threads') WHERE name='thinking'",
+        )?()?
+            == Some(0)
+        {
+            db.exec("ALTER TABLE threads ADD COLUMN thinking TEXT NOT NULL DEFAULT 'null'")?()?;
+        }
         // Keep tool snapshots out of both the model context and the history search text.
         if db.select_row::<i64>(
             "SELECT count(*) FROM pragma_table_info('threads') WHERE name='saved_tools'",
@@ -400,8 +457,8 @@ impl Store {
     }
 
     pub fn get(&self, id: &str) -> Result<Record> {
-        let (revision,title,path,archived,data,profile,review,saved)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String,String)>(
-            "SELECT revision,title,path,archived,turns,profile,review,saved_tools FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576 AND length(CAST(saved_tools AS BLOB))<=33554432")?(
+        let (revision,title,path,archived,data,profile,review,saved,thinking)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String,String,String)>(
+            "SELECT revision,title,path,archived,turns,profile,review,saved_tools,thinking FROM threads WHERE scope=? AND id=? AND length(CAST(thinking AS BLOB))<=128 AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576 AND length(CAST(saved_tools AS BLOB))<=33554432")?(
             (self.scope.as_str(),id))?.context("Conversation introuvable")?;
         let record = Record {
             id: id.into(),
@@ -410,6 +467,8 @@ impl Store {
             path,
             archived,
             profile,
+            thinking: serde_json::from_str(&thinking)
+                .context("Réglage de raisonnement illisible")?,
             review,
             saved_tools: serde_json::from_str(&saved)
                 .context("Résultats enregistrés illisibles")?,
@@ -429,6 +488,7 @@ impl Store {
         item.validate()?;
         let data = serde_json::to_string(&item.turns)?;
         let saved = serde_json::to_string(&item.saved_tools)?;
+        let thinking = serde_json::to_string(&item.thinking)?;
         ensure!(saved.len() <= 33554432, "Résultats trop volumineux");
         let mut search = format!("{}\n{}", item.title, item.path);
         for (prompt, answer) in &item.turns {
@@ -448,15 +508,20 @@ impl Store {
             timestamp,
             search.to_lowercase(),
             data.as_str(),
-            (item.profile.as_str(), item.review.as_str(), saved.as_str()),
+            (
+                item.profile.as_str(),
+                item.review.as_str(),
+                saved.as_str(),
+                thinking.as_str(),
+            ),
             self.scope.as_str(),
             item.id.as_str(),
         );
         if item.revision == 0 {
-            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,review,saved_tools,scope,id,revision)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
+            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,review,saved_tools,thinking,scope,id,revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
         } else {
-            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,review=?,saved_tools=?,revision=revision+1
+            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,review=?,saved_tools=?,thinking=?,revision=revision+1
                 WHERE scope=? AND id=? AND revision=?")?((values,item.revision))?;
         }
         self.changed()
@@ -498,15 +563,34 @@ mod tests {
         let store = Store::open(&path, key.clone())?;
         let mut r = store.get(&id)?;
         assert_eq!(r.profile, "");
+        assert_eq!(r.thinking, None);
+        r.thinking = Some(Thinking::Disabled(Effort::High));
         r.profile = "ask".into();
         store.save(&r)?;
         drop(store);
         let saved = Store::open(&path, key)?.get(&id)?;
         assert_eq!(saved.profile, "ask");
+        assert_eq!(saved.thinking, r.thinking);
         assert_eq!(saved.turns, r.turns);
         assert_eq!(saved.revision, 2);
         Ok(())
     }
+    #[test]
+    fn thinking_uses_desktop_efforts_and_restores_the_last_choice() {
+        let mut mode = Thinking::default();
+        assert_eq!(mode.parameter(), None);
+        assert_eq!(mode.toggle().parameter(), Some("medium"));
+        for level in [
+            "minimal", "low", "medium", "high", "xhigh", "max", "minimal",
+        ] {
+            mode = mode.cycle();
+            assert_eq!(mode.parameter(), Some(level));
+            assert_eq!(mode.toggle().parameter(), Some("none"));
+            assert_eq!(mode.toggle().cycle().toggle(), mode);
+        }
+        assert!(!Thinking::Enabled(Effort::None).valid());
+    }
+
     #[test]
     fn multiline_prompt_uses_utf8_bytes_and_survives_reload() -> Result<()> {
         let dir = tempfile::tempdir()?;

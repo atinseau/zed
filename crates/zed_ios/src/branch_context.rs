@@ -188,8 +188,10 @@ impl Workspace {
         )?;
         let thread = &mut self.tabs[self.active].thread;
         let profile = thread.record.profile.clone();
+        let thinking = thread.record.thinking;
         *thread = Default::default();
         thread.record.profile = profile;
+        thread.record.thinking = thinking;
         self.menu_open = false;
         self.file_menu_open = false;
         self.show_review(win, cx);

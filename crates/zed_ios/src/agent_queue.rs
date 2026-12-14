@@ -57,6 +57,7 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
 impl Workspace {
     pub(super) fn agent_stamp(
         &self,
+        thinking: crate::thread_store::Thinking,
         profile: &str,
         allowed: &Allowed,
         documents: &[Input],
@@ -67,6 +68,7 @@ impl Workspace {
             self.agent_scope().ok(),
             self.settings.endpoint(),
             self.settings.model(),
+            thinking,
             profile,
             allowed.schemas(),
             documents,
@@ -84,7 +86,14 @@ impl Workspace {
     ) -> Result<[u8; 32]> {
         let (profile, allowed) = self.profile_policy(edit)?;
         let (docs, targets) = self.resolve_sources(self.active, edit, sources, cx)?;
-        self.agent_stamp(&profile, &allowed, &docs, &targets, sources)
+        self.agent_stamp(
+            self.thread_thinking(&self.tabs.get(self.active).context("Fichier fermé")?.thread),
+            &profile,
+            &allowed,
+            &docs,
+            &targets,
+            sources,
+        )
     }
 
     pub(super) fn steer_for_tool(&self, cx: &App) -> Option<(Uuid, String)> {

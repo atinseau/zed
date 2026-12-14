@@ -281,6 +281,9 @@ impl Workspace {
         thread: &agent::Thread,
         cx: &Cx,
     ) -> gpui::Div {
+        if thread.menu == Some(agent::ThreadMenu::Thinking) {
+            return self.thinking_panel(panel, thread, cx);
+        }
         let mut list = div()
             .id("agent-options")
             .flex_1()
@@ -304,6 +307,22 @@ impl Workspace {
             }
             return panel.child(list.child(command(cx,"thread-private","thread","Fil temporaire",TEXT))
                 .child(note("Un fil temporaire reste en mémoire tant que l’onglet et le fil restent ouverts. Le serveur du modèle peut conserver les messages reçus.",MUTED)));
+        }
+        if !thread.record.archived {
+            let item = div().child(
+                button(
+                    cx,
+                    "thinking-open",
+                    "settings",
+                    "Raisonnement…",
+                    BLUE,
+                    |w, win, cx| w.change_thinking(agent_thinking::Change::Menu, win, cx),
+                )
+                .h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let item = workspace_smoke::agent_diagnostics_smoke::locate("thinking-open", item);
+            list = list.child(item);
         }
         if !thread.private {
             list = list.child(command(

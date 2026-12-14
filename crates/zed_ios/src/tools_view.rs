@@ -17,7 +17,7 @@ pub(in crate::ios) mod stash_view;
 #[path = "sync_view.rs"]
 mod sync_view;
 
-fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
+pub(super) fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div()
         .px_3()
         .py_1()

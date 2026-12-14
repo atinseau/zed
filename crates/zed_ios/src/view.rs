@@ -29,6 +29,8 @@ pub(super) mod branch_context;
 mod context_view;
 #[path = "composer_view.rs"]
 mod composer_view;
+#[path = "agent_thinking.rs"]
+pub(super) mod agent_thinking;
 #[path = "queue_view.rs"]
 mod queue_view;
 #[path = "thread_search.rs"]
@@ -650,6 +652,9 @@ impl Workspace {
                 PanelAction::File("thread-archive"),
             );
             push("Options de conversation", PanelAction::File("thread-options"));
+            for (key, title, _) in agent_thinking::COMMANDS {
+                push(title, PanelAction::File(key));
+            }
             push("Profil suivant", PanelAction::File("agent-cycle-profile"));
             push("Importer un fil Zed…", PanelAction::File("thread-import"));
             push("Copier le fil pour Zed", PanelAction::File("thread-copy"));
@@ -2360,6 +2365,9 @@ impl Workspace {
             self.navigate_symbol(method, window, cx);
             return;
         }
+        if let Some((_, _, change)) = agent_thinking::COMMANDS.iter().find(|(name, _, _)| *name == command) {
+            return self.change_thinking(*change, window, cx);
+        }
         match command {
             "editor::ToggleEditPrediction"
             | "editor::ShowEditPrediction"
@@ -3929,7 +3937,7 @@ impl Render for Workspace {
                 .get(self.active)
                 .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
             center = center.child(panel.when(agent_panel, |p| {
-                queue_view::listen(p,cx).when(readable, |p| thread_search::listen(p, cx, searching))
+                agent_thinking::listen(queue_view::listen(p,cx),cx).when(readable, |p| thread_search::listen(p, cx, searching))
                     .track_focus(&self.agent_focus)
                     .key_context(if searching {
                         "DuoAgent DuoThreadSearch"
@@ -5054,9 +5062,9 @@ impl Render for Workspace {
             .capture_key_down(
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
                     if workspace.form.is_none() && workspace.panel==Panel::Agent && event.keystroke.key=="escape"
-                        && workspace.tabs.get(workspace.active).is_some_and(|tab|tab.thread.menu==Some(agent::ThreadMenu::New)){
+                        && let Some(menu @ (agent::ThreadMenu::New | agent::ThreadMenu::Thinking)) = workspace.tabs.get(workspace.active).and_then(|tab|tab.thread.menu){
                         cx.stop_propagation();
-                        workspace.toggle_thread_menu(agent::ThreadMenu::New,window,cx);
+                        workspace.toggle_thread_menu(menu,window,cx);
                         return;
                     }
                     if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
@@ -5347,6 +5355,9 @@ impl PanelAction {
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Navigate(Panel::Extensions) => Some("⇧⌘X"),
+            Self::File("agent::ToggleThinkingEffortMenu") => Some("⌥⌘'"),
+            Self::File("agent::ToggleThinkingMode") => Some("⌥⌘K"),
+            Self::File("agent::CycleThinkingEffort") => Some("⌃'"),
             Self::File("agent-cycle-profile") => Some("⇧⇥"),
             Self::File("thread-new-menu") => Some("⌥⇧⌘N"),
             Self::File("thread-options") => Some("⌥⌘M"),

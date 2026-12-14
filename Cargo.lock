@@ -24083,6 +24083,7 @@ dependencies = [
  "image",
  "image_viewer",
  "language",
+ "language_model_core",
  "language_selector",
  "line_ending_selector",
  "logos 0.12.1",

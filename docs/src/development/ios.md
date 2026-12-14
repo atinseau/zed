@@ -52,6 +52,7 @@ Builds of the dev channel also contain the remote server for SSH hosts, see [Rem
 
 The bundle takes its name, bundle identifier and icon from the `[package.metadata.bundle-<channel>]` section of `crates/zed/Cargo.toml`, like the macOS bundle, for the channel in `crates/zed/RELEASE_CHANNEL`.
 `crates/zed/resources/ios/Info.plist` declares the scene delegate of GPUI, the `zed` URL scheme, file sharing with the Files app and the supported orientations.
+It also sets `CADisableMinimumFrameDurationOnPhone`, without which iOS limits the frame rate of an iPhone app to 60 Hz, so that Zed draws at the 120 Hz of ProMotion displays, like on the desktop.
 The script adds the version, the minimum iOS version, the supported platform, the device family and the SDK and Xcode versions.
 `script/ios/app-icon.swift` crops the opaque tile out of the macOS icon, and `actool` compiles it into the asset catalog of the bundle.
 

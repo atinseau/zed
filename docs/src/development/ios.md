@@ -120,6 +120,8 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/project_panel`, `crates/editor`, `crates/image_viewer`, `crates/outline_panel`, `crates/workspace` (tab menu, file that cannot be opened), `crates/snippets_ui`, `crates/zed` | "Reveal in File Manager", "Open in Default App", `snippets: open folder` and `workspace: reveal log in file manager` are absent from menus, buttons and the command palette, and their key bindings do nothing. | `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, see below. |
 | `crates/workspace` | The error about a database changed by a newer version of Zed offers "Dismiss" instead of "Check for Updates". | The App Store updates the app. |
 | `crates/workspace/src/workspace.rs` (`client_side_decorations`) | The window content stays inside the safe area that GPUI reports, and the reserved areas show the title bar background. Desktop windows report no safe area, so nothing changes there. | The status bar, the camera housing and the home indicator cover parts of the screen. |
+| `crates/zed/src/zed/ios/layout.rs`, `crates/workspace` (`Workspace::set_min_center_size`) | Docks leave at least 60 columns and 8 lines of the buffer font to the center. When the window shrinks, the docks that would leave less close, and they open again when it grows. A dock opened with its panel button, a key binding or a command stays open until the window shrinks. See [Window layout](#window-layout). Desktop workspaces set no minimum, so their docks never close by themselves. | The window changes size when the device rotates and when an iPhone Duo folds or unfolds, and the project panel alone takes half of a folded iPhone Duo. |
+| `crates/workspace/src/modal_layer.rs` | A modal whose content can wrap, such as the Restricted Mode prompt, is never wider than the window, minus a small margin. This applies on every platform. Pickers keep their opening width of 34 rems as a minimum (`crates/picker/src/shape.rs`), so the command palette and the other pickers still exceed a folded iPhone Duo. | A folded iPhone Duo is 466 points wide, less than the Restricted Mode prompt (40 rems) and the pickers. |
 | `crates/zed` (`zed.rs`, `app_menus.rs`) | The `install_cli` crate is not a dependency. The "Install CLI" menu item and the `cli: install cli binary` and `cli: register zed scheme` actions are absent. | An app cannot write to `/usr/local/bin`, and it declares its URL schemes in `Info.plist`. |
 | `crates/auto_update`, `crates/zed/src/zed/app_menus.rs` | Zed does not poll for updates, and the "Check for Updates" menu item and action are absent. The updater still downloads `remote_server` binaries for remote projects. | An app cannot replace its own bundle. TestFlight and the App Store update it. |
 | `crates/zed/src/zed.rs` | The file watcher is not probed at startup, as on macOS. | Native file watching uses kqueue, which every iOS app can use. |
@@ -133,6 +135,31 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/client/src/telemetry.rs` | Telemetry reports the OS as "iOS" with the version from `NSProcessInfo`, as on macOS. | iOS is a separate operating system with its own versions. |
 
 The `cli` crate stays in the iOS build for its request types. On iOS, no other process can hand a command line request to Zed, so the iOS `Info.plist` must not declare the `zed-cli` URL scheme.
+
+## Window layout
+
+An iOS window changes size while Zed runs. An iPhone Duo window is 466 × 678 points folded in portrait, 678 × 466 points folded in landscape, and 669 × 951 or 951 × 669 points unfolded.
+Docks keep the sizes that the user gives them, so `crates/zed/src/zed/ios/layout.rs` gives each workspace a minimum center size with `Workspace::set_min_center_size`.
+The minimum is 60 columns of the buffer font, gutter included, and 8 lines, so it follows the buffer font family, `buffer_font_size` and `buffer_line_height`. With the default font settings, it is about 540 × 195 points.
+
+The workspace keeps this minimum with the following rules.
+
+- When the workspace shrinks, the side docks that would leave the center narrower than the minimum close, the least recently opened first. The bottom dock closes when it would leave the center lower than the minimum.
+- The docks closed this way open again as soon as they fit, the most recently opened first. Closing another dock can also make room for them.
+- A dock that the user opens, with its button in the status bar, a key binding or a command, stays open even if the center becomes smaller than the minimum, until the workspace shrinks. It closes the other docks that no longer fit beside it.
+- Docks restored from the last session and panels that start open follow the same rules as docks in a shrinking workspace.
+- Docks keep their sizes. A zoomed panel covers the center, so it closes no dock.
+
+With the default settings, this table shows where the project panel (240 points wide) and a bottom dock of 320 points fit beside the minimum center.
+
+| Posture | Project panel | Bottom dock |
+| --- | --- | --- |
+| Folded, portrait | Does not fit. Its button still opens it beside a narrow editor. | Fits |
+| Folded, landscape | Does not fit | Does not fit |
+| Unfolded, portrait | Does not fit | Fits |
+| Unfolded, landscape | Fits | Fits |
+
+The workspace does not save which docks it closed for space. A session saved while a dock was closed for space restores that dock closed, even in a wider posture.
 
 ## Gaps in GPUI
 

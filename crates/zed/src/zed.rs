@@ -1,5 +1,7 @@
 mod app_menus;
 pub mod edit_prediction_registry;
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
@@ -443,6 +445,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     init_app_appearance(cx);
     init_reduce_motion(cx);
     init_global_config_error_notifications(cx);
+    #[cfg(target_os = "ios")]
+    ios::layout::init(cx);
 
     cx.observe_new(|_multi_workspace: &mut MultiWorkspace, window, cx| {
         let Some(window) = window else {

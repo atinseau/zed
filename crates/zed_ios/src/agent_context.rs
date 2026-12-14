@@ -8,6 +8,8 @@ use std::ops::Range;
 pub struct Sources {
     pub files: Vec<Source>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<SymbolAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub directories: Vec<DirectoryAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticAttachment>,
@@ -16,6 +18,73 @@ pub struct Sources {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadAttachment>,
     pub history: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SymbolAttachment {
+    pub scope: String,
+    pub path: String,
+    pub name: String,
+    pub first: usize,
+    pub last: usize,
+    pub text: String,
+}
+
+impl SymbolAttachment {
+    pub fn from_range(
+        scope: String,
+        path: String,
+        name: String,
+        source: &str,
+        range: Range<usize>,
+    ) -> Result<Self> {
+        ensure!(crate::agent_tools::permitted(&path), "Symbole hors projet");
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 1024,
+            "Nom de symbole invalide"
+        );
+        let body = source
+            .get(range.clone())
+            .filter(|s| !s.is_empty())
+            .context("Plage de symbole invalide")?;
+        // Tree-sitter ranges are exclusive. When a node ends at column zero,
+        // including the following line would also disclose the next declaration.
+        let start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let end = if body.ends_with('\n') {
+            range.end
+        } else {
+            source[range.end..]
+                .find('\n')
+                .map_or(source.len(), |i| range.end + i + 1)
+        };
+        let text = &source[start..end];
+        ensure!(
+            text.len() + path.len() + name.len() <= crate::agent_review::MAX_BYTES,
+            "Symbole supérieur à 32 Kio · choisissez un extrait plus court"
+        );
+        let first = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+        let last = first + text.lines().count().saturating_sub(1);
+        Ok(Self {
+            scope,
+            path,
+            name,
+            first,
+            last,
+            text: text.to_owned(),
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.path.len() + self.name.len() + self.text.len()
+    }
+
+    pub fn same_location(&self, other: &Self) -> bool {
+        self.path == other.path && self.first == other.first && self.name == other.name
+    }
+
+    pub fn resource(&self) -> serde_json::Value {
+        serde_json::json!({"path": self.path, "symbol": self.name, "start_line": self.first, "end_line": self.last, "text": self.text})
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -491,6 +560,11 @@ impl Sources {
             .iter()
             .map(DirectoryAttachment::bytes)
             .sum::<usize>()
+            + self
+                .symbols
+                .iter()
+                .map(SymbolAttachment::bytes)
+                .sum::<usize>()
             + self.threads.iter().map(|t| t.text.len()).sum::<usize>()
             + self.diagnostics.as_ref().map_or(0, |d| d.text.len())
             + self.branch.as_ref().map_or(0, |patch| patch.text.len())
@@ -565,5 +639,56 @@ fn directory_snapshot_is_scoped_sorted_and_private() -> Result<()> {
         .is_err()
     );
     assert!(make(Some(vec![("src/a".into(), "a".into()); 2])).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn symbol_excerpt_keeps_whole_lines_and_exact_utf8_boundaries() -> Result<()> {
+    let source = "🦀 private\n    def café():\n        return 2  # ok\nprivate_after";
+    let start = source.find("def").context("start")?;
+    let end = source.find("private_after").context("end")?;
+    let pick = |path: &str, range| {
+        SymbolAttachment::from_range("private".into(), path.into(), "café".into(), source, range)
+    };
+    let excerpt = pick("one.py", start..end)?;
+    assert_eq!(excerpt, pick("one.py", start..end - 7)?);
+    assert_eq!(
+        excerpt.resource(),
+        serde_json::json!({"path":"one.py","symbol":"café","start_line":2,"end_line":3,"text":"    def café():\n        return 2  # ok\n"})
+    );
+    assert_eq!(pick("one.py", end..source.len())?.last, 4);
+    for range in [start..start, 1..end, start..source.len() + 1] {
+        assert!(pick("one.py", range).is_err());
+    }
+    for path in ["../one.py", ".private/one.py", "one.key"] {
+        assert!(pick(path, start..end).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn symbol_budget_and_identity_distinguish_overloads() -> Result<()> {
+    let mut sources = Sources::default();
+    let pick = |text: &str, start| {
+        SymbolAttachment::from_range(
+            "scope".into(),
+            "lib.rs".into(),
+            "run".into(),
+            text,
+            start..start + 1,
+        )
+    };
+    let first = pick("first\nsecond", 0)?;
+    let next = pick("first\nsecond", 6)?;
+    assert!(!first.same_location(&next));
+    assert!(first.same_location(&pick("replacement", 0)?));
+    sources.symbols.extend([first, next]);
+    assert_eq!(
+        sources.extra_bytes(),
+        "lib.rsrunfirst\nlib.rsrunsecond".len()
+    );
+    assert!(pick(&"x".repeat(crate::agent_review::MAX_BYTES), 0).is_err());
     Ok(())
 }

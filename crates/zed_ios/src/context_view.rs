@@ -36,6 +36,19 @@ impl Sources {
             [folder] => label = format!("{} · {label}", folder.label()),
             folders => label = format!("{} dossiers · {label}", folders.len()),
         }
+        match self.symbols.as_slice() {
+            [] => {}
+            [symbol]
+                if self.files.is_empty()
+                    && self.diagnostics.is_none()
+                    && self.directories.is_empty()
+                    && self.branch.is_none() =>
+            {
+                label = symbol.label()
+            }
+            [symbol] => label = format!("{} · {label}", symbol.label()),
+            symbols => label = format!("{} symboles · {label}", symbols.len()),
+        }
         match self.threads.as_slice() {
             [] => {}
             [thread] => label = format!("Fil · {} · {label}", thread.title),
@@ -84,6 +97,7 @@ impl Workspace {
         if !session.edit
             && (!sources.files.is_empty()
                 || !sources.directories.is_empty()
+                || !sources.symbols.is_empty()
                 || sources.threads.len()
                     + usize::from(sources.diagnostics.is_some())
                     + usize::from(sources.branch.is_some())
@@ -100,6 +114,7 @@ impl Workspace {
                         s.sources.files.clear();
                         s.sources.threads.clear();
                         s.sources.directories.clear();
+                        s.sources.symbols.clear();
                         s.sources.diagnostics = None;
                         s.sources.branch = None;
                         cx.notify()
@@ -118,6 +133,9 @@ impl Workspace {
             .overflow_y_scroll()
             .px_3()
             .bg(rgb(PANEL));
+        if let Some(picker) = &session.symbol {
+            return self.symbol_context_view(picker, session.edit, cx);
+        }
         if let Some(picker) = &session.directory {
             return self.directory_view(picker, cx);
         }
@@ -158,12 +176,41 @@ impl Workspace {
                     w.load_branch_context(true, win, cx)
                 }));
         }
-        list = list.child(actions.flex_wrap().child(control(
-            cx,
-            "@Dossier",
-            BLUE,
-            |w, win, cx| w.load_directory(false, win, cx),
-        )));
+        list = list.child(
+            actions
+                .flex_wrap()
+                .child(control(cx, "@Dossier", BLUE, |w, win, cx| {
+                    w.load_directory(false, win, cx)
+                }))
+                .child(control(cx, "@Symbole", BLUE, |w, win, cx| {
+                    w.show_symbol_context(win, cx)
+                })),
+        );
+        for (index, symbol) in sources.symbols.iter().enumerate() {
+            let remove = div().child(button(
+                cx,
+                ("remove-symbol", index),
+                "close",
+                "",
+                TEXT,
+                move |w, _, cx| {
+                    if let Some(session) = &mut w.composer
+                        && index < session.sources.symbols.len()
+                    {
+                        session.sources.symbols.remove(index);
+                        cx.notify();
+                    }
+                },
+            ));
+            #[cfg(target_env = "sim")]
+            let remove = workspace_smoke::agent_diagnostics_smoke::locate("remove-symbol", remove);
+            list = list.child(
+                row()
+                    .gap_1()
+                    .child(label(symbol.label()).text_color(rgb(BLUE)))
+                    .child(remove),
+            );
+        }
         for (index, folder) in sources.directories.iter().enumerate() {
             let path = folder.path.clone();
             let remove = div().child(button(
@@ -395,6 +442,9 @@ impl Workspace {
             .child(caption(self.settings.endpoint().to_owned(), MUTED));
         if let Some(snapshot) = &sources.diagnostics {
             list = list.child(caption(snapshot.text.clone(), TEXT));
+        }
+        for symbol in &sources.symbols {
+            list = list.child(symbol_preview(symbol));
         }
         for directory in &sources.directories {
             if directory.files.is_some() {
@@ -910,5 +960,150 @@ impl Workspace {
             }));
         }
         list.child(paging)
+    }
+}
+
+impl crate::agent_context::SymbolAttachment {
+    fn label(&self) -> String {
+        let lines = if self.first == self.last {
+            format!("L{}", self.first)
+        } else {
+            format!("L{}–{}", self.first, self.last)
+        };
+        format!("{} · {} · {lines}", self.name, self.path)
+    }
+}
+
+fn symbol_preview(symbol: &crate::agent_context::SymbolAttachment) -> gpui::Div {
+    div().pt_2().child(caption(symbol.label(), BLUE)).child(
+        caption(symbol.text.clone(), TEXT)
+            .pl_2()
+            .border_l_2()
+            .border_color(rgb(BLUE)),
+    )
+}
+
+impl Workspace {
+    fn symbol_context_view(
+        &self,
+        picker: &symbol_context::Picker,
+        edit: bool,
+        cx: &Cx,
+    ) -> gpui::Stateful<gpui::Div> {
+        use symbol_context::PAGE;
+        let page = picker.selected / PAGE;
+        let mut list = div()
+            .id((
+                "agent-symbols",
+                if picker.preview.is_some() {
+                    0
+                } else {
+                    page + 1
+                },
+            ))
+            .track_focus(&self.agent_focus)
+            .key_context("DuoAgent")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .bg(rgb(PANEL))
+            .child(
+                row()
+                    .child(control(cx, "Retour", TEXT, |w, win, cx| {
+                        w.symbol_context_key("escape", win, cx)
+                    }))
+                    .child(div().flex_1())
+                    .child(control(cx, "Actualiser", BLUE, |w, win, cx| {
+                        w.show_symbol_context(win, cx)
+                    })),
+            );
+        if !picker.error.is_empty() {
+            list = list.child(caption(picker.error.clone(), 0xff9990));
+        }
+        if let Some(symbol) = &picker.preview {
+            let mut buttons = row().flex_wrap();
+            if !edit {
+                buttons = buttons.child(control(cx, "Extrait seul", BLUE, |w, _, cx| {
+                    w.attach_symbol(true, cx)
+                }));
+            }
+            return list.child(buttons.child(control(cx, "Ajouter au contexte", BLUE, |w, _, cx| w.attach_symbol(false, cx))))
+                .child(caption(if edit {
+                    "Cette copie en lecture seule laisse les fichiers à modifier inchangés."
+                } else {
+                    "Extrait seul retire les autres pièces et désactive l’historique pour ce message."
+                }, MUTED))
+                .child(symbol_preview(symbol));
+        }
+        list = list.child(form_field(cx.theme()).child(picker.field.clone()));
+        if picker.loading {
+            return list.child(caption("Recherche des symboles…", MUTED).pt_2());
+        }
+        let Some(index) = &picker.index else {
+            return list;
+        };
+        if index.partial {
+            list = list.child(caption("Analyse partielle du projet", 0xffc475));
+        }
+        if picker.rows.is_empty() {
+            return list.child(caption("Aucun symbole trouvé", MUTED).pt_2());
+        }
+        let revision = picker.revision;
+        for (row_index, &id) in picker.rows.iter().enumerate().skip(page * PAGE).take(PAGE) {
+            let Some((item, path)) = index.outline.items.get(id).zip(index.path(id)) else {
+                continue;
+            };
+            let item = div().child(
+                row()
+                    .id(("agent-symbol", id))
+                    .h(px(50.))
+                    .gap_2()
+                    .px_2()
+                    .when(row_index == picker.selected, |item| item.bg(rgb(SELECT)))
+                    .active(|style| style.bg(rgb(SELECT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(item.text.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{path} · L{}", index.line(id))),
+                            ),
+                    )
+                    .child(icon("chevron_right", MUTED))
+                    .on_click(cx.listener(move |w, _, win, cx| {
+                        w.preview_symbol(row_index, revision, win, cx)
+                    })),
+            );
+            #[cfg(target_env = "sim")]
+            let item = if row_index == picker.selected {
+                workspace_smoke::agent_diagnostics_smoke::locate("selected-symbol", item)
+            } else {
+                item
+            };
+            list = list.child(item);
+        }
+        if picker.rows.len() > PAGE {
+            list = list.child(
+                row()
+                    .child(control(cx, "Précédents", BLUE, |w, win, cx| {
+                        w.symbol_context_key("pageup", win, cx)
+                    }))
+                    .child(div().flex_1().text_center().child(format!(
+                        "{} / {}",
+                        page + 1,
+                        picker.rows.len().div_ceil(PAGE)
+                    )))
+                    .child(control(cx, "Suivants", BLUE, |w, win, cx| {
+                        w.symbol_context_key("pagedown", win, cx)
+                    })),
+            );
+        }
+        list
     }
 }

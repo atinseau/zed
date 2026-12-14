@@ -118,6 +118,8 @@ mod smoke;
 mod snippets;
 #[path = "bookmarks.rs"]
 pub(crate) mod bookmarks;
+#[path = "symbol_context.rs"]
+mod symbol_context;
 #[path = "symbols.rs"]
 mod symbols;
 #[path = "trash.rs"]

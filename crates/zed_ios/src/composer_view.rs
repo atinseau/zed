@@ -58,6 +58,8 @@ impl Workspace {
         };
         let mention = draft.trim_end().ends_with("@diagnostics") && self.has_diagnostic_context();
         let thread = draft.trim_end().ends_with("@thread");
+        let symbol =
+            draft.trim_end().ends_with("@symbol") || draft.trim_end().ends_with("@symbole");
         let directory =
             draft.trim_end().ends_with("@directory") || draft.trim_end().ends_with("@dossier");
         let diff = draft.trim_end().ends_with("@diff")
@@ -117,7 +119,9 @@ impl Workspace {
                     cx,
                     "pick-context",
                     "paperclip",
-                    if directory {
+                    if symbol {
+                        "@Symbole"
+                    } else if directory {
                         "@Dossier"
                     } else if diff {
                         "@Diff"
@@ -131,7 +135,9 @@ impl Workspace {
                     BLUE,
                     move |w, win, cx| {
                         w.open_context(false, win, cx);
-                        if directory {
+                        if symbol {
+                            w.show_symbol_context(win, cx);
+                        } else if directory {
                             w.load_directory(false, win, cx);
                         } else if diff {
                             w.load_branch_context(true, win, cx);

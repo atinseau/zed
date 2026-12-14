@@ -5216,6 +5216,13 @@ impl Render for Workspace {
                         workspace.toggle_thread_menu(menu,window,cx);
                         return;
                     }
+                    if workspace.symbol_picker().is_some()
+                        && matches!(event.keystroke.key.as_str(), "escape" | "enter" | "up" | "down" | "pageup" | "pagedown")
+                    {
+                        cx.stop_propagation();
+                        workspace.symbol_context_key(&event.keystroke.key, window, cx);
+                        return;
+                    }
                     if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
                         cx.stop_propagation();
                         if workspace.directory_picker().is_some() {

@@ -65,6 +65,7 @@ impl Workspace {
         Sources {
             files,
             directories: Vec::new(),
+            symbols: Vec::new(),
             diagnostics: None,
             branch: None,
             threads: Vec::new(),
@@ -116,6 +117,21 @@ impl Workspace {
             size <= MAX_BYTES,
             "Pièces jointes trop longues (32 Kio au total)"
         );
+        if !sources.symbols.is_empty() {
+            let scope = self.agent_scope()?;
+            for (index, symbol) in sources.symbols.iter().enumerate() {
+                ensure!(
+                    scope == symbol.scope,
+                    "Destination modifiée · retirez le symbole"
+                );
+                ensure!(
+                    !sources.symbols[..index]
+                        .iter()
+                        .any(|other| other.same_location(symbol)),
+                    "Symbole déjà joint"
+                );
+            }
+        }
         if !sources.directories.is_empty() {
             let scope = self.agent_scope()?;
             for (index, directory) in sources.directories.iter().enumerate() {
@@ -245,6 +261,7 @@ impl Workspace {
         session.diagnostic_picker = Default::default();
         session.mentions = None;
         session.directory = None;
+        session.symbol = None;
         if session.picking {
             window.focus(&self.agent_focus, cx);
             window.dismiss_virtual_keyboard();

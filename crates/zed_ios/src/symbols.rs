@@ -13,6 +13,7 @@ struct Location {
     path: Arc<str>,
     hash: [u8; 32],
     line: u32,
+    source: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -21,12 +22,15 @@ struct Builder {
     locations: Vec<Location>,
     partial: bool,
     label_bytes: usize,
+    capture_source: bool,
 }
 
 impl Builder {
     fn append(&mut self, path: String, snapshot: language::BufferSnapshot) {
         let path: Arc<str> = path.into();
-        let digest = hash(&snapshot.text());
+        let text = snapshot.text();
+        let digest = hash(&text);
+        let source = self.capture_source.then(|| Arc::<str>::from(text));
         let items = snapshot.outline_items_as_offsets_containing(0..snapshot.len(), true, None);
         for item in items {
             // Outline constructs a full ancestor path for each candidate.
@@ -42,6 +46,7 @@ impl Builder {
             self.locations.push(Location {
                 path: path.clone(),
                 hash: digest,
+                source: source.clone(),
                 line: snapshot.offset_to_point(item.range.start).row + 1,
             });
             self.items.push(item);
@@ -67,6 +72,23 @@ impl Index {
         let mut builder = Builder::default();
         builder.append(path, snapshot);
         builder.finish()
+    }
+
+    pub(super) fn path(&self, id: usize) -> Option<&str> {
+        self.locations.get(id).map(|location| location.path.as_ref())
+    }
+
+    pub(super) fn excerpt(&self, id: usize, scope: String) -> Result<crate::agent_context::SymbolAttachment> {
+        let location = self.locations.get(id).context("Emplacement du symbole indisponible")?;
+        let item = self.outline.items.get(id).context("Symbole indisponible")?;
+        let name = item.name_ranges.iter().filter_map(|range| item.text.get(range.clone())).collect::<Vec<_>>().join(" ");
+        crate::agent_context::SymbolAttachment::from_range(
+            scope,
+            location.path.to_string(),
+            if name.is_empty() { item.text.to_string() } else { name },
+            location.source.as_deref().context("Source du symbole indisponible")?,
+            item.range.clone(),
+        )
     }
 
     pub(super) fn line(&self, id: usize) -> u32 {
@@ -135,6 +157,88 @@ impl Drop for Picker {
 }
 
 impl Workspace {
+    pub(super) fn project_symbol_index(
+        &self,
+        agent: bool,
+        cancelled: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<Index>>> {
+        let project = self.project.clone().context("Ouvrez un projet")?;
+        if matches!(project, Project::Server(_))
+            && let Err(error) = self
+                .settings
+                .require_readable()
+                .and_then(|_| self.profiles.require_key_ready())
+        {
+            return Err(error);
+        }
+        let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
+        let languages = self.market.languages();
+        let mut plan = Plan::symbols(
+            languages.html.is_some(),
+            languages.toml.is_some(),
+            agent,
+            cancelled.clone(),
+        );
+        plan.buffers = self
+            .tabs
+            .iter()
+            .filter(|t| t.draft_title.is_none() && (!agent || crate::agent_tools::permitted(&t.path)))
+            .map(|t| (t.path.clone(), t.editor.read(cx).text(cx)))
+            .collect();
+        let load = cx.background_spawn(async move {
+            let pin = match (&project, settings) {
+                (Project::Server(remote), Some(settings)) => storage::pin(remote, &settings),
+                _ => None,
+            };
+            let Reply::Matches(mut result) =
+                storage::perform(&project, "", &Operation::Search(Arc::new(plan)), pin)?
+            else {
+                anyhow::bail!("Connexion non vérifiée")
+            };
+            result.sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            anyhow::Ok(result)
+        });
+        let stop = cancelled.clone();
+        Ok(cx.spawn(async move |view, cx| {
+            let report = load.await?;
+            let mut builder = Builder {
+                capture_source: agent,
+                partial: report.truncated || report.skipped > 0,
+                ..Default::default()
+            };
+            let executor = cx.background_executor().clone();
+            for (path, text) in report.sources {
+                ensure!(!stop.load(Ordering::Relaxed), "Analyse annulée");
+                if builder.items.len() >= MAX_SYMBOLS || builder.label_bytes > 512 * 1024 {
+                    builder.partial = true;
+                    break;
+                }
+                let languages = languages.clone();
+                let prepared = executor
+                    .spawn(async move {
+                        let lang = languages.prepare(&path)?;
+                        anyhow::Ok((path, language::Rope::from(text.as_str()), lang))
+                    })
+                    .await;
+                let Ok((path, text, Some(lang))) = prepared else {
+                    builder.partial = true;
+                    continue;
+                };
+                let task = view.update(cx, |_, cx| {
+                    Buffer::build_snapshot(text, Some(lang), None, None, cx)
+                })?;
+                builder = executor
+                    .spawn(async move {
+                        builder.append(path, task.await);
+                        builder
+                    })
+                    .await;
+            }
+            Ok(executor.spawn(async move { builder.finish() }).await)
+        }))
+    }
+
     pub(super) fn open_symbols(
         &mut self,
         project_scope: bool,
@@ -148,84 +252,13 @@ impl Workspace {
         if self.busy || self.form.is_some() {
             return;
         }
-        let Some(project) = self.project.clone() else {
-            return;
-        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cursor = None;
         let job = if project_scope {
-            if matches!(project, Project::Server(_))
-                && let Err(error) = self
-                    .settings
-                    .require_readable()
-                    .and_then(|_| self.profiles.require_key_ready())
-            {
-                self.message(error.to_string(), true, cx);
-                return;
+            match self.project_symbol_index(false, cancelled.clone(), cx) {
+                Ok(task) => task,
+                Err(error) => return self.message(error.to_string(), true, cx),
             }
-            let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
-            let languages = self.market.languages();
-            let mut plan = Plan::symbols(
-                languages.html.is_some(),
-                languages.toml.is_some(),
-                cancelled.clone(),
-            );
-            plan.buffers = self
-                .tabs
-                .iter()
-                .filter(|t| t.draft_title.is_none())
-                .map(|t| (t.path.clone(), t.editor.read(cx).text(cx)))
-                .collect();
-            let load = cx.background_spawn(async move {
-                let pin = match (&project, settings) {
-                    (Project::Server(remote), Some(settings)) => storage::pin(remote, &settings),
-                    _ => None,
-                };
-                let Reply::Matches(mut result) =
-                    storage::perform(&project, "", &Operation::Search(Arc::new(plan)), pin)?
-                else {
-                    anyhow::bail!("Connexion non vérifiée")
-                };
-                result.sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                anyhow::Ok(result)
-            });
-            let stop = cancelled.clone();
-            cx.spawn(async move |view, cx| {
-                let report = load.await?;
-                let mut builder = Builder {
-                    partial: report.truncated || report.skipped > 0,
-                    ..Default::default()
-                };
-                let executor = cx.background_executor().clone();
-                for (path, text) in report.sources {
-                    ensure!(!stop.load(Ordering::Relaxed), "Analyse annulée");
-                    if builder.items.len() >= MAX_SYMBOLS || builder.label_bytes > 512 * 1024 {
-                        builder.partial = true;
-                        break;
-                    }
-                    let languages = languages.clone();
-                    let prepared = executor
-                        .spawn(async move {
-                            let lang = languages.prepare(&path)?;
-                            anyhow::Ok((path, language::Rope::from(text.as_str()), lang))
-                        })
-                        .await;
-                    let Ok((path, text, Some(lang))) = prepared else {
-                        builder.partial = true;
-                        continue;
-                    };
-                    let task = view.update(cx, |_, cx| {
-                        Buffer::build_snapshot(text, Some(lang), None, None, cx)
-                    })?;
-                    builder = executor
-                        .spawn(async move {
-                            builder.append(path, task.await);
-                            builder
-                        })
-                        .await;
-                }
-                Ok(executor.spawn(async move { builder.finish() }).await)
-            })
         } else {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;

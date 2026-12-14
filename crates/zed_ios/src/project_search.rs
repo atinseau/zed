@@ -34,6 +34,7 @@ enum SearchMode {
     Sources {
         html: bool,
         toml: bool,
+        agent: bool,
     },
 }
 
@@ -159,9 +160,9 @@ impl Plan {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn symbols(html: bool, toml: bool, cancelled: Arc<AtomicBool>) -> Self {
+    pub fn symbols(html: bool, toml: bool, agent: bool, cancelled: Arc<AtomicBool>) -> Self {
         Self {
-            mode: SearchMode::Sources { html, toml },
+            mode: SearchMode::Sources { html, toml, agent },
             ..Self::file_names(false, cancelled)
         }
     }
@@ -192,6 +193,10 @@ impl Plan {
             if !below(path, root) && !(folder && (path == root || below(root, path))) {
                 return false;
             }
+        }
+        #[cfg(target_os = "ios")]
+        if matches!(self.mode, SearchMode::Sources { agent: true, .. }) {
+            return crate::agent_tools::permitted(path);
         }
         if matches!(self.mode, SearchMode::Directory { .. }) {
             return crate::agent_tools::permitted(path);
@@ -411,7 +416,7 @@ impl Plan {
                     folders.push((path, rules.clone()));
                     continue;
                 }
-                if let SearchMode::Sources { html, toml } = self.mode {
+                if let SearchMode::Sources { html, toml, .. } = self.mode {
                     if crate::languages::name(&path) == "Texte"
                         && !(html && crate::languages::is_html(&path))
                         && !(toml && crate::languages::is_toml(&path))

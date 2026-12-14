@@ -439,6 +439,7 @@ struct Workspace {
     git_error: String,
     git_options: bool,
     git_tabs: view::git_tabs::Tabs,
+    review: view::comparison_view::Review,
     git_selection: crate::git_listing::Selection,
     git_scroll: gpui::ScrollHandle,
     language_items: Vec<language_tools::Item>,
@@ -536,6 +537,7 @@ impl Workspace {
             git_error: String::new(),
             git_options: false,
             git_tabs: Default::default(),
+            review: Default::default(),
             git_selection: Default::default(),
             git_scroll: Default::default(),
             profiles: Profiles::default(),
@@ -1896,6 +1898,9 @@ impl Workspace {
             self.finder.remember(&self.tabs[index].path);
         }
         self.tab_scroll.scroll_to_item(index);
+        if self.panel == Panel::Git {
+            self.close_review();
+        }
         self.compact_panel = false;
         self.focus(window, cx);
         if !self.busy && !self.error {
@@ -2491,6 +2496,7 @@ impl Workspace {
                             this.invalidate_blame(cx);
                         }
                         this.git_tabs.received(this.git_report.as_ref(), &report);
+                        this.review.received(report.comparison.as_ref());
                         this.git_report = Some(report);
                         if let Some(notice) = notice {
                             this.message(notice, false, cx);
@@ -3089,9 +3095,13 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-2", view::git_tabs::ActivateHistoryTab, Some("DuoGit")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
         KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && changes")),
+        KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && comparison")),
         KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && changes")),
+        KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && comparison")),
         KeyBinding::new("up", view::git_panel::PreviousEntry, Some("DuoGit && changes")),
+        KeyBinding::new("up", view::git_panel::PreviousEntry, Some("DuoGit && comparison")),
         KeyBinding::new("down", view::git_panel::NextEntry, Some("DuoGit && changes")),
+        KeyBinding::new("down", view::git_panel::NextEntry, Some("DuoGit && comparison")),
         KeyBinding::new("left", view::git_panel::CollapseSelectedEntry, Some("DuoGit && changes")),
         KeyBinding::new("right", view::git_panel::ExpandSelectedEntry, Some("DuoGit && changes")),
         KeyBinding::new("ctrl-alt-p", zed_actions::toolchain::Select, Some("Editor || DuoToolchain")),

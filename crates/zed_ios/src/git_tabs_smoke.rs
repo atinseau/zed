@@ -37,7 +37,7 @@ pub(in crate::ios) fn side(cell: gpui::Div) -> gpui::Div {
     })
 }
 
-async fn settle(view: &View, cx: &mut Cx) -> Result<()> {
+pub(super) async fn settle(view: &View, cx: &mut Cx) -> Result<()> {
     pause(cx, 110).await;
     wait_for_storage(view, cx).await?;
     pause(cx, 100).await;
@@ -52,7 +52,7 @@ async fn settle(view: &View, cx: &mut Cx) -> Result<()> {
     })?
 }
 
-async fn touch(
+pub(super) async fn touch(
     view: &View,
     target: &'static std::thread::LocalKey<Point>,
     cx: &mut Cx,
@@ -79,7 +79,7 @@ async fn action(view: &View, command: impl gpui::Action, cx: &mut Cx) -> Result<
     settle(view, cx).await
 }
 
-async fn key(view: &View, stroke: &'static str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn key(view: &View, stroke: &'static str, cx: &mut Cx) -> Result<()> {
     ensure!(dispatch_key(view, stroke, cx).await?, "Unbound {stroke}");
     settle(view, cx).await
 }

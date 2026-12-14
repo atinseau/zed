@@ -5116,6 +5116,8 @@ async fn blame_buttons(
 pub(super) mod exchange_smoke;
 #[path="selector_smoke.rs"]
 pub(super) mod selector_smoke;
+#[path="git_review_smoke.rs"]
+pub(super) mod git_review_smoke;
 #[path="git_tabs_smoke.rs"]
 pub(super) mod git_tabs_smoke;
 #[path="git_documents_smoke.rs"]
@@ -7432,7 +7434,7 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-ds-") {
         return selector_smoke::run(view, mode, id, cx).await;
     }
-    if let Some(mode) = stage.strip_prefix("tree-gt-") {
+    if let Some(mode) = stage.strip_prefix("tree-gt-").or_else(|| stage.strip_prefix("tree-gr-")) {
         return git_documents_smoke::project(view, mode, id, false, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-gl-") {

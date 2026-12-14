@@ -1,6 +1,9 @@
 use super::*;
 use source_control::comparison::{Base, Comparison, PAGE, Query};
 use storage::GitDiffBase;
+#[path = "comparison_review.rs"]
+mod review;
+pub(in crate::ios) use review::{Review, listen};
 
 actions!(
     git,
@@ -97,64 +100,8 @@ impl Workspace {
         self.load_comparison(base, cx);
     }
 
-    pub(super) fn comparison_panel(
-        &self,
-        panel: gpui::Div,
-        header: gpui::Div,
-        page: &Comparison,
-        report: &source_control::Report,
-        cx: &Cx,
-    ) -> gpui::Div {
-        let selected = page.query.file.is_some();
-        let base = page.query.base.clone();
-        let header = header
-            .pl_1()
-            .child(
-                button(
-                    cx,
-                    "diff-back",
-                    "arrow_left",
-                    if selected { "Fichiers" } else { "Git" },
-                    BLUE,
-                    |w, _, cx| {
-                        if !w.busy
-                            && let Some(report) = &mut w.git_report
-                        {
-                            if let Some(page) = &mut report.comparison
-                                && page.query.file.take().is_some()
-                            {
-                                page.patch = None;
-                            } else {
-                                report.comparison = None;
-                            }
-                            cx.notify();
-                        }
-                    },
-                )
-                .h(px(44.)),
-            )
-            .child(label("Comparaison"))
-            .child(
-                button(
-                    cx,
-                    "diff-refresh",
-                    "refresh_title",
-                    "",
-                    TEXT,
-                    move |w, _, cx| w.load_comparison(base.clone(), cx),
-                )
-                .h(px(44.)),
-            );
-        let mut panel = panel.child(header);
-        let mut body = div()
-            .id(if selected {
-                "compare-patch"
-            } else {
-                "compare-paths"
-            })
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
+    fn review_caption(&self, page: &Comparison, report: &source_control::Report) -> gpui::Div {
+        let mut body = div().flex_none();
         let caption = match &page.query.base {
             Base::Staged => "HEAD → index".to_owned(),
             Base::Unstaged => "Index → fichiers enregistrés".to_owned(),
@@ -178,77 +125,142 @@ impl Workspace {
         if self.tabs.iter().any(|t| t.dirty) {
             body = body.child(note("Les brouillons non enregistrés sont exclus.", ORANGE));
         }
-        if let (Some(path), Some(patch)) = (&page.query.file, &page.patch) {
-            body = body.child(
-                row()
-                    .pl_3()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .whitespace_normal()
-                            .child(path.to_owned())
-                            .text_size(px(12.)),
-                    )
-                    .child(git_documents::open_button(cx, false)),
-            );
-            let mut controls = row().px_1();
-            if matches!(page.query.base, Base::Staged | Base::Unstaged) {
-                let show_index = page.query.base == Base::Unstaged;
-                if report.files.iter().any(|file| file.path == *path && file.staged == show_index && file.kind != "!") {
-                    let control = div().child(button(cx, "diff-side", "arrow_right_left",
-                        if show_index { "Index" } else { "Hors index" }, BLUE, move |_, window, cx| {
+        body
+    }
+
+    fn review_controls(
+        &self,
+        page: &Comparison,
+        report: &source_control::Report,
+        path: &str,
+        cx: &Cx,
+    ) -> gpui::Div {
+        let mut controls = row()
+            .px_1()
+            .h(px(44.))
+            .flex_none()
+            .bg(rgb(SELECT))
+            .gap_1()
+            .pl_3()
+            .child(icon("file", BLUE))
+            .child(label(path.to_owned()));
+        if matches!(page.query.base, Base::Staged | Base::Unstaged) {
+            let show_index = page.query.base == Base::Unstaged;
+            if report
+                .files
+                .iter()
+                .any(|file| file.path == path && file.staged == show_index && file.kind != "!")
+            {
+                let control = div().child(
+                    button(
+                        cx,
+                        "diff-side",
+                        "arrow_right_left",
+                        if show_index { "Index" } else { "Hors index" },
+                        BLUE,
+                        move |_, window, cx| {
                             if show_index {
                                 window.dispatch_action(Box::new(git_tabs::ViewStagedChanges), cx);
                             } else {
                                 window.dispatch_action(Box::new(git_tabs::ViewUnstagedChanges), cx);
                             }
-                        }).h(px(44.)));
-                    #[cfg(target_env = "sim")]
-                    let control = workspace_smoke::git_tabs_smoke::side(control);
-                    controls = controls.child(control);
-                }
-            }
-            for side in report
-                .files
-                .iter()
-                .filter(|f| f.path == *path && f.kind != "!")
-            {
-                let staged = side.staged;
-                if (page.query.base == Base::Staged && !staged)
-                    || (page.query.base == Base::Unstaged && staged)
-                {
-                    continue;
-                }
-                let target = path.clone();
-                controls = controls.child(
-                    button(
-                        cx,
-                        if staged { "diff-unstage" } else { "diff-stage" },
-                        if staged {
-                            "square_minus"
-                        } else {
-                            "square_plus"
-                        },
-                        if staged { "Retirer" } else { "Indexer" },
-                        BLUE,
-                        move |w, _, cx| {
-                            w.run_git(
-                                if staged {
-                                    GitCommand::Unstage(target.clone())
-                                } else {
-                                    GitCommand::Stage(target.clone())
-                                },
-                                cx,
-                            )
                         },
                     )
                     .h(px(44.)),
                 );
+                #[cfg(target_env = "sim")]
+                let control = workspace_smoke::git_tabs_smoke::side(control);
+                controls = controls.child(control);
             }
-            body = body.child(controls).child(changes(patch));
-            return panel.child(body);
         }
+        for side in report
+            .files
+            .iter()
+            .filter(|f| f.path == path && f.kind != "!")
+        {
+            let staged = side.staged;
+            if (page.query.base == Base::Staged && !staged)
+                || (page.query.base == Base::Unstaged && staged)
+            {
+                continue;
+            }
+            let target = path.to_owned();
+            let revision = report.revision.clone();
+            controls = controls.child(
+                button(
+                    cx,
+                    if staged { "diff-unstage" } else { "diff-stage" },
+                    if staged {
+                        "square_minus"
+                    } else {
+                        "square_plus"
+                    },
+                    if staged { "Retirer" } else { "Indexer" },
+                    BLUE,
+                    move |w, _, cx| {
+                        if !w.git_report.as_ref().is_some_and(|r| {
+                            r.revision == revision
+                                && git_documents::selected_file(r, false) == Some(target.as_str())
+                        }) {
+                            return;
+                        }
+                        w.run_git(
+                            if staged {
+                                GitCommand::Unstage(target.clone())
+                            } else {
+                                GitCommand::Stage(target.clone())
+                            },
+                            cx,
+                        )
+                    },
+                )
+                .h(px(44.)),
+            );
+        }
+        controls
+    }
+
+    pub(super) fn comparison_panel(
+        &self,
+        wide: bool,
+        panel: gpui::Div,
+        header: gpui::Div,
+        page: &Comparison,
+        report: &source_control::Report,
+        cx: &Cx,
+    ) -> gpui::Div {
+        if !wide && page.patch.is_some() {
+            return panel.child(self.review_body(page, report, false, cx));
+        }
+        let base = page.query.base.clone();
+        let header = header
+            .pl_1()
+            .child(
+                button(cx, "diff-back", "arrow_left", "Git", BLUE, |w, _, cx| {
+                    if !w.busy
+                        && let Some(report) = &mut w.git_report
+                    {
+                        report.comparison = None;
+                        w.review.received(None);
+                        cx.notify();
+                    }
+                })
+                .h(px(44.)),
+            )
+            .child(label("Comparaison"))
+            .child(
+                button(
+                    cx,
+                    "diff-refresh",
+                    "refresh_title",
+                    "",
+                    TEXT,
+                    move |w, _, cx| w.load_comparison(base.clone(), cx),
+                )
+                .h(px(44.)),
+            );
+        let mut panel = panel.child(header);
+        let mut intro = self.review_caption(page, report);
         let mut choices = row().px_1();
         for (i, (caption, target)) in [
             ("HEAD", Base::Head),
@@ -273,7 +285,7 @@ impl Workspace {
             );
         }
         panel = panel.child(choices);
-        body = body.child(
+        intro = intro.child(
             row()
                 .px_1()
                 .child(
@@ -299,7 +311,7 @@ impl Workspace {
                     .h(px(44.)),
                 ),
         );
-        body = body.child(note(
+        intro = intro.child(note(
             match page.total {
                 0 => "Aucune différence".into(),
                 1 => "1 fichier".into(),
@@ -307,10 +319,19 @@ impl Workspace {
             },
             MUTED,
         ));
+        let mut body = div()
+            .id("compare-paths")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.review.list)
+            .child(intro);
         for (index, file) in page.files.iter().enumerate() {
-            let mut query = page.query.clone();
-            query.file = Some(file.path.clone());
+            let target = page.query.page * PAGE + index;
             let item = row()
+                .when(page.query.file.as_ref() == Some(&file.path), |r| {
+                    r.bg(rgb(SELECT))
+                })
                 .px_3()
                 .gap_2()
                 .min_h(px(44.))
@@ -331,9 +352,7 @@ impl Workspace {
             body = body.child(
                 item.id(("compare-file", index))
                     .hover(|d| d.bg(rgb(SELECT)))
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        w.run_git(GitCommand::Compare(query.clone()), cx)
-                    })),
+                    .on_click(cx.listener(move |w, _, _, cx| w.select_review(target, true, cx))),
             );
         }
         if page.total > PAGE {
@@ -349,6 +368,7 @@ impl Workspace {
                     continue;
                 }
                 let mut query = page.query.clone();
+                query.file = None;
                 query.page = if next { query.page + 1 } else { query.page - 1 };
                 nav = nav.child(
                     button(

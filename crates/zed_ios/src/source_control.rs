@@ -486,10 +486,15 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     };
     if let Some((query, anchor)) = comparison {
         current.comparison = Some(comparison::browse(&repo, &current, query, anchor)?);
-        ensure!(
-            serde_json::to_vec(&current)?.len() < LIMIT as usize - 256,
-            "Comparaison trop volumineuse"
-        );
+        if serde_json::to_vec(&current)?.len() >= LIMIT as usize - 256 {
+            if let Some(page) = &mut current.comparison {
+                page.neighbors.clear();
+            }
+            ensure!(
+                serde_json::to_vec(&current)?.len() < LIMIT as usize - 256,
+                "Comparaison trop volumineuse"
+            );
+        }
         return Ok(current);
     }
     if let Branches(query) = request.command {
@@ -685,6 +690,44 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn comparison_selection_preserves_identity_and_rejects_stale_pages() -> Result<()> {
+        let p = Project::new()?;
+        let initial = p.run(Init, &Report::default())?;
+        for i in 0..comparison::PAGE + 2 {
+            fs::write(p.0.join(format!("{i:02}.txt")), format!("content-{i:02}\n"))?;
+        }
+        let status = p.run(Status, &initial)?;
+        let fetch = |query| p.run(Compare(query), &status)?.comparison.context("no page");
+        let list = fetch(Default::default())?;
+        assert!(list.neighbors.is_empty() && list.patch.is_none());
+        let mut query = list.query;
+        query.position = Some(31);
+        let mut page = fetch(query.clone())?;
+        assert_eq!(page.selected(), Some(31));
+        assert!(page.query.position.is_none());
+        for i in [30, 0, 31] {
+            assert!(page.select_cached(i));
+            assert_eq!(page.selected(), Some(i));
+            assert!(page.patch.as_deref().is_some_and(|s| s.contains(&format!("content-{i:02}"))));
+        }
+        assert!(!page.select_cached(32));
+        query.page = 1;
+        assert!(fetch(query.clone()).is_err());
+        query.position = Some(0);
+        let mut page = fetch(query.clone())?;
+        assert!(page.select_cached(1));
+        assert_eq!(page.query.file.as_deref(), Some("33.txt"));
+        assert_eq!(page.neighbors.len(), 1);
+        let mut invalid = query.clone();
+        invalid.file = Some("32.txt".into());
+        assert!(fetch(invalid).is_err());
+        assert!(fetch(comparison::Query {position: Some(0), ..Default::default()}).is_err());
+        fs::write(p.0.join("00.txt"), "changed\n")?;
+        assert!(fetch(query).is_err());
+        Ok(())
+    }
+
     #[test]
     fn compare_at_pins_side_and_page_of_a_partially_staged_path() -> Result<()> {
         let project = Project::new()?;

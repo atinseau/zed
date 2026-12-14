@@ -24,6 +24,9 @@ pub struct Query {
     pub base: Base,
     pub page: usize,
     pub file: Option<String>,
+    // One-shot page-relative selection, resolved against a pinned snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
     // Pin both the worktree and the reference while paging. A comparison is
     // never a checkout, and never accepts a free-form revision expression.
     pub snapshot: Option<String>,
@@ -37,6 +40,51 @@ pub struct Comparison {
     pub files: Vec<history::File>,
     pub total: usize,
     pub patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neighbors: Vec<(usize, String)>,
+}
+
+#[cfg(any(test, target_os = "ios"))]
+impl Comparison {
+    pub fn selected(&self) -> Option<usize> {
+        let path = self.query.file.as_ref()?;
+        self.files.iter().position(|f| f.path == *path)
+    }
+
+    pub fn select_cached(&mut self, index: usize) -> bool {
+        let Some(old) = self.selected() else {
+            return false;
+        };
+        if old == index {
+            return true;
+        }
+        let Some((key, text)) = self.neighbors.iter_mut().find(|(i, _)| *i == index) else {
+            return false;
+        };
+        let (Some(patch), Some(file)) = (&mut self.patch, self.files.get(index)) else {
+            return false;
+        };
+        std::mem::swap(text, patch);
+        *key = old;
+        self.query.file = Some(file.path.clone());
+        true
+    }
+}
+
+fn patch_text(diff: &git2::Diff<'_>, index: usize) -> Result<String> {
+    // Use the raw delta index. No pathspec can match sibling files.
+    let mut output = PatchText::default();
+    if let Some(mut item) = git2::Patch::from_diff(diff, index)? {
+        item.print(&mut |_, _, line| {
+            output.push(line);
+            true
+        })?;
+    }
+    Ok(if output.text.is_empty() {
+        "Diff binaire, vide ou indisponible".into()
+    } else {
+        output.text
+    })
 }
 
 fn branch_tip(repo: &Repository, name: &str, remote: bool) -> Result<Oid> {
@@ -129,7 +177,7 @@ pub(super) fn browse(
         );
     } else {
         ensure!(
-            query.page == 0 && query.file.is_none(),
+            query.page == 0 && query.file.is_none() && query.position.is_none(),
             "Comparaison absente"
         );
     }
@@ -156,7 +204,8 @@ pub(super) fn browse(
     let mut total = 0;
     let start = query.page.checked_mul(PAGE).context("Page invalide")?;
     let mut files = Vec::new();
-    let mut patch = None;
+    let mut indices = Vec::new();
+    let mut selected = None;
     for (index, delta) in diff.deltas().enumerate() {
         let file = if delta.status() == Delta::Deleted {
             delta.old_file()
@@ -186,8 +235,9 @@ pub(super) fn browse(
         }
         // Keep one page while locating a selected status entry. The raw delta
         // index counts phantom edits that were filtered above.
-        if locate && patch.is_none() && files.len() == PAGE {
+        if locate && selected.is_none() && files.len() == PAGE {
             files.clear();
+            indices.clear();
             query.page += 1;
         }
         total += 1;
@@ -205,27 +255,58 @@ pub(super) fn browse(
             path: path.to_owned(),
             kind: kind.into(),
         });
+        indices.push(index);
         if query.file.as_deref() == Some(path) {
-            // Select by delta index. No pathspec can match sibling files.
-            let mut output = PatchText::default();
-            if let Some(mut item) = git2::Patch::from_diff(&diff, index)? {
-                item.print(&mut |_, _, line| {
-                    output.push(line);
-                    true
-                })?;
-            }
-            patch = Some(if output.text.is_empty() {
-                "Diff binaire, vide ou indisponible".into()
-            } else {
-                output.text
-            });
+            selected = Some(files.len() - 1);
         }
     }
     ensure!(start == 0 || start < total, "Page de comparaison absente");
+    if let Some(position) = query.position.take() {
+        ensure!(query.file.is_none(), "Sélection ambiguë");
+        let file = files
+            .get(position)
+            .context("Position absente de cette page")?;
+        query.file = Some(file.path.clone());
+        selected = Some(position);
+    }
     ensure!(
-        query.file.is_none() || patch.is_some(),
+        query.file.is_none() || selected.is_some(),
         "Fichier absent de cette page de comparaison"
     );
+    let patch = selected
+        .map(|i| patch_text(&diff, indices[i]))
+        .transpose()?;
+    // Grow a contiguous window around the selected file. A large or
+    // unreadable neighbor must never block the requested diff.
+    let mut neighbors = Vec::new();
+    if let Some(i) = selected {
+        let mut bytes = 96 * 1024;
+        let mut lines = 800;
+        let mut left = (0..i).rev();
+        let mut right = i + 1..indices.len();
+        let mut previous = left.next();
+        let mut next = right.next();
+        while previous.is_some() || next.is_some() {
+            let mut add = |slot: &mut Option<usize>| {
+                let j = slot.take()?;
+                let text = patch_text(&diff, indices[j]).ok()?;
+                let count = text.lines().count();
+                if text.len() > bytes || count > lines {
+                    return None;
+                }
+                lines -= count;
+                bytes -= text.len();
+                neighbors.push((j, text));
+                Some(())
+            };
+            if add(&mut next).is_some() {
+                next = right.next();
+            }
+            if add(&mut previous).is_some() {
+                previous = left.next();
+            }
+        }
+    }
     Ok(Comparison {
         query,
         label,
@@ -233,5 +314,6 @@ pub(super) fn browse(
         files,
         total,
         patch,
+        neighbors,
     })
 }

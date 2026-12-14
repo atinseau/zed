@@ -144,11 +144,11 @@ impl Workspace {
         list
     }
 
-    pub(super) fn git_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+    pub(super) fn git_panel(&self, wide: bool, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
         if let Some(report) = &self.git_report
             && let Some(comparison) = &report.comparison
         {
-            return self.comparison_panel(panel,header,comparison,report,cx);
+            return self.comparison_panel(wide,panel,header,comparison,report,cx);
         }
         if let Some(report) = &self.git_report
             && let Some(sync) = &report.sync

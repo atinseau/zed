@@ -356,6 +356,7 @@ impl Workspace {
         self.form.is_none()
             && self.picture.is_none()
             && self.snippet_sheet.is_none()
+            && self.split_review(self.wide_layout(window)).is_none()
             && self.tabs.get(self.active).is_some()
             && (self.wide_layout(window) || !self.compact_panel)
     }
@@ -768,7 +769,7 @@ impl Workspace {
             Panel::Debug => return self.debug_panel(panel, header, cx),
             Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
-            Panel::Git => return self.git_panel(panel, header, cx),
+            Panel::Git => return self.git_panel(wide, panel, header, cx),
             Panel::Agent => return self.agent_panel(panel, header, cx),
             Panel::Extensions => {
                 if self.market.versions.is_some(){return self.version_panel(panel,header,cx);}
@@ -3849,7 +3850,9 @@ impl Render for Workspace {
                             win.dismiss_virtual_keyboard();
                         }));
                     let p = git_tabs::listen(p, cx);
-                    if self.git_changes_visible() {
+                    if self.git_report.as_ref().is_some_and(|r| r.comparison.is_some()) {
+                        comparison_view::listen(p, cx).key_context("DuoGit comparison")
+                    } else if self.git_changes_visible() {
                         git_panel::listen(p, cx).key_context(if self.git_options { "DuoGit" } else { "DuoGit changes" })
                     } else {
                         p.key_context("DuoGit")
@@ -3965,7 +3968,9 @@ impl Render for Workspace {
                     })
             }));
         }
-        if wide || !show_panel {
+        if let Some((page, report)) = self.split_review(wide) {
+            center = center.child(self.review_body(page, report, true, cx));
+        } else if wide || !show_panel {
             center = center.child(self.editor_view(
                 width
                     - if wide && show_panel {

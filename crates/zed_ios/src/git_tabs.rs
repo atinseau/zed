@@ -127,6 +127,7 @@ impl Workspace {
         self.git_error.clear();
         self.git_options = false;
         self.git_tabs = Default::default();
+        self.review.received(None);
         self.git_selection = Default::default();
         self.git_scroll = Default::default();
     }

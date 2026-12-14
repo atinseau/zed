@@ -9,6 +9,8 @@ pub struct Sources {
     pub files: Vec<Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadAttachment>,
     pub history: bool,
 }
 
@@ -321,4 +323,76 @@ mod diagnostic_tests {
         set.issues[0].excerpt.text = "x".repeat(32768);
         assert!(set.attachment(Levels::Both).is_err());
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ThreadAttachment {
+    pub scope: String,
+    pub id: String,
+    pub revision: i64,
+    pub title: String,
+    pub text: String,
+}
+impl ThreadAttachment {
+    pub fn from_summary(source: &crate::thread_store::Transcript, summary: String) -> Result<Self> {
+        ensure!(!summary.trim().is_empty(), "Résumé vide");
+        let text = format!("Thread: {}\n{}\n", source.title, summary.trim());
+        ensure!(
+            text.len() <= crate::agent_review::MAX_BYTES,
+            "Résumé trop long (32 Kio)"
+        );
+        Ok(Self {
+            scope: source.scope.clone(),
+            id: source.id.clone(),
+            revision: source.revision,
+            title: source.title.clone(),
+            text,
+        })
+    }
+}
+impl Sources {
+    pub fn extra_bytes(&self) -> usize {
+        self.threads.iter().map(|t| t.text.len()).sum::<usize>()
+            + self.diagnostics.as_ref().map_or(0, |d| d.text.len())
+    }
+    pub fn check_threads(&self, scope: &str, current: &str) -> Result<()> {
+        for (index, t) in self.threads.iter().enumerate() {
+            ensure!(
+                t.scope == scope,
+                "Destination modifiée · retirez les résumés"
+            );
+            ensure!(
+                t.id != current && self.threads[..index].iter().all(|other| other.id != t.id),
+                "Fil déjà inclus"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mention_scope_deduplication_and_size() -> Result<()> {
+    let source = crate::thread_store::Transcript {
+        id: "one".into(),
+        scope: "here".into(),
+        revision: 1,
+        title: "Contexte".into(),
+        turns: vec![],
+    };
+    let mut sources = Sources::default();
+    assert!(ThreadAttachment::from_summary(&source, " ".into()).is_err());
+    assert!(
+        ThreadAttachment::from_summary(&source, "a".repeat(crate::agent_review::MAX_BYTES))
+            .is_err()
+    );
+    let attachment = ThreadAttachment::from_summary(&source, "Résumé 🦀".into())?;
+    sources.threads.push(attachment.clone());
+    assert_eq!(sources.extra_bytes(), "Thread: Contexte\nRésumé 🦀\n".len());
+    sources.check_threads("here", "two")?;
+    assert!(sources.check_threads("away", "two").is_err());
+    assert!(sources.check_threads("here", "one").is_err());
+    sources.threads.push(attachment);
+    assert!(sources.check_threads("here", "two").is_err());
+    Ok(())
 }

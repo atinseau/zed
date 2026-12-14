@@ -65,6 +65,7 @@ impl Workspace {
         Sources {
             files,
             diagnostics: None,
+            threads: Vec::new(),
             history: true,
         }
     }
@@ -108,16 +109,18 @@ impl Workspace {
         }
         let mut documents = Vec::new();
         let mut targets = Vec::new();
-        let mut size = 0usize;
+        let mut size = sources.extra_bytes();
+        ensure!(
+            size <= MAX_BYTES,
+            "Pièces jointes trop longues (32 Kio au total)"
+        );
+        if !sources.threads.is_empty() {
+            sources.check_threads(&self.agent_scope()?, &owner.thread.record.id)?;
+        }
         if let Some(snapshot) = &sources.diagnostics {
             ensure!(
                 snapshot.stamp == self.diagnostic_context_stamp(cx)?,
                 "Contexte modifié · actualisez les diagnostics"
-            );
-            size = snapshot.text.len();
-            ensure!(
-                size <= MAX_BYTES,
-                "Diagnostics trop longs (32 Kio au total)"
             );
         }
         for source in &sources.files {
@@ -211,6 +214,7 @@ impl Workspace {
             session.picking = !session.picking;
         }
         session.diagnostic_picker = Default::default();
+        session.mentions = None;
         if session.picking {
             window.focus(&self.agent_focus, cx);
             window.dismiss_virtual_keyboard();

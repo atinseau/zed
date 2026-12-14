@@ -51,14 +51,13 @@ impl Workspace {
         if !expanded {
             input = input.flex_none().w_full();
         }
-        let mention = size <= limit
-            && self
-                .input
-                .read(cx)
-                .text(cx)
-                .trim_end()
-                .ends_with("@diagnostics")
-            && self.has_diagnostic_context();
+        let draft = if size <= limit {
+            self.input.read(cx).text(cx)
+        } else {
+            String::new()
+        };
+        let mention = draft.trim_end().ends_with("@diagnostics") && self.has_diagnostic_context();
+        let thread = draft.trim_end().ends_with("@thread");
         let details = if size > limit {
             format!("Trop long · {size} / {limit} octets")
         } else {
@@ -113,11 +112,19 @@ impl Workspace {
                     cx,
                     "pick-context",
                     "paperclip",
-                    if mention { "@Diagnostics" } else { "Contexte" },
+                    if thread {
+                        "@Fil"
+                    } else if mention {
+                        "@Diagnostics"
+                    } else {
+                        "Contexte"
+                    },
                     BLUE,
                     move |w, win, cx| {
                         w.open_context(false, win, cx);
-                        if mention {
+                        if thread {
+                            w.show_mentions(win, cx);
+                        } else if mention {
                             w.load_diagnostic_context(win, cx);
                         }
                     },

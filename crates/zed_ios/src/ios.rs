@@ -64,6 +64,8 @@ use theme::ActiveTheme;
 mod context_picker;
 #[path = "diagnostic_context.rs"]
 mod diagnostic_context;
+#[path = "thread_mention.rs"]
+mod thread_mention;
 #[path = "composer.rs"]
 mod composer;
 #[path = "blame.rs"]

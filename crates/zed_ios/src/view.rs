@@ -4992,7 +4992,16 @@ impl Render for Workspace {
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
                     if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
                         cx.stop_propagation();
-                        workspace.open_context(false, window, cx);
+                        if let Some(picker)=workspace.mentions(){
+                            use thread_mention::{Action,Page};
+                            let action=match (&picker.page,event.keystroke.key.as_str()){
+                                (Page::List(_),"enter")=>Action::Search,
+                                (Page::List(_),"escape")=>Action::Close,
+                                (_,"escape")=>Action::Return,
+                                _=>return,
+                            };
+                            workspace.mention_action(action,window,cx);
+                        }else{workspace.open_context(false, window, cx);}
                         return;
                     }
                     if matches!(workspace.form, Some(Form::Trash(..) | Form::TrashList(_))) {

@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent_context::{Levels, Sources};
 use diagnostic_context::Picker;
+use theme::ActiveTheme;
+use thread_mention::{Action as MentionAction, Page as MentionPage};
 
 impl Sources {
     pub(super) fn summary(&self) -> String {
@@ -21,6 +23,13 @@ impl Sources {
         };
         if let Some(snapshot) = &self.diagnostics {
             label = format!("{} · {label}", snapshot.label());
+        }
+        if !self.threads.is_empty() {
+            label = format!(
+                "{} fil{} · {label}",
+                self.threads.len(),
+                if self.threads.len() > 1 { "s" } else { "" }
+            );
         }
         label.push_str(if self.history {
             " · Historique inclus"
@@ -62,7 +71,10 @@ impl Workspace {
                 },
             ))
             .child(div().flex_1());
-        if !session.edit && !sources.files.is_empty() {
+        if !session.edit
+            && (!sources.files.is_empty()
+                || sources.threads.len() + usize::from(sources.diagnostics.is_some()) > 1)
+        {
             header = header.child(button(
                 cx,
                 "clear-files",
@@ -72,6 +84,7 @@ impl Workspace {
                 |w, _, cx| {
                     if let Some(s) = w.composer.as_mut() {
                         s.sources.files.clear();
+                        s.sources.threads.clear();
                         s.sources.diagnostics = None;
                         cx.notify()
                     }
@@ -89,31 +102,73 @@ impl Workspace {
             .overflow_y_scroll()
             .px_3()
             .bg(rgb(PANEL));
+        if let Some(picker) = &session.mentions {
+            let step = match picker.page {
+                MentionPage::List(_) => 0,
+                MentionPage::Source(_) => 1,
+                MentionPage::Preview(_) => 2,
+                _ => 3,
+            };
+            return div()
+                .id(("thread-mention", step as usize))
+                .track_focus(&self.agent_focus)
+                .key_context("DuoAgent")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_3()
+                .bg(rgb(PANEL))
+                .child(self.mention_page(picker, cx));
+        }
         if !matches!(session.diagnostic_picker, Picker::Idle) {
             return list.child(self.diagnostic_choices(&session.diagnostic_picker, cx));
         }
         list = list.child(header);
-        if self.has_diagnostic_context() || sources.diagnostics.is_some() {
-            let mut line = row();
-            if self.has_diagnostic_context() {
-                line = line.child(control(cx, "@Diagnostics", BLUE, |w, win, cx| {
-                    w.load_diagnostic_context(win, cx)
-                }));
-            }
-            if let Some(snapshot) = &sources.diagnostics {
-                line = line.child(label(snapshot.label())).child(control(
-                    cx,
-                    "Retirer",
-                    TEXT,
-                    |w, _, cx| {
-                        if let Some(s) = w.composer.as_mut() {
-                            s.sources.diagnostics = None;
-                            cx.notify()
-                        }
-                    },
-                ));
-            }
-            list = list.child(line);
+        let mut actions = row().child(control(cx, "@Fil", BLUE, |w, win, cx| {
+            w.show_mentions(win, cx)
+        }));
+        if self.has_diagnostic_context() {
+            actions = actions.child(control(cx, "@Diagnostics", BLUE, |w, win, cx| {
+                w.load_diagnostic_context(win, cx)
+            }));
+        }
+        list = list.child(actions);
+        if let Some(snapshot) = &sources.diagnostics {
+            list = list.child(row().child(label(snapshot.label())).child(control(
+                cx,
+                "Retirer",
+                TEXT,
+                |w, _, cx| {
+                    if let Some(session) = w.composer.as_mut() {
+                        session.sources.diagnostics = None;
+                        cx.notify()
+                    }
+                },
+            )));
+        }
+        for (index, thread) in sources.threads.iter().enumerate() {
+            let remove = div().flex_none().child(button(
+                cx,
+                ("thread-remove", index),
+                "close",
+                "Retirer",
+                TEXT,
+                move |w, _, cx| {
+                    if let Some(session) = w.composer.as_mut()
+                        && index < session.sources.threads.len()
+                    {
+                        session.sources.threads.remove(index);
+                        cx.notify()
+                    }
+                },
+            ));
+            #[cfg(target_env = "sim")]
+            let remove = workspace_smoke::agent_diagnostics_smoke::locate("remove-mention", remove);
+            list = list.child(
+                row()
+                    .child(label(format!("Fil · {}", thread.title)))
+                    .child(remove),
+            );
         }
         list = list.child(caption(
             if session.edit {
@@ -226,8 +281,7 @@ impl Workspace {
             Ok((docs, _)) => caption(
                 format!(
                     "{} octets sur 32 Kio · {}",
-                    docs.iter().map(|d| d.text.len()).sum::<usize>()
-                        + sources.diagnostics.as_ref().map_or(0, |d| d.text.len()),
+                    docs.iter().map(|d| d.text.len()).sum::<usize>() + sources.extra_bytes(),
                     self.settings.model()
                 ),
                 MUTED,
@@ -239,6 +293,9 @@ impl Workspace {
             .child(caption(self.settings.endpoint().to_owned(), MUTED));
         if let Some(snapshot) = &sources.diagnostics {
             list = list.child(caption(snapshot.text.clone(), TEXT));
+        }
+        for thread in &sources.threads {
+            list = list.child(caption(thread.text.clone(), TEXT));
         }
         list
     }
@@ -367,6 +424,156 @@ impl Workspace {
                 }
                 body
             }
+        }
+    }
+}
+
+impl Workspace {
+    fn mention_page(&self, picker: &thread_mention::Picker, cx: &Cx) -> gpui::Div {
+        let listing = matches!(picker.page, MentionPage::List(_));
+        let mut bar = row()
+            .child(control(
+                cx,
+                if matches!(picker.page, MentionPage::Summarizing { .. }) {
+                    "Arrêter"
+                } else {
+                    "Retour"
+                },
+                TEXT,
+                move |w, win, cx| {
+                    w.mention_action(
+                        if listing {
+                            MentionAction::Close
+                        } else {
+                            MentionAction::Return
+                        },
+                        win,
+                        cx,
+                    )
+                },
+            ))
+            .child(div().flex_1());
+        bar = match &picker.page {
+            MentionPage::List(_) => bar.child(control(
+                cx,
+                if picker.filter.archived {
+                    "Fils actifs"
+                } else {
+                    "Archives"
+                },
+                BLUE,
+                |w, win, cx| w.mention_action(MentionAction::Archive, win, cx),
+            )),
+            MentionPage::Source(_) => bar.child(control(cx, "Résumer", BLUE, |w, win, cx| {
+                w.mention_action(MentionAction::Generate, win, cx)
+            })),
+            MentionPage::Preview(_) => bar.child(control(cx, "Joindre", BLUE, |w, win, cx| {
+                w.mention_action(MentionAction::Attach, win, cx)
+            })),
+            _ => bar,
+        };
+        let mut body = div().child(bar);
+        if let Some(error) = &picker.error {
+            body = body.child(caption(error.clone(), 0xff9990));
+        }
+        match &picker.page {
+            MentionPage::Loading => body.child(caption("Lecture du fil…", MUTED)),
+            MentionPage::Failed => body,
+            MentionPage::Summarizing { .. } => body.child(caption("Génération du résumé…", MUTED)),
+            MentionPage::List(rows) => {
+                body = body
+                    .child(
+                        row()
+                            .child(form_field(cx.theme()).child(picker.field.clone()))
+                            .child(control(cx, "Chercher", BLUE, |w, win, cx| {
+                                w.mention_action(MentionAction::Search, win, cx)
+                            })),
+                    )
+                    .child(
+                        caption(
+                            if picker.filter.archived {
+                                "Archives du projet"
+                            } else {
+                                "Fils récents du projet"
+                            },
+                            MUTED,
+                        )
+                        .pt_2(),
+                    );
+                let current = self.tabs.get(self.active).map(|t| &t.thread.record.id);
+                let mut count = 0;
+                for (index, entry) in rows.iter().take(crate::thread_store::PAGE).enumerate() {
+                    if Some(&entry.id) == current
+                        || self
+                            .composer
+                            .as_ref()
+                            .is_some_and(|s| s.sources.threads.iter().any(|t| t.id == entry.id))
+                    {
+                        continue;
+                    }
+                    let id = entry.id.clone();
+                    let line = div().child(
+                        div()
+                            .id(("mention-choice", index))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .py_2()
+                            .child(row().child(label(entry.title.clone()).text_color(rgb(BLUE))))
+                            .child(
+                                row().child(
+                                    label(format!("{} · {} échange(s)", entry.path, entry.count))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(MUTED)),
+                                ),
+                            )
+                            .on_click(cx.listener(move |w, _, win, cx| {
+                                w.mention_action(MentionAction::Open(id.clone()), win, cx)
+                            })),
+                    );
+                    #[cfg(target_env = "sim")]
+                    let line = if count == 0 {
+                        workspace_smoke::agent_diagnostics_smoke::locate("first-mention", line)
+                    } else {
+                        line
+                    };
+                    body = body.child(line);
+                    count += 1;
+                }
+                if count == 0 {
+                    body = body.child(caption("Aucun fil disponible sur cette page.", MUTED));
+                }
+                let mut pages = row();
+                if picker.filter.page > 0 {
+                    pages = pages.child(control(cx, "Précédent", BLUE, |w, win, cx| {
+                        w.mention_action(MentionAction::Previous, win, cx)
+                    }))
+                }
+                if rows.len() > crate::thread_store::PAGE {
+                    pages = pages.child(control(cx, "Suivant", BLUE, |w, win, cx| {
+                        w.mention_action(MentionAction::Next, win, cx)
+                    }))
+                }
+                body.child(pages)
+            }
+            MentionPage::Source(source) => {
+                body=body.child(caption(source.title.clone(),TEXT))
+                    .child(caption("« Résumer » envoie les échanges ci-dessous au modèle. Vous pourrez relire le résumé avant de le joindre.",MUTED))
+                    .child(caption(format!("{} · {}",self.settings.model(),self.settings.endpoint()),BLUE));
+                for (prompt, answer) in &source.turns {
+                    body = body
+                        .child(caption("Vous", BLUE))
+                        .child(caption(prompt.clone(), TEXT))
+                        .child(caption("Agent", BLUE))
+                        .child(caption(answer.clone(), TEXT));
+                }
+                body
+            }
+            MentionPage::Preview(summary) => body
+                .child(caption(
+                    format!("Résumé · {} octets · lecture seule", summary.text.len()),
+                    BLUE,
+                ))
+                .child(caption(summary.text.clone(), TEXT)),
         }
     }
 }

@@ -18,7 +18,7 @@ pub(in crate::ios) fn locate(title: &'static str, button: gpui::Div) -> gpui::Di
         }
     })
 }
-async fn tap(view: &View, title: &'static str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn tap(view: &View, title: &'static str, cx: &mut Cx) -> Result<()> {
     pause(cx, 220).await;
     TARGET.set(Some(
         POINTS.with_borrow_mut(|m| m.remove(title)).context(title)?,

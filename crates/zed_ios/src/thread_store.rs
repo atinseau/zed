@@ -262,6 +262,15 @@ pub struct Summary {
     pub review: bool,
 }
 
+// The mention picker must never load saved tool results or pending patches.
+pub struct Transcript {
+    pub id: String,
+    pub scope: String,
+    pub revision: i64,
+    pub title: String,
+    pub turns: Vec<(String, String)>,
+}
+
 pub struct Store {
     db: Connection,
     scope: String,
@@ -352,6 +361,44 @@ impl Store {
             })
             .collect())
     }
+    pub fn transcript(&self, id: &str) -> Result<Transcript> {
+        let (revision,title,data)=self.db.select_row_bound::<_,(i64,String,String)>(
+            "SELECT revision,title,turns FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=262144"
+        )?((self.scope.as_str(),id))?.context("Fil introuvable ou trop long pour un résumé (256 Kio)")?;
+        let turns: Vec<(String, String)> = serde_json::from_str(&data).context("Fil illisible")?;
+        ensure!(
+            Uuid::parse_str(id).is_ok()
+                && revision > 0
+                && !title.trim().is_empty()
+                && title.len() <= 360
+                && !title.contains(char::is_control)
+                && (1..=MAX_TURNS).contains(&turns.len())
+                && turns.iter().all(
+                    |(p, a)| p.len() <= MAX_PROMPT && a.len() <= crate::agent_review::MAX_BYTES
+                ),
+            "Échanges invalides"
+        );
+        Ok(Transcript {
+            id: id.into(),
+            scope: self.scope.clone(),
+            revision,
+            title,
+            turns,
+        })
+    }
+
+    pub fn check_revision(&self, id: &str, revision: i64) -> Result<()> {
+        let current =
+            self.db.select_row_bound::<_, i64>(
+                "SELECT revision FROM threads WHERE scope=? AND id=?",
+            )?((self.scope.as_str(), id))?;
+        ensure!(
+            current == Some(revision),
+            "Fil modifié ou supprimé · retirez son résumé et recommencez"
+        );
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Result<Record> {
         let (revision,title,path,archived,data,profile,review,saved)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String,String)>(
             "SELECT revision,title,path,archived,turns,profile,review,saved_tools FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576 AND length(CAST(saved_tools AS BLOB))<=33554432")?(
@@ -515,6 +562,44 @@ mod tests {
         assert_eq!(db.get(&r.id)?.turns.len(), 7);
         Ok(())
     }
+    #[test]
+    fn mentions_check_scope_updates_and_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.sqlite");
+        let db = Store::open(&path, scope("project", "url", "model"))?;
+        let mut record = Record::default();
+        for n in 0..6 {
+            record.push(
+                "example.py",
+                format!("Demande {n}"),
+                format!("Réponse {n} 🦀"),
+            );
+        }
+        record.review = "private patch".into();
+        db.save(&record)?;
+        let text = db.transcript(&record.id)?;
+        assert_eq!(text.turns, record.turns);
+        db.check_revision(&text.id, text.revision)?;
+        for other in [
+            scope("other", "url", "model"),
+            scope("project", "other", "model"),
+            scope("project", "url", "other"),
+        ] {
+            let other = Store::open(&path, other)?;
+            assert!(other.transcript(&text.id).is_err());
+            assert!(other.check_revision(&text.id, text.revision).is_err());
+        }
+        let mut changed = db.get(&text.id)?;
+        changed.archived = true;
+        db.save(&changed)?;
+        assert!(db.check_revision(&text.id, text.revision).is_err());
+        let next = db.transcript(&text.id)?;
+        db.remove(&db.get(&next.id)?)?;
+        assert!(db.check_revision(&next.id, next.revision).is_err());
+        assert!(db.transcript(&next.id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn saved_tools_scoped_ordered_and_separate_from_context() -> Result<()> {
         let dir = tempfile::tempdir()?;

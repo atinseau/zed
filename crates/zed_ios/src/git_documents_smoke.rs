@@ -182,12 +182,15 @@ type Point = std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>;
 thread_local! {
     static MORE: Point = const {std::cell::Cell::new(None)};
     static BATCH: Point = const {std::cell::Cell::new(None)};
+    static STATUS: Point = const {std::cell::Cell::new(None)};
+    static TREE: Point = const {std::cell::Cell::new(None)};
+    static NAME: Point = const {std::cell::Cell::new(None)};
     static INIT: Point = const {std::cell::Cell::new(None)};
 }
 
 pub(in crate::ios) fn active() -> bool {
     std::env::var("ZED_IOS_RECOVERY_STAGE")
-        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-"))
+        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-") || layout_test())
 }
 
 pub(in crate::ios) fn init_control(control: gpui::Div) -> gpui::Div {
@@ -291,6 +294,9 @@ pub(super) async fn project(
         return Ok(());
     }
 
+    if layout_test() {
+        return listing(view, mode, id, cx).await;
+    }
     status(view, cx).await?;
     if init {
         ensure!(view.read_with(cx, |w, _| {
@@ -408,5 +414,168 @@ pub(super) async fn project(
         Ok(())
     })??;
     capture("gp", mode, id, "editor", cx).await?;
+    Ok(())
+}
+
+fn layout_test() -> bool {
+    std::env::var("ZED_IOS_RECOVERY_STAGE").is_ok_and(|s| s.starts_with("tree-gl-"))
+}
+
+pub(in crate::ios) fn layout_control(cell: gpui::Div, id: &str) -> gpui::Div {
+    if !layout_test() {
+        return cell;
+    }
+    let target = match id {
+        "by-status" => &STATUS,
+        "tree" => &TREE,
+        "by-name" => &NAME,
+        _ => return cell,
+    };
+    cell.on_children_prepainted(move |bounds, _, _| target.set(bounds.first().map(|b| b.center())))
+}
+
+async fn preference(view: &View, action: impl gpui::Action, cx: &mut Cx) -> Result<()> {
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        ensure!(
+            w.git_focus.is_focused(win) && win.is_action_available_in(&action, &w.git_focus, cx),
+            "Missing Git action"
+        );
+        win.dispatch_action(Box::new(action), cx);
+        Ok(())
+    })??;
+    semantic_smoke::pause(cx, 110).await;
+    Ok(())
+}
+
+async fn listing(view: &View, mode: &str, id: uuid::Uuid, cx: &mut Cx) -> Result<()> {
+    use super::{semantic_smoke::pause, task_smoke::capture};
+    use crate::git_listing::{Group, Preferences, Row, Section, Sort};
+    use view::git_panel::*;
+    view.update_in(cx, |w, win, cx| {
+        w.choose("settings.rs".into(), false, win, cx)
+    })?;
+    wait_for_storage(view, cx).await?;
+    view.update_in(cx, |w, win, cx| w.toggle(Panel::Git, win, cx))?;
+    wait_for_storage(view, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w
+            .git_report
+            .as_ref()
+            .is_some_and(|r| r.files.len() == 5)
+            && w.settings.git_panel == Preferences::default())?,
+        "Unexpected status"
+    );
+    touch(view, &MORE, cx).await?;
+    capture("gl", mode, id, "options", cx).await?;
+    touch(view, &STATUS, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            !w.git_options && w.settings.git_panel.group_by == Group::Status,
+            "Status touch failed · {}",
+            w.notice
+        );
+        let rows = w.settings.git_panel.rows(
+            &w.git_report.as_ref().context("status")?.files,
+            &w.git_selection,
+        );
+        ensure!(
+            matches!(
+                rows.as_slice(),
+                [
+                    Row::Heading(Section::Tracked, 3),
+                    _,
+                    Row::File { partial: true, .. },
+                    _,
+                    Row::Heading(Section::New, 1),
+                    _
+                ]
+            ),
+            "Status {rows:?}"
+        );
+        Ok(())
+    })??;
+    capture("gl", mode, id, "status", cx).await?;
+    preference(view, SetGroupByNone, cx).await?;
+    touch(view, &MORE, cx).await?;
+    touch(view, &NAME, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let prefs = w.settings.git_panel;
+        ensure!(
+            prefs.group_by == Group::None && prefs.sort_by == Sort::Name,
+            "Name touch failed {prefs:?}"
+        );
+        let rows = prefs.rows(
+            &w.git_report.as_ref().context("status")?.files,
+            &w.git_selection,
+        );
+        let paths = rows
+            .iter()
+            .filter_map(|row| row.key().map(|key| key.path.as_str()))
+            .collect::<Vec<_>>();
+        ensure!(
+            paths == ["src/a.rs", "docs/note.md", "settings.rs", "app/z.rs"],
+            "Name order {paths:?}"
+        );
+        Ok(())
+    })??;
+    capture("gl", mode, id, "names", cx).await?;
+    preference(view, SetSortByPath, cx).await?;
+    preference(view, SetGroupByStaging, cx).await?;
+    ensure!(view.read_with(cx, |w, _| w.settings.git_panel == Preferences::default())?);
+    touch(view, &MORE, cx).await?;
+    touch(view, &TREE, cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.settings.git_panel.tree_view)?,
+        "Tree touch failed"
+    );
+    preference(view, SetGroupByNone, cx).await?;
+    for (stroke, path, folded) in [
+        ("cmd-down", "settings.rs", false),
+        ("up", "src/a.rs", false),
+        ("left", "src", true),
+        ("right", "src", false),
+        ("cmd-up", "app", false),
+        ("down", "app/z.rs", false),
+    ] {
+        dispatch_key(view, stroke, cx).await?;
+        pause(cx, 110).await;
+        view.read_with(cx, |w, _| -> Result<()> {
+            let selection = &w.git_selection;
+            let key = selection
+                .current
+                .as_ref()
+                .with_context(|| format!("No cursor {stroke}"))?;
+            ensure!(
+                key.path == path && selection.collapsed.contains(key) == folded,
+                "{stroke} · {key:?}"
+            );
+            Ok(())
+        })??;
+    }
+    capture("gl", mode, id, "tree", cx).await?;
+    dispatch_key(view, "enter", cx).await?;
+    pause(cx, 120).await;
+    wait_for_storage(view, cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        let r = w.git_report.as_ref().context("missing Git")?;
+        ensure!(
+            r.diff_target
+                .as_ref()
+                .is_some_and(|(path, staged)| path == "app/z.rs" && !*staged),
+            "Enter {:?} · {}",
+            r.diff_target,
+            w.notice
+        );
+        let saved: Settings = serde_json::from_slice(&std::fs::read(storage::settings_path())?)?;
+        ensure!(
+            saved.git_panel == w.settings.git_panel
+                && saved.git_panel.tree_view
+                && saved.git_panel.group_by == Group::None
+        );
+        Ok(())
+    })??;
+    eprintln!(
+        "ZED_GIT_LIST_UI_OK {mode} · touch · staging status none · name path · tree · partial · cmd-up cmd-down up down left right · Enter diff · persisted"
+    );
     Ok(())
 }

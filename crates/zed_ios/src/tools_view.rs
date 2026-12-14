@@ -3,6 +3,7 @@ mod agent_profiles_view;
 #[path = "threads_view.rs"]
 mod threads_view;
 use super::*;
+use crate::git_listing::{Group, Row, Section, basename};
 #[path = "branch_view.rs"]
 pub(super) mod branch_view;
 #[path = "comparison_view.rs"]
@@ -44,6 +45,44 @@ fn changes(diff: &str) -> gpui::Div {
         );
     }
     body
+}
+
+fn indent(path: &str) -> gpui::Pixels {
+    px(8. + path.matches('/').count().min(7) as f32 * 12.)
+}
+
+fn index_all(staged:bool, busy:bool, cx:&Cx) -> gpui::Div {
+    let control = div().child(
+        button(
+            cx,
+            if staged { "unstage-all" } else { "stage-all" },
+            if staged {
+                "square_minus"
+            } else {
+                "square_plus"
+            },
+            if staged {
+                "Tout retirer"
+            } else {
+                "Tout indexer"
+            },
+            if busy { MUTED } else { BLUE },
+            move |workspace, _, cx| {
+                workspace.run_git(
+                    if staged {
+                        GitCommand::UnstageAll
+                    } else {
+                        GitCommand::StageAll
+                    },
+                    cx,
+                );
+            },
+        )
+        .h(px(44.)),
+    );
+    #[cfg(target_env = "sim")]
+    let control = workspace_smoke::locate_index(control, staged);
+    control
 }
 
 impl Workspace {
@@ -89,6 +128,9 @@ impl Workspace {
                 control
             };
             list = list.child(control);
+            if command == "git::OpenModifiedFiles" {
+                list = list.child(git_panel::layout_options(self.settings.git_panel));
+            }
         }
         list
     }
@@ -154,8 +196,9 @@ impl Workspace {
             TEXT,
             |this, _, cx| this.run_git(GitCommand::Status, cx),
         ));
-        let mut list = div()
+        let list = div()
             .id("git-files")
+            .track_scroll(&self.git_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -309,7 +352,8 @@ impl Workspace {
             }
             return panel.child(body);
         }
-        list = list.child(
+        let mut summary = div();
+        summary = summary.child(
             row()
                 .pl_3()
                 .gap_1()
@@ -330,7 +374,7 @@ impl Workspace {
                 }),
         );
         if !report.history.is_empty() {
-            list = list.child(
+            summary = summary.child(
                 row()
                     .pl_1()
                     .gap_1()
@@ -361,17 +405,17 @@ impl Workspace {
             );
         }
         if self.tabs.iter().any(|tab| tab.dirty) {
-            list = list.child(note("Git affiche les versions enregistrées.", ORANGE));
+            summary = summary.child(note("Git affiche les versions enregistrées.", ORANGE));
         }
         let unresolved = report.files.iter().filter(|f| f.kind == "!").count();
         let merging = report.merge_head.is_some();
         if unresolved > 0 {
-            list = list.child(note(
+            summary = summary.child(note(
                 format!("Conflits · {unresolved} · touchez un fichier pour le résoudre"),
                 ORANGE,
             ));
         } else if let Some(head) = &report.merge_head {
-            list = list.child(note(
+            summary = summary.child(note(
                 format!(
                     "Fusion prête · {} + {}",
                     report.branch,
@@ -381,166 +425,170 @@ impl Workspace {
             ));
         }
         if report.files.is_empty() && !merging {
-            list = list.child(note("Aucune modification", GREEN));
+            summary = summary.child(note("Aucune modification", GREEN));
         }
-        for staged in [true, false] {
-            let count = report
-                .files
-                .iter()
-                .filter(|file| file.staged == staged)
-                .count();
-            if count == 0 {
-                continue;
+        let prefs = self.settings.git_panel;
+        if prefs.group_by != Group::Staging && unresolved == 0 && !merging {
+            let mut bulk = row().pl_1();
+            for staged in [true, false] {
+                if report.files.iter().filter(|file| file.staged == staged).count() > 1 {
+                    bulk = bulk.child(index_all(staged, self.busy, cx));
+                }
             }
-            let name = if staged { "Index" } else { "Modifications" };
-            if count == 1 || unresolved > 0 || merging {
-                list = list.child(note(format!("{name} · {count}"), MUTED));
-            } else {
-                let control = div().child(
-                    button(
-                        cx,
-                        if staged { "unstage-all" } else { "stage-all" },
-                        if staged {
-                            "square_minus"
-                        } else {
-                            "square_plus"
-                        },
-                        if staged {
-                            "Tout retirer"
-                        } else {
-                            "Tout indexer"
-                        },
-                        if self.busy { MUTED } else { BLUE },
-                        move |workspace, _, cx| {
-                            workspace.run_git(
-                                if staged {
-                                    GitCommand::UnstageAll
-                                } else {
-                                    GitCommand::StageAll
-                                },
-                                cx,
-                            );
-                        },
-                    )
-                    .h(px(44.)),
-                );
-                #[cfg(target_env = "sim")]
-                let control = workspace_smoke::locate_index(control, staged);
-                list = list.child(
-                    row()
-                        .pl_3()
-                        .gap_1()
-                        .child(
-                            label(format!("{name} · {count}"))
-                                .text_size(px(12.))
-                                .text_color(rgb(MUTED)),
-                        )
-                        .child(control),
-                );
-            }
-            for (index, file) in report
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, file)| file.staged == staged)
-            {
-                let path = file.path.clone();
-                if file.kind == "!" {
-                    let ready = self.tabs.iter().any(|t| {
-                        t.path == path
-                            && !t.dirty
-                            && !t.editor.read(cx).read_only(cx)
-                            && !source_control::merge::has_markers(&t.base)
-                    });
-                    let open = path.clone();
-                    let line = row();
-                    #[cfg(target_env = "sim")]
-                    let line = workspace_smoke::merge_smoke::locate(line);
-                    list = list.child(
-                        line.px_1()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .id(("open-conflict", index))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h(px(44.))
-                                    .gap_2()
-                                    .px_2()
-                                    .child(div().text_color(rgb(ORANGE)).child("!"))
-                                    .child(label(file.path.clone()))
-                                    .on_click(cx.listener(move |w, _, window, cx| {
-                                        w.open_conflict(open.clone(), window, cx)
-                                    })),
-                            )
-                            .child(button(
-                                cx,
-                                ("resolve", index),
-                                "",
-                                if ready { "Marquer résolu" } else { "Ouvrir" },
-                                BLUE,
-                                move |w, window, cx| {
-                                    if ready {
-                                        w.stage_resolution(&path, cx)
-                                    } else {
-                                        w.open_conflict(path.clone(), window, cx)
-                                    }
-                                },
-                            )),
-                    );
+            summary = summary.child(bulk);
+        }
+        let mut list = list.child(summary);
+        for (position, entry) in prefs.rows(&report.files, &self.git_selection).into_iter().enumerate() {
+            let selected = entry.key().is_some_and(|key| self.git_selection.current.as_ref() == Some(key));
+            let (key, index, partial) = match entry {
+                Row::Heading(section, count) => {
+                    let name = match section {
+                        Section::Index => "Index",
+                        Section::Working => "Modifications",
+                        Section::Tracked => "Suivis",
+                        Section::New => "Nouveaux",
+                        Section::Conflicts => "Conflits",
+                        Section::All => continue,
+                    };
+                    let title = format!("{name} · {count}");
+                    if count > 1 && unresolved == 0 && !merging && matches!(section, Section::Index | Section::Working) {
+                        list = list.child(row().pl_3().gap_1()
+                            .child(label(title).text_size(px(12.)).text_color(rgb(MUTED)))
+                            .child(index_all(section == Section::Index, self.busy, cx)));
+                    } else {
+                        list = list.child(note(title, MUTED));
+                    }
                     continue;
                 }
-                let action = if staged {
-                    GitCommand::Unstage(path.clone())
-                } else {
-                    GitCommand::Stage(path.clone())
-                };
-                let tint = match file.kind.as_str() {
-                    "A" => GREEN,
-                    "D" | "!" => 0xffb3ae,
-                    _ => ORANGE,
-                };
+                Row::Directory(key) => {
+                    let closed = self.git_selection.collapsed.contains(&key);
+                    list = list.child(row().id(("git-directory", position))
+                        .min_h(px(44.)).gap_1().pl(indent(&key.path))
+                        .when(selected, |r| r.bg(rgb(SELECT)))
+                        .child(icon(if closed { "chevron_right" } else { "chevron_down" }, MUTED))
+                        .child(icon(if closed { "folder" } else { "folder_open" }, BLUE))
+                        .child(label(basename(&key.path).to_owned()))
+                        .on_click(cx.listener(move |w,_,window,cx| {
+                            if !w.busy {
+                                w.git_selection.toggle(key.clone());
+                                window.focus(&w.git_focus,cx);
+                                cx.notify();
+                            }
+                        })));
+                    continue;
+                }
+                Row::File { key, index, partial } => (key,index,partial),
+            };
+            let Some(file) = report.files.get(index) else { continue };
+            let staged = file.staged;
+            let name = if prefs.tree_view { basename(&key.path) } else { &key.path }.to_owned();
+            let padding = if prefs.tree_view { indent(&key.path) } else { px(4.) };
+            let path = file.path.clone();
+            if file.kind == "!" {
+                let ready = self.tabs.iter().any(|t| {
+                    t.path == path
+                        && !t.dirty
+                        && !t.editor.read(cx).read_only(cx)
+                        && !source_control::merge::has_markers(&t.base)
+                });
+                let open = path.clone();
+                let line = row();
+                #[cfg(target_env = "sim")]
+                let line = workspace_smoke::merge_smoke::locate(line);
                 list = list.child(
-                    row()
-                        .px_1()
+                    line.pl(padding).pr_1().when(selected, |r| r.bg(rgb(SELECT)))
+                        .gap_1()
                         .child(
                             row()
-                                .id(("git-patch", index))
+                                .id(("open-conflict", index))
                                 .flex_1()
                                 .min_w_0()
-                                .min_h(px(42.))
-                                .px_2()
+                                .min_h(px(44.))
                                 .gap_2()
-                                .rounded_md()
-                                .active(|style| style.bg(rgb(SELECT)))
-                                .child(div().text_color(rgb(tint)).child(file.kind.clone()))
-                                .child(label(file.path.clone()))
-                                .on_click(cx.listener(move |workspace, _, _, cx| {
-                                    workspace.run_git(
-                                        GitCommand::Diff {
-                                            path: path.clone(),
-                                            staged,
-                                        },
-                                        cx,
-                                    )
+                                .px_2()
+                                .child(div().text_color(rgb(ORANGE)).child("!"))
+                                .child(label(name))
+                                .on_click(cx.listener(move |w, _, window, cx| {
+                                    w.open_conflict(open.clone(), window, cx)
                                 })),
                         )
-                        .when(unresolved == 0 && !merging, |r| {
-                            r.child(button(
-                                cx,
-                                ("git-index", index),
-                                if staged {
-                                    "square_minus"
+                        .child(button(
+                            cx,
+                            ("resolve", index),
+                            "",
+                            if ready { "Marquer résolu" } else { "Ouvrir" },
+                            BLUE,
+                            move |w, window, cx| {
+                                if ready {
+                                    w.stage_resolution(&path, cx)
                                 } else {
-                                    "square_plus"
-                                },
-                                "",
-                                BLUE,
-                                move |workspace, _, cx| workspace.run_git(action.clone(), cx),
-                            ))
-                        }),
+                                    w.open_conflict(path.clone(), window, cx)
+                                }
+                            },
+                        )),
                 );
+                continue;
             }
+            let action = if staged {
+                GitCommand::Unstage(path.clone())
+            } else {
+                GitCommand::Stage(path.clone())
+            };
+            let remove = GitCommand::Unstage(path.clone());
+            let tint = match file.kind.as_str() {
+                "A" => GREEN,
+                "D" | "!" => 0xffb3ae,
+                _ => ORANGE,
+            };
+            list = list.child(
+                row()
+                    .pl(padding).pr_1().when(selected, |r| r.bg(rgb(SELECT)))
+                    .child(
+                        row()
+                            .id(("git-patch", index))
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(44.))
+                            .px_2()
+                            .gap_2()
+                            .rounded_md()
+                            .active(|style| style.bg(rgb(SELECT)))
+                            .child(div().text_color(rgb(tint)).child(if partial {
+                                format!("± {}", file.kind)
+                            } else if prefs.group_by != Group::Staging && staged {
+                                format!("✓ {}", file.kind)
+                            } else { file.kind.clone() }))
+                            .child(label(name))
+                            .on_click(cx.listener(move |workspace, _, _, cx| {
+                                workspace.git_selection.current = Some(key.clone());
+                                workspace.run_git(
+                                    GitCommand::Diff {
+                                        path: path.clone(),
+                                        staged,
+                                    },
+                                    cx,
+                                )
+                            })),
+                    )
+                    .when(partial && unresolved == 0 && !merging, |r| {
+                        r.child(button(cx, ("git-unstage", index), "square_minus", "", BLUE,
+                            move |workspace, _, cx| workspace.run_git(remove.clone(),cx)).size(px(44.)))
+                    })
+                    .when(unresolved == 0 && !merging, |r| {
+                        r.child(button(
+                            cx,
+                            ("git-index", index),
+                            if staged {
+                                "square_minus"
+                            } else {
+                                "square_plus"
+                            },
+                            "",
+                            BLUE,
+                            move |workspace, _, cx| workspace.run_git(action.clone(), cx),
+                        ).size(px(44.)))
+                    }),
+            );
         }
         if unresolved == 0 && (merging || report.files.iter().any(|file| file.staged)) {
             panel = panel.child(

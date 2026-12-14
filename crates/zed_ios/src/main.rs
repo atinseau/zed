@@ -10,6 +10,8 @@ mod agent_stream;
 mod agent_tools;
 #[cfg(any(target_os = "ios", test))]
 mod buffer_find;
+#[cfg(any(target_os = "ios", test))]
+mod git_listing;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]

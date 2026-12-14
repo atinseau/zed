@@ -438,6 +438,8 @@ struct Workspace {
     git_report: Option<source_control::Report>,
     git_error: String,
     git_options: bool,
+    git_selection: crate::git_listing::Selection,
+    git_scroll: gpui::ScrollHandle,
     language_items: Vec<language_tools::Item>,
     language_generation: u64,
     menu_open: bool,
@@ -532,6 +534,8 @@ impl Workspace {
             git_report: None,
             git_error: String::new(),
             git_options: false,
+            git_selection: Default::default(),
+            git_scroll: Default::default(),
             profiles: Profiles::default(),
             recents: Default::default(),
             market: market::Market::default(),
@@ -2551,6 +2555,8 @@ impl Workspace {
                 self.compact_panel
             } || self.tabs.is_empty())
         {
+            window.focus(&self.git_focus, cx);
+            window.dismiss_virtual_keyboard();
             self.run_git(GitCommand::Status, cx);
         }
         if panel == Panel::Servers
@@ -2689,6 +2695,8 @@ impl Workspace {
         self.repl = repl::State::default();
         self.debug = debug::State::default();
         self.jobs = tasks::Jobs::default();
+        self.git_selection = Default::default();
+        self.git_scroll = Default::default();
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
@@ -3077,6 +3085,12 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
+        KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && changes")),
+        KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && changes")),
+        KeyBinding::new("up", view::git_panel::PreviousEntry, Some("DuoGit && changes")),
+        KeyBinding::new("down", view::git_panel::NextEntry, Some("DuoGit && changes")),
+        KeyBinding::new("left", view::git_panel::CollapseSelectedEntry, Some("DuoGit && changes")),
+        KeyBinding::new("right", view::git_panel::ExpandSelectedEntry, Some("DuoGit && changes")),
         KeyBinding::new("ctrl-alt-p", zed_actions::toolchain::Select, Some("Editor || DuoToolchain")),
         KeyBinding::new("cmd-shift-a", zed_actions::toolchain::AddToolchain, Some("DuoToolchain")),
         KeyBinding::new("ctrl-shift-enter", zed_actions::repl::Run, Some("Editor || DuoRepl")),

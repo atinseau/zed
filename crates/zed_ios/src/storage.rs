@@ -340,6 +340,7 @@ pub struct Settings {
     pub python_toolchains: std::collections::BTreeMap<String, crate::ios::toolchains::Preferences>,
     pub editor_theme: Option<String>,
     pub git_diff_base: GitDiffBase,
+    pub git_panel: crate::git_listing::Preferences,
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
     pub agent_buffered: bool,

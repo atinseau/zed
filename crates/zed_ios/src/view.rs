@@ -29,6 +29,8 @@ mod queue_view;
 pub(super) mod thread_search;
 #[path = "toolchain_view.rs"]
 mod toolchain_view;
+#[path = "git_panel.rs"]
+pub(super) mod git_panel;
 #[path = "git_documents.rs"]
 pub(super) mod git_documents;
 #[path = "tools_view.rs"]
@@ -3773,9 +3775,8 @@ impl Render for Workspace {
                 || field_focused
                 || thread.is_some_and(|t| t.profiles.is_some() || t.options)
                 || self.agent_focus.is_focused(window));
-        // Without an editor, the sidebar is the only focus target for Git actions.
         let focus_git_panel = show_panel
-            && (!wide || self.tabs.is_empty())
+            && (!wide || self.tabs.is_empty() || self.git_focus.is_focused(window))
             && self.form.is_none()
             && self.panel == Panel::Git;
         let compact_debug = show_panel
@@ -3835,8 +3836,17 @@ impl Render for Workspace {
                             "DuoDebug"
                         })
                 })
-                .when(focus_git_panel, |p| {
-                    p.track_focus(&self.git_focus).key_context("DuoGit")
+                .when(self.panel == Panel::Git && self.form.is_none(), |p| {
+                    let p = p.track_focus(&self.git_focus)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|w, _, win, cx| {
+                            win.focus(&w.git_focus, cx);
+                            win.dismiss_virtual_keyboard();
+                        }));
+                    if self.git_changes_visible() {
+                        git_panel::listen(p, cx).key_context(if self.git_options { "DuoGit" } else { "DuoGit changes" })
+                    } else {
+                        p.key_context("DuoGit")
+                    }
                 });
             let decision = self
                 .tabs

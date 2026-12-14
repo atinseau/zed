@@ -7430,6 +7430,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-ds-") {
         return selector_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-gl-") {
+        return git_documents_smoke::project(view, mode, id, false, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-gp-") {
         return git_documents_smoke::project(view, mode, id, false, cx).await;
     }

@@ -116,6 +116,7 @@ impl WorkspaceSettings {
             python_toolchains: self.python_toolchains.clone(),
             editor_theme: self.editor_theme.clone(),
             git_diff_base: self.git_diff_base,
+            git_panel: self.git_panel,
             agent_endpoint: self.agent_endpoint.clone(),
             agent_model: self.agent_model.clone(),
             agent_buffered: self.agent_buffered,

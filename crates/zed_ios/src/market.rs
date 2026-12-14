@@ -1,6 +1,8 @@
 use super::*;
 #[path = "market_updates.rs"]
 mod updates;
+#[path = "market_versions.rs"]
+mod versions;
 use cloud_api_types::{ExtensionMetadata, ExtensionProvides, GetExtensionsResponse};
 use extension::{ExtensionManifest, SchemaVersion};
 use futures::{AsyncReadExt, StreamExt};
@@ -14,6 +16,7 @@ use std::{
 };
 use theme::{ActiveTheme, GlobalTheme, ThemeRegistry};
 pub(super) use updates::{CopyInstalledExtensionsIntoClipboard, ReloadExtensions};
+use versions::{Preferences, Versions};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const EXPANDED: u64 = 12 * 1024 * 1024;
@@ -43,6 +46,9 @@ pub(super) struct Market {
     pub shown: usize,
     pub snippets_only: bool,
     pub management: bool,
+    pub preferences: Option<Preferences>,
+    pub versions: Option<Versions>,
+    pub launch_pending: bool,
     pub category: Option<(&'static str, &'static str)>,
     pub updates: BTreeMap<String, ExtensionMetadata>,
     pub update_status: String,
@@ -612,6 +618,7 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
 }
 impl Market {
     fn submit_search(&mut self, query: String) -> Option<String> {
+        self.versions = None;
         self.query = query.clone();
         self.snippets_only = false;
         self.items.clear();
@@ -688,6 +695,8 @@ impl Market {
         self.pending = true;
         self.updates.clear();
         self.update_status.clear();
+        self.versions = None;
+        self.preferences = None;
         self.status = "Restauration des extensions…".into();
         let scan = cx.background_spawn(async { scan_cache(&directory()) });
         cx.spawn(async move |view, cx| {
@@ -701,6 +710,15 @@ impl Market {
                                 .strip_prefix("archive/")
                                 .is_some_and(|id| cache.ids.contains(id))
                     });
+                    match cache.preferences {
+                        Ok(prefs) => workspace.market.preferences = Some(prefs),
+                        Err(error) => {
+                            warnings.insert(
+                                "preferences".into(),
+                                format!("Mises à jour automatiques suspendues · {error}"),
+                            );
+                        }
+                    }
                     if cache.truncated {
                         warnings.insert(
                             "cache".into(),
@@ -888,6 +906,7 @@ impl Package {
 }
 
 struct Cache {
+    preferences: Result<Preferences>,
     ids: BTreeSet<String>,
     theme: Result<Option<String>>,
     truncated: bool,
@@ -924,6 +943,7 @@ fn scan_cache(root: &std::path::Path) -> Result<Cache> {
     // ever replacing a newer settings snapshot containing SSH pins or tabs.
     let truncated = entries.next().is_some();
     Ok(Cache {
+        preferences: Preferences::read(root),
         ids,
         theme: read_theme(root),
         truncated,
@@ -1022,6 +1042,15 @@ impl Workspace {
     fn finish_market(&mut self, cx: &mut Context<Self>) {
         if let Some(query) = self.market.finish() {
             self.refresh_extensions(query, cx);
+        } else if std::mem::take(&mut self.market.launch_pending)
+            && self.market.warnings.is_empty()
+            && self
+                .market
+                .preferences
+                .as_ref()
+                .is_some_and(|s| s.check_on_startup)
+        {
+            self.scan_updates(true, cx);
         }
         cx.notify();
     }
@@ -1237,19 +1266,30 @@ impl Workspace {
         let reset = fallback.is_some();
         self.market.pending = true;
         self.market.status = "Suppression…".into();
+        let preferences = self.market.preferences.clone();
+        let removed = id.clone();
         let job = cx.background_spawn(async move {
-            remove_archive(
-                &path,
-                reset,
-                |path| fs::remove_file(path),
-                || save_theme("One Dark"),
-            )
+            let previous = preferences.context("Rechargez les préférences d’extensions")?;
+            let mut next = previous.clone();
+            if next.auto_install_extensions.contains_key(&removed) {
+                next.auto_install_extensions.insert(removed, false);
+            }
+            next.commit(&previous, || {
+                remove_archive(
+                    &path,
+                    reset,
+                    |path| fs::remove_file(path),
+                    || save_theme("One Dark"),
+                )
+            })?;
+            Ok::<_, anyhow::Error>(next)
         });
         cx.spawn(async move |view, cx| {
             let result = job.await;
             if let Err(error) = view.update(cx, |workspace, cx| {
                 match result {
-                    Ok(()) => {
+                    Ok(next) => {
+                        workspace.market.preferences = Some(next);
                         if let Some(theme) = fallback {
                             workspace.activate_theme(theme, cx);
                         }

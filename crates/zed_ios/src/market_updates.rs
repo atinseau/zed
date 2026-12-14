@@ -12,8 +12,15 @@ fn newer(item: &ExtensionMetadata, installed: &str) -> Result<bool> {
         .is_gt())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Install {
+    Startup,
+    Update,
+    Pin,
+}
+
 fn available(
-    versions: BTreeMap<String, String>,
+    versions: BTreeMap<String, Option<String>>,
 ) -> Result<(BTreeMap<String, ExtensionMetadata>, usize)> {
     let ids = versions
         .keys()
@@ -21,6 +28,10 @@ fn available(
         .collect::<Vec<_>>()
         .join(",");
     ensure!(!ids.is_empty(), "Aucune extension installée");
+    #[cfg(target_env = "sim")]
+    if std::env::var("ZED_IOS_MARKET_CHECK").is_ok_and(|s| s.starts_with("upgrade-versions-")) {
+        eprintln!("ZED_EXTENSION_CHECK {ids}");
+    }
     let schema = SchemaVersion::CURRENT.to_string();
     let mut url = url::Url::parse(&format!("{API}/updates"))?;
     url.query_pairs_mut()
@@ -40,7 +51,12 @@ fn available(
         };
         ensure!(seen.insert(id.clone()), "Réponse ambiguë pour {id}");
         if supported(&item) {
-            if newer(&item, old)? {
+            if old
+                .as_deref()
+                .map(|old| newer(&item, old))
+                .transpose()?
+                .unwrap_or(true)
+            {
                 result.insert(id, item);
             }
             checked += 1;
@@ -51,7 +67,9 @@ fn available(
 
 struct Replacement {
     enabled: bool,
-    digest: [u8; 32],
+    digest: Option<[u8; 32]>,
+    previous: Preferences,
+    next: Preferences,
     old: Vec<SharedString>,
     active: Option<SharedString>,
     capacity: Capacity,
@@ -62,7 +80,7 @@ impl Replacement {
         mut package: Package,
         registry: &ThemeRegistry,
         path: &std::path::Path,
-    ) -> Result<Package> {
+    ) -> Result<(Package, Preferences)> {
         ensure!(
             self.enabled || (!package.snippets.is_empty() && package.families.is_empty()),
             "La nouvelle version ne peut pas rester désactivée"
@@ -74,13 +92,21 @@ impl Replacement {
             !alternate.try_exists()?,
             "Deux archives pour la même extension"
         );
-        let digest: [u8; 32] = Sha256::digest(read_archive(path)?).into();
-        ensure!(
-            digest == self.digest,
-            "L’archive a changé. Rechargez les extensions."
-        );
-        storage::atomic(path, &package.bytes)?;
-        Ok(package)
+        if let Some(expected) = self.digest {
+            let digest: [u8; 32] = Sha256::digest(read_archive(path)?).into();
+            ensure!(
+                digest == expected,
+                "L’archive a changé. Rechargez les extensions."
+            );
+        } else {
+            ensure!(
+                !path.try_exists()?,
+                "Une archive existe déjà. Rechargez les extensions."
+            );
+        }
+        self.next
+            .commit(&self.previous, || storage::atomic(path, &package.bytes))?;
+        Ok((package, self.next.clone()))
     }
 }
 
@@ -102,22 +128,44 @@ impl Market {
         )
     }
 
-    fn replacement(&self, item: &ExtensionMetadata, cx: &App) -> Result<Replacement> {
+    fn replacement(
+        &self,
+        item: &ExtensionMetadata,
+        mode: Install,
+        cx: &App,
+    ) -> Result<Replacement> {
         let id = item.id.as_ref();
-        let old = self.installed.get(id).context("Extension absente")?;
-        ensure!(
-            supported(item) && newer(item, &old.version)?,
-            "Version non compatible ou déjà installée"
-        );
+        let previous = self
+            .preferences
+            .clone()
+            .context("Rechargez les préférences d’extensions")?;
+        let mut next = previous.clone();
+        let old = self.installed.get(id);
+        ensure!(supported(item), "Extension incompatible");
+        if mode == Install::Pin {
+            next.auto_update_extensions.insert(id.into(), false);
+        } else if let Some(entry) = old {
+            ensure!(
+                previous.automatic(id) && newer(item, &entry.version)?,
+                "Version fixe ou déjà installée"
+            );
+        } else {
+            ensure!(
+                mode == Install::Startup && previous.auto_install_extensions.get(id) == Some(&true),
+                "Extension absente"
+            );
+        }
+        let names = old.map(|entry| entry.variants.clone()).unwrap_or_default();
         Ok(Replacement {
-            enabled: old.enabled,
-            digest: old.digest,
-            old: old.variants.clone(),
-            active: old
-                .variants
+            enabled: old.is_none_or(|entry| entry.enabled),
+            digest: old.map(|entry| entry.digest),
+            active: names
                 .contains(&cx.theme().name)
                 .then(|| cx.theme().name.clone()),
             capacity: self.capacity_except(Some(id))?,
+            old: names,
+            previous,
+            next,
         })
     }
 }
@@ -134,17 +182,40 @@ impl Workspace {
         }
     }
     pub(in crate::ios) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        self.scan_updates(false, cx)
+    }
+    pub(super) fn scan_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
         if self.market.pending {
             self.message("Opération en cours", true, cx);
             return;
         }
-        let versions = self
+        let Some(prefs) = self.market.preferences.as_ref() else {
+            self.message("Rechargez les préférences d’extensions", true, cx);
+            return;
+        };
+        let mut versions: BTreeMap<_, _> = self
             .market
             .installed
             .iter()
-            .map(|(id, e)| (id.clone(), e.version.clone()))
+            .filter(|(id, _)| prefs.automatic(id))
+            .map(|(id, entry)| (id.clone(), Some(entry.version.clone())))
             .collect();
-        self.market.management = false;
+        if automatic {
+            for (id, install) in &prefs.auto_install_extensions {
+                if *install && !self.market.installed.contains_key(id) {
+                    versions.insert(id.clone(), None);
+                }
+            }
+        } else {
+            self.market.management = false;
+        }
+        if versions.is_empty() {
+            if !automatic {
+                self.market.update_status = "Aucune extension à vérifier · versions fixes".into();
+                cx.notify();
+            }
+            return;
+        }
         self.market.pending = true;
         self.market.updates.clear();
         self.market.update_status.clear();
@@ -157,6 +228,23 @@ impl Workspace {
                 match result {
                     Ok((updates, unavailable)) => {
                         let count = updates.len();
+                        if automatic {
+                            if unavailable > 0 {
+                                w.market.update_status =
+                                    format!("{unavailable} extension(s) non vérifiée(s)");
+                            }
+                            if count > 0 {
+                                w.market.pending = false;
+                                w.apply_releases(
+                                    updates.into_values().collect(),
+                                    Install::Startup,
+                                    cx,
+                                );
+                                return;
+                            }
+                            w.finish_market(cx);
+                            return;
+                        }
                         w.market.updates = updates;
                         w.market.update_status = match count {
                             0 if unavailable == 0 => "Toutes les extensions sont à jour".into(),
@@ -171,7 +259,12 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        w.market_failure(format!("Vérification impossible · {error}"), cx)
+                        if automatic {
+                            w.market.update_status =
+                                format!("Mise à jour automatique différée · {error}")
+                        } else {
+                            w.market_failure(format!("Vérification impossible · {error}"), cx)
+                        }
                     }
                 }
                 w.finish_market(cx);
@@ -199,6 +292,33 @@ impl Workspace {
             .filter(|item| only.is_none_or(|id| id == item.id.as_ref()))
             .cloned()
             .collect();
+        self.apply_releases(items, Install::Update, cx)
+    }
+
+    pub(in crate::ios) fn choose_version(
+        &mut self,
+        item: ExtensionMetadata,
+        cx: &mut Context<Self>,
+    ) {
+        if self.market.pending
+            || !self.market.versions.as_ref().is_some_and(|v| {
+                v.id == item.id.as_ref()
+                    && v.items
+                        .iter()
+                        .any(|entry| entry.manifest.version == item.manifest.version)
+            })
+        {
+            return;
+        }
+        self.apply_releases(vec![item], Install::Pin, cx)
+    }
+
+    fn apply_releases(
+        &mut self,
+        items: Vec<ExtensionMetadata>,
+        mode: Install,
+        cx: &mut Context<Self>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -219,7 +339,10 @@ impl Workspace {
                 let Ok((plan, registry)) = view.update(cx, |w, cx| {
                     w.market.status = format!("Mise à jour de {id} · {}/{count}", index + 1);
                     cx.notify();
-                    (w.market.replacement(&item, cx), ThemeRegistry::global(cx))
+                    (
+                        w.market.replacement(&item, mode, cx),
+                        ThemeRegistry::global(cx),
+                    )
                 }) else {
                     return;
                 };
@@ -235,9 +358,16 @@ impl Workspace {
                     })
                     .await;
                 match result {
-                    Ok(package) => {
+                    Ok((package, prefs)) => {
                         if view
-                            .update(cx, |w, cx| w.activate_package(package, cx))
+                            .update(cx, |w, cx| {
+                                w.market.preferences = Some(prefs);
+                                if mode == Install::Pin {
+                                    w.market.versions = None;
+                                    w.market.expanded = Some(id);
+                                }
+                                w.activate_package(package, cx)
+                            })
                             .is_err()
                         {
                             return;
@@ -255,10 +385,16 @@ impl Workspace {
                     format!("{done} extensions mises à jour")
                 };
                 if !failed.is_empty() {
-                    w.market_failure(
-                        format!("Mise à jour impossible · {}", failed.join(" · ")),
-                        cx,
-                    );
+                    let message = format!("Mise à jour impossible · {}", failed.join(" · "));
+                    match mode {
+                        Install::Startup => w.market.update_status = message,
+                        Install::Pin if w.market.versions.is_some() => {
+                            if let Some(list) = w.market.versions.as_mut() {
+                                list.error = Some(message);
+                            }
+                        }
+                        _ => w.market_failure(message, cx),
+                    }
                 }
                 w.finish_market(cx);
             }) {
@@ -291,6 +427,7 @@ impl Workspace {
         let id = action.id.clone().unwrap_or_default();
         let same =
             self.market.category == filter && self.market.query == id && self.market.shown > 0;
+        self.market.versions = None;
         self.market.category = filter;
         self.market.management = false;
         self.market.snippets_only = false;

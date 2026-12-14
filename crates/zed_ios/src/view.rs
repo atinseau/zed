@@ -17,6 +17,8 @@ mod repl_view;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path="market_versions_view.rs"]
+mod market_versions_view;
 #[path = "context_view.rs"]
 mod context_view;
 #[path = "composer_view.rs"]
@@ -286,6 +288,7 @@ impl Workspace {
                 Form::ActionFilter => "Actions".into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
                 Form::Extensions => "Rechercher une extension".into(),
+                Form::ExtensionVersion => "Filtrer les versions".into(),
                 Form::Project => "Nouveau projet".into(),
                 Form::File => "Nouveau fichier".into(),
                 Form::Folder => "Nouveau dossier".into(),
@@ -747,6 +750,7 @@ impl Workspace {
             Panel::Git => return self.git_panel(panel, header, cx),
             Panel::Agent => return self.agent_panel(panel, header, cx),
             Panel::Extensions => {
+                if self.market.versions.is_some(){return self.version_panel(panel,header,cx);}
                 header = header.child(label("Extensions")).child(button(
                     cx,
                     "catalog-search",
@@ -3284,7 +3288,7 @@ impl Workspace {
                 "Valider"
             }
             Form::ProjectFind(action) if action.replace_enabled => "Suivant",
-            Form::Extensions | Form::ProjectFind(_) => "Chercher",
+            Form::ExtensionVersion | Form::Extensions | Form::ProjectFind(_) => "Chercher",
             Form::Copy
                 if self.tabs.get(self.active).is_some_and(|tab| {
                     tab.dirty && matches!(tab.line_endings, LineEndings::Mixed)
@@ -5124,6 +5128,12 @@ impl Workspace {
         );
         if market.management {
             if !market.pending {
+                if let Some(prefs)=&market.preferences{
+                    let automatic=row().child(button(cx,"extension-startup",if prefs.check_on_startup{"check"}else{""},if prefs.check_on_startup{"Actualiser au lancement"}else{"Activer les mises à jour auto"},BLUE,|w,_,cx|w.toggle_auto_update(None,cx)));
+                    #[cfg(target_env="sim")]
+                    let automatic=smoke::market_update_smoke::locate(automatic,"startup");
+                    list=list.child(automatic);
+                }
                 if !market.installed.is_empty(){
                     let check=row().child(button(cx,"check-updates","cloud_download","Vérifier les mises à jour",BLUE,|w,_,cx|w.check_updates(cx)));
                     #[cfg(target_env="sim")]
@@ -5213,6 +5223,7 @@ impl Workspace {
                         MUTED,
                     ))
                     .child(label(extension.name.clone()))
+                    .when(market.preferences.as_ref().is_some_and(|p|!p.automatic(id)),|line|line.child(div().text_size(px(11.)).text_color(rgb(BLUE)).child("Fixe")))
                     .when(!extension.enabled,|line|line.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Désactivée")))
                     .child(
                         div()
@@ -5235,6 +5246,20 @@ impl Workspace {
                 list=list.child(update);
             }
             if expanded {
+                if !market.pending && let Some(prefs)=&market.preferences{
+                    let key=id.clone();
+                    let automatic=prefs.automatic(id);
+                    let setting=row().pl_2().child(button(cx,("auto-update",index),if automatic{"check"}else{""},if automatic{"Mises à jour auto"}else{"Activer les mises à jour auto"},BLUE,move |w,_,cx|w.toggle_auto_update(Some(&key),cx)));
+                    #[cfg(target_env="sim")]
+                    let setting=smoke::market_update_smoke::locate(setting,"setting");
+                    list=list.child(setting);
+                    let key=id.clone();
+                    let title=extension.name.clone();
+                    let versions=row().pl_2().child(button(cx,("versions",index),"clock","Autre version…",TEXT,move |w,_,cx|w.show_versions(key.clone(),title.clone(),cx)));
+                    #[cfg(target_env="sim")]
+                    let versions=smoke::market_update_smoke::locate(versions,"versions");
+                    list=list.child(versions);
+                }
                 for (variant_index, variant) in extension.variants.iter().enumerate() {
                     let current = active == variant;
                     let name = variant.clone();
@@ -5420,6 +5445,11 @@ impl Workspace {
                 "Non compatible avec ce port iOS".to_owned()
             };
             let mut title = row().gap_1().child(label(item.manifest.name.clone()));
+            if !market.pending && market.preferences.is_some(){
+                let key=item.id.to_string();
+                let name=item.manifest.name.clone();
+                title=title.child(button(cx,("releases",index),"ellipsis","",MUTED,move |w,_,cx|w.show_versions(key.clone(),name.clone(),cx)));
+            }
             if compatible && !market.pending {
                 let item = item.clone();
                 title = title.child(button(

@@ -277,6 +277,7 @@ enum Form {
     Provider,
     Model,
     ActionFilter,
+    ExtensionVersion,
     Extensions,
     Project,
     File,
@@ -710,6 +711,7 @@ impl Workspace {
             Form::ActionFilter => "Filtrer les actions",
             Form::Address => "utilisateur@serveur:22/chemin",
             Form::Extensions => "Nom ou identifiant de l’extension",
+            Form::ExtensionVersion => "Version, par ex. 0.2.26",
             Form::ProjectReplace => "Vide pour supprimer",
             Form::ProjectFind(_) => "Rechercher dans le projet",
             Form::ProjectFilter => "*.rs, src/**, !tests/",
@@ -789,7 +791,7 @@ impl Workspace {
                     }
                     match event {
                         EditorEvent::BufferEdited => {
-                            if this.composer.is_some() {
+                            if this.composer.is_some() || matches!(this.form,Some(Form::ExtensionVersion)) {
                                 cx.notify();
                             } else if matches!(this.form, Some(Form::QuickOpen)) {
                                 this.filter_paths(cx);
@@ -1169,6 +1171,12 @@ impl Workspace {
                 }
                 self.settings.checkpoint(cx);
                 self.dismiss(window, cx);
+            }
+            Form::ExtensionVersion => {
+                ensure!(text.len()<=128,"Numéro de version trop long");
+                self.market.versions.as_mut().context("Versions indisponibles")?.filter=text;
+                self.dismiss(window,cx);
+                window.dismiss_virtual_keyboard();
             }
             Form::Extensions => {
                 self.dismiss(window, cx);
@@ -3421,6 +3429,7 @@ pub fn run() -> Result<()> {
             let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
                 let view = cx.new(|cx| Workspace::new(window, cx));
                 view.update(cx, |this, cx| {
+                    this.market.launch_pending = true;
                     if let Err(error) = this.market.restore(cx) {
                         this.message(format!("Extensions · {error}"), true, cx);
                     }
@@ -3445,7 +3454,7 @@ pub fn run() -> Result<()> {
                     if matches!(
                         std::env::var("ZED_IOS_MARKET_CHECK").as_deref(),
                         Ok("install" | "verify" | "disable-test" | "enable-test" | "remove-test")
-                    ) {
+                    ) || std::env::var_os("ZED_MARKET_CACHE_ID").is_some() {
                         // The marketplace acceptance test uses an in-memory document.
                         // Do not reopen or checkpoint a project from a previous launch.
                         smoke::market_test(window, cx);

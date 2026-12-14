@@ -12,7 +12,13 @@ thread_local! {
 pub(in crate::ios) fn locate(row: gpui::Div, key: &'static str) -> gpui::Div {
     row.on_children_prepainted(move |b, _, _| {
         if TARGET.get() == key {
-            let item = if key == "menu" { b.get(2) } else { b.first() };
+            let item = if key == "menu" {
+                b.get(2)
+            } else if matches!(key, "previous" | "filter") {
+                b.last()
+            } else {
+                b.first()
+            };
             POINT.set(item.map(|b| b.center()));
         }
     })
@@ -91,6 +97,9 @@ pub(super) async fn run(phase: &str, view: &View, cx: &mut Cx) -> Result<()> {
     ensure!(root == storage::data().join(format!("qa-extensions-{uuid}")));
     let archive = root.join("python-snippets.inactive");
     ensure!(archive.is_file() && !root.join("python-snippets.tgz").exists());
+    if let Some(step) = phase.strip_prefix("versions-") {
+        return version_test(step, view, cx).await;
+    }
     let restarted = phase == "restart";
     view.update_in(cx, |w, win, cx| -> Result<()> {
         validate(w, cx, restarted)?;
@@ -238,5 +247,182 @@ pub(super) async fn run(phase: &str, view: &View, cx: &mut Cx) -> Result<()> {
         Ok(())
     })??;
     eprintln!("ZED_EXTENSION_UPGRADE_OK {phase} · touch · active theme · inactive pack");
+    Ok(())
+}
+
+async fn version_test(step: &str, view: &View, cx: &mut Cx) -> Result<()> {
+    let cat = "catppuccin";
+    let root = market::directory();
+    let settings = root.join("preferences.json");
+    let stored = |w: &Workspace| -> Result<String> {
+        Ok(w.market
+            .installed
+            .get(cat)
+            .context("Catppuccin absent")?
+            .version
+            .clone())
+    };
+    let current = view.read_with(cx, |w, cx| -> Result<String> {
+        let pack = w.market.installed.get(PACK).context("Pack absent")?;
+        ensure!(
+            !pack.enabled && !w.snippets.has_prefix("python", "ifm"),
+            "Extraits réactivés"
+        );
+        ensure!(
+            cx.theme().name.as_ref() == THEME
+                && std::sync::Arc::ptr_eq(
+                    &theme::ThemeRegistry::global(cx).get(THEME)?,
+                    cx.theme()
+                ),
+            "Thème actif"
+        );
+        if step != "invalid" {
+            ensure!(
+                w.market.warnings.is_empty() && w.market.preferences.is_some(),
+                "{:?}",
+                w.market.warnings
+            );
+            ensure!(
+                semver::Version::parse(&pack.version)? > semver::Version::parse("0.1.1")?,
+                "Pack en attente · {}",
+                w.market.update_status
+            );
+        }
+        stored(w)
+    })??;
+    if step == "invalid" {
+        view.read_with(cx, |w, _| -> Result<()> {
+            ensure!(
+                w.market.preferences.is_none() && w.market.warnings.contains_key("preferences")
+            );
+            ensure!(current == "0.2.26" && w.market.html.is_none());
+            Ok(())
+        })??;
+        ensure!(std::fs::read(settings)? == b"broken");
+        eprintln!("ZED_VERSIONS_OK invalid · preserved");
+        return Ok(());
+    }
+    view.update_in(cx, |w, win, cx| {
+        w.market.shown = 16;
+        w.open_extensions(&Default::default(), win, cx);
+        w.market.expanded = Some(cat.into());
+        cx.notify();
+    })?;
+    match step {
+        "initial" => {
+            ensure!(semver::Version::parse(&current)? > semver::Version::parse("0.2.26")?);
+            view.read_with(cx, |w, _| check_html(w))??;
+            tap(view, "versions", cx).await?;
+            view.read_with(cx, |w, _| -> Result<()> {
+                let list = w.market.versions.as_ref().context("Versions")?;
+                let versions = list
+                    .items
+                    .iter()
+                    .map(|item| semver::Version::parse(&item.manifest.version))
+                    .collect::<Result<Vec<_>, _>>()?;
+                ensure!(versions.windows(2).all(|pair| pair[0] > pair[1]));
+                ensure!(
+                    list.items.iter().any(|item| !market::supported(item))
+                        && list
+                            .items
+                            .iter()
+                            .any(|item| item.manifest.version.as_ref() == "0.2.26"
+                                && market::supported(item)),
+                    "Compatibilité"
+                );
+                Ok(())
+            })??;
+            shot(cx, "versions").await;
+            tap(view, "filter", cx).await?;
+            view.update_in(cx, |w, win, cx| -> Result<()> {
+                ensure!(
+                    matches!(w.form, Some(Form::ExtensionVersion)),
+                    "Filtre de version"
+                );
+                w.input.update(cx, |e, cx| e.set_text("v0.2.26", win, cx));
+                w.apply(win, cx)?;
+                ensure!(
+                    w.market
+                        .versions
+                        .as_ref()
+                        .is_some_and(|list| list.filter == "v0.2.26")
+                );
+                Ok(())
+            })??;
+            pause(cx, 480).await;
+            tap(view, "previous", cx).await?;
+            view.read_with(cx, |w, cx| -> Result<()> {
+                ensure!(
+                    w.market.versions.is_none()
+                        && stored(w)? == "0.2.26"
+                        && !w
+                            .market
+                            .preferences
+                            .as_ref()
+                            .context("prefs")?
+                            .automatic(cat),
+                    "Choix non appliqué · {} · {:?}",
+                    w.market.status,
+                    w.market.versions.as_ref().and_then(|v| v.error.as_ref())
+                );
+                ensure!(cx.theme().name.as_ref() == THEME);
+                Ok(())
+            })??;
+            shot(cx, "pinned").await;
+            eprintln!(
+                "ZED_VERSIONS_OK initial · automatic · html · inactive · semver · old schema · filter · touch · downgrade · theme"
+            );
+        }
+        "pinned" => {
+            ensure!(current == "0.2.26");
+            view.read_with(cx, |w, _| check_html(w))??;
+            tap(view, "setting", cx).await?;
+            tap(view, "menu", cx).await?;
+            tap(view, "startup", cx).await?;
+            shot(cx, "manual").await;
+            view.update(cx, |w, cx| -> Result<()> {
+                let prefs = w.market.preferences.as_ref().context("prefs")?;
+                ensure!(!prefs.check_on_startup && prefs.automatic(cat), "Réglages");
+                w.remove_extension("html", cx)
+            })??;
+            wait_for_market(view, cx).await?;
+            ensure!(!root.join("html.tgz").exists());
+            eprintln!(
+                "ZED_VERSIONS_OK pinned · skipped · other updated · unpin · global off · remove html"
+            );
+        }
+        "manual" => {
+            ensure!(current == "0.2.26" && !root.join("html.tgz").exists());
+            tap(view, "menu", cx).await?;
+            tap(view, "startup", cx).await?;
+            ensure!(view.read_with(cx, |w, _| {
+                w.market
+                    .preferences
+                    .as_ref()
+                    .is_some_and(|p| p.check_on_startup)
+            })?);
+            eprintln!("ZED_VERSIONS_OK manual · no network · global on");
+        }
+        "resume" => {
+            ensure!(
+                semver::Version::parse(&current)? > semver::Version::parse("0.2.26")?
+                    && !root.join("html.tgz").exists()
+            );
+            let bytes = std::fs::read(&settings)?;
+            storage::atomic(&settings, b"broken")?;
+            tap(view, "setting", cx).await?;
+            ensure!(view.read_with(cx, |w, _| {
+                w.market
+                    .preferences
+                    .as_ref()
+                    .is_some_and(|p| p.automatic(cat))
+                    && w.error
+            })?);
+            ensure!(std::fs::read(&settings)? == b"broken");
+            storage::atomic(&settings, &bytes)?;
+            eprintln!("ZED_VERSIONS_OK resume · upgraded · no reinstall · stale preferences");
+        }
+        _ => anyhow::bail!("Étape inconnue"),
+    }
     Ok(())
 }

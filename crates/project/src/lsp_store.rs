@@ -94,15 +94,16 @@ use language::{
     range_from_lsp, range_to_lsp,
     row_chunk::RowChunk,
 };
+#[cfg(not(target_os = "ios"))]
+use lsp::LanguageServerBinaryOptions;
 use lsp::{
     AdapterServerCapabilities, CodeActionKind, CompletionContext, CompletionTriggerKind,
     DEFAULT_LSP_REQUEST_TIMEOUT, DiagnosticServerCapabilities, DiagnosticSeverity, DiagnosticTag,
     DidChangeWatchedFilesRegistrationOptions, Edit, FileOperationFilter, FileOperationPatternKind,
     FileOperationRegistrationOptions, FileRename, FileSystemWatcher, LanguageServer,
-    LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerId, LanguageServerName,
-    LanguageServerSelector, LspRequestFuture, MessageActionItem, MessageType, OneOf,
-    RenameFilesParams, TextEdit, Uri, WillRenameFiles, WorkDoneProgressCancelParams,
-    notification::DidRenameFiles,
+    LanguageServerBinary, LanguageServerId, LanguageServerName, LanguageServerSelector,
+    LspRequestFuture, MessageActionItem, MessageType, OneOf, RenameFilesParams, TextEdit, Uri,
+    WillRenameFiles, WorkDoneProgressCancelParams, notification::DidRenameFiles,
 };
 use node_runtime::read_package_installed_version;
 use parking_lot::Mutex;
@@ -179,6 +180,7 @@ const WORKSPACE_DIAGNOSTICS_REPULL_DELAY: Duration = Duration::from_secs(2);
 const CROSS_BUFFER_DIAGNOSTICS_PULL_DELAY: Duration = Duration::from_millis(100);
 const DOCUMENT_DIAGNOSTICS_RETRIGGER_LIMIT: usize = 3;
 const DOCUMENT_DIAGNOSTICS_RETRIGGER_DELAY: Duration = Duration::from_millis(100);
+#[cfg(not(target_os = "ios"))]
 const SERVER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_PROMPT_REQUEST_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -562,6 +564,12 @@ impl LocalLspStore {
             });
         let update_binary_status = wait_until_worktree_trust.is_none();
 
+        // An iOS app cannot spawn processes, so no language server runs
+        // locally. Remote projects run theirs on the host.
+        #[cfg(target_os = "ios")]
+        let binary: Task<Result<LanguageServerBinary>> =
+            Task::ready(Err(anyhow!(language::NO_LOCAL_LANGUAGE_SERVERS)));
+        #[cfg(not(target_os = "ios"))]
         let binary = self.get_language_server_binary(
             worktree_abs_path.clone(),
             adapter.clone(),
@@ -773,6 +781,7 @@ impl LocalLspStore {
         server_id
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn get_language_server_binary(
         &self,
         worktree_abs_path: Arc<Path>,

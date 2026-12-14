@@ -1,12 +1,8 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use collections::HashMap;
-use futures::StreamExt;
 use futures::lock::OwnedMutexGuard;
-use github_releases::{
-    AssetKind, GitHubLspBinaryVersion, GithubBinaryMetadata, download_server_binary,
-    latest_github_release,
-};
+use github_releases::GitHubLspBinaryVersion;
 use gpui::{App, AppContext, AsyncApp, Entity, SharedString, Task};
 pub use language::*;
 use lsp::{InitializeParams, LanguageServerBinary, LanguageServerBinaryOptions};
@@ -20,7 +16,6 @@ use smallvec::SmallVec;
 use smol::fs::{self};
 use std::cmp::Reverse;
 use std::fmt::Display;
-use std::future::Future;
 use std::ops::Range;
 use std::{
     borrow::Cow,
@@ -29,11 +24,21 @@ use std::{
 };
 use task::{TaskTemplate, TaskTemplates, TaskVariables, VariableName};
 use util::command::{Stdio, new_command};
-use util::fs::{make_file_executable, remove_matching};
 use util::merge_json_value_into;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::{ResultExt, maybe};
+// Downloading rust-analyzer, absent on iOS.
+#[cfg(not(target_os = "ios"))]
+use {
+    anyhow::Context as _,
+    futures::StreamExt,
+    github_releases::{
+        AssetKind, GithubBinaryMetadata, download_server_binary, latest_github_release,
+    },
+    std::future::Future,
+    util::fs::{make_file_executable, remove_matching},
+};
 
 use crate::language_settings::LanguageSettings;
 
@@ -196,6 +201,7 @@ impl RustLspAdapter {
         false
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn build_asset_name() -> String {
         let extension = match Self::GITHUB_ASSET_KIND {
             AssetKind::TarGz => "tar.gz",
@@ -751,6 +757,8 @@ impl LspInstaller for RustLspAdapter {
         .await
     }
 
+    // iOS cannot run a local rust-analyzer, so there is nothing to download.
+    #[cfg(not(target_os = "ios"))]
     async fn fetch_latest_server_version(
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
@@ -777,6 +785,7 @@ impl LspInstaller for RustLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_server_binary(
         &self,
         version: GitHubLspBinaryVersion,
@@ -868,6 +877,7 @@ impl LspInstaller for RustLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
@@ -1369,6 +1379,7 @@ fn package_name_from_pkgid(pkgid: &str) -> Option<&str> {
     Some(package_name)
 }
 
+#[cfg(not(target_os = "ios"))]
 async fn get_cached_server_binary(container_dir: PathBuf) -> Option<LanguageServerBinary> {
     let binary_result = maybe!(async {
         let mut last = None;

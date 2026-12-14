@@ -2,13 +2,10 @@ use anyhow::Result;
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
 use collections::HashMap;
+use futures::AsyncBufReadExt;
 use futures::future::BoxFuture;
 use futures::lock::OwnedMutexGuard;
-use futures::{AsyncBufReadExt, StreamExt as _};
-use github_releases::{
-    AssetKind, GitHubLspBinaryVersion, GithubBinaryMetadata, download_server_binary,
-    latest_github_release,
-};
+use github_releases::GitHubLspBinaryVersion;
 use gpui::{App, AsyncApp, Entity, SharedString, Task};
 use language::language_settings::LanguageSettings;
 use language::{
@@ -35,13 +32,21 @@ use terminal::terminal_settings::TerminalSettings;
 
 use smol::lock::OnceCell;
 use std::cmp::{Ordering, Reverse};
-use std::env::consts;
 use util::command::Stdio;
 
 use util::command::new_command;
-use util::fs::{make_file_executable, remove_matching};
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
+// Downloading ty, Ruff and Pyrefly, absent on iOS.
+#[cfg(not(target_os = "ios"))]
+use {
+    futures::StreamExt as _,
+    github_releases::{
+        AssetKind, GithubBinaryMetadata, download_server_binary, latest_github_release,
+    },
+    std::env::consts,
+    util::fs::{make_file_executable, remove_matching},
+};
 
 use parking_lot::Mutex;
 use std::str::FromStr;
@@ -321,6 +326,8 @@ fn normalize_pyright_analysis_configuration(
 }
 
 pub struct TyLspAdapter {
+    // Only reads downloaded binaries, which iOS cannot run.
+    #[cfg_attr(target_os = "ios", expect(dead_code))]
     fs: Arc<dyn Fs>,
 }
 
@@ -355,6 +362,7 @@ impl TyLspAdapter {
         TyLspAdapter { fs }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn build_asset_name() -> Result<(String, String)> {
         let arch = match consts::ARCH {
             "x86" => "i686",
@@ -457,6 +465,7 @@ impl LspAdapter for TyLspAdapter {
 
 impl LspInstaller for TyLspAdapter {
     type BinaryVersion = GitHubLspBinaryVersion;
+    #[cfg(not(target_os = "ios"))]
     async fn fetch_latest_server_version(
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
@@ -508,6 +517,7 @@ impl LspInstaller for TyLspAdapter {
         None
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_server_binary(
         &self,
         latest_version: Self::BinaryVersion,
@@ -604,6 +614,7 @@ impl LspInstaller for TyLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
@@ -2340,6 +2351,8 @@ impl LspInstaller for BasedPyrightLspAdapter {
 }
 
 pub(crate) struct RuffLspAdapter {
+    // Only reads downloaded binaries, which iOS cannot run.
+    #[cfg_attr(target_os = "ios", expect(dead_code))]
     fs: Arc<dyn Fs>,
 }
 
@@ -2487,6 +2500,7 @@ impl RuffLspAdapter {
         RuffLspAdapter { fs }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn build_asset_name() -> Result<(String, String)> {
         let arch = match consts::ARCH {
             "x86" => "i686",
@@ -2590,6 +2604,7 @@ impl LspInstaller for RuffLspAdapter {
         None
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn fetch_latest_server_version(
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
@@ -2611,6 +2626,7 @@ impl LspInstaller for RuffLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_server_binary(
         &self,
         latest_version: GitHubLspBinaryVersion,
@@ -2704,6 +2720,7 @@ impl LspInstaller for RuffLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
@@ -2741,6 +2758,8 @@ impl LspInstaller for RuffLspAdapter {
 }
 
 pub(crate) struct PyreflyLspAdapter {
+    // Only reads downloaded binaries, which iOS cannot run.
+    #[cfg_attr(target_os = "ios", expect(dead_code))]
     fs: Arc<dyn Fs>,
 }
 
@@ -2769,6 +2788,7 @@ impl PyreflyLspAdapter {
         Self { fs }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn build_asset_name() -> Result<(String, String)> {
         let arch = match consts::ARCH {
             "aarch64" => "arm64",
@@ -2896,6 +2916,7 @@ impl LspInstaller for PyreflyLspAdapter {
         None
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn fetch_latest_server_version(
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
@@ -2917,6 +2938,7 @@ impl LspInstaller for PyreflyLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_server_binary(
         &self,
         latest_version: GitHubLspBinaryVersion,
@@ -3013,6 +3035,7 @@ impl LspInstaller for PyreflyLspAdapter {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,

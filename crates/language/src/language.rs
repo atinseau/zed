@@ -716,6 +716,15 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
     fn process_prompt_response(&self, _context: &PromptResponseContext, _cx: &mut AsyncApp) {}
 }
 
+/// Why no language server runs locally on iOS: an iOS app cannot spawn
+/// processes, so language servers run on the remote host.
+#[cfg(target_os = "ios")]
+pub const NO_LOCAL_LANGUAGE_SERVERS: &str = "Language servers run on the remote host on iOS";
+
+/// Finds or downloads a language server binary for the local machine.
+///
+/// On iOS, no local binary can run, so the download methods default to an
+/// error and adapters omit their download code.
 pub trait LspInstaller {
     type BinaryVersion;
     fn check_if_user_installed(
@@ -727,12 +736,23 @@ pub trait LspInstaller {
         async { None }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_latest_server_version(
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         pre_release: bool,
         cx: &mut AsyncApp,
     ) -> impl Future<Output = Result<Self::BinaryVersion>>;
+
+    #[cfg(target_os = "ios")]
+    fn fetch_latest_server_version(
+        &self,
+        _delegate: &Arc<dyn LspAdapterDelegate>,
+        _pre_release: bool,
+        _cx: &mut AsyncApp,
+    ) -> impl Future<Output = Result<Self::BinaryVersion>> {
+        async { Err(anyhow::anyhow!(NO_LOCAL_LANGUAGE_SERVERS)) }
+    }
 
     fn check_if_version_installed(
         &self,
@@ -744,6 +764,7 @@ pub trait LspInstaller {
         async { Ok(None) }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn fetch_server_binary(
         &self,
         latest_version: Self::BinaryVersion,
@@ -752,12 +773,34 @@ pub trait LspInstaller {
         cx: AsyncApp,
     ) -> impl Future<Output = Result<LanguageServerBinary>> + use<Self>;
 
+    #[cfg(target_os = "ios")]
+    fn fetch_server_binary(
+        &self,
+        _latest_version: Self::BinaryVersion,
+        _container_dir: PathBuf,
+        _delegate: &Arc<dyn LspAdapterDelegate>,
+        _cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<Self> {
+        async { Err(anyhow::anyhow!(NO_LOCAL_LANGUAGE_SERVERS)) }
+    }
+
+    #[cfg(not(target_os = "ios"))]
     fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
         cx: AsyncApp,
     ) -> impl Future<Output = Option<LanguageServerBinary>>;
+
+    #[cfg(target_os = "ios")]
+    fn cached_server_binary(
+        &self,
+        _container_dir: PathBuf,
+        _delegate: &dyn LspAdapterDelegate,
+        _cx: AsyncApp,
+    ) -> impl Future<Output = Option<LanguageServerBinary>> {
+        async { None }
+    }
 }
 
 #[async_trait(?Send)]

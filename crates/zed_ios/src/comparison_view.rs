@@ -179,7 +179,19 @@ impl Workspace {
             body = body.child(note("Les brouillons non enregistrés sont exclus.", ORANGE));
         }
         if let (Some(path), Some(patch)) = (&page.query.file, &page.patch) {
-            body = body.child(note(path.to_owned(), TEXT));
+            body = body.child(
+                row()
+                    .pl_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .child(path.to_owned())
+                            .text_size(px(12.)),
+                    )
+                    .child(git_documents::open_button(cx, false)),
+            );
             let mut controls = row().px_1();
             for side in report
                 .files

@@ -253,14 +253,15 @@ impl Workspace {
             };
             if let Some(diff) = &detail.patch {
                 return panel
-                    .child(note(
-                        format!(
-                            "{} · {}",
-                            short(&item.id),
-                            q.file.as_deref().unwrap_or_default()
-                        ),
-                        BLUE,
-                    ))
+                    .child(
+                        row().pl_3()
+                            .child(
+                                div().flex_1().min_w_0().whitespace_normal()
+                                    .child(format!("{} · {}", short(&item.id), q.file.as_deref().unwrap_or_default()))
+                                    .text_color(rgb(BLUE)).text_size(px(12.)),
+                            )
+                            .child(git_documents::open_button(cx, true)),
+                    )
                     .child(
                         div()
                             .id("log-patch")

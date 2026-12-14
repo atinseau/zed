@@ -337,8 +337,10 @@ fn snapshot(repo: &Repository) -> Result<Report> {
                 "A"
             } else if status.contains(deleted) {
                 "D"
-            } else if status.intersects(modified | changed) {
+            } else if status.contains(modified) {
                 "M"
+            } else if status.contains(changed) {
+                "T"
             } else {
                 continue;
             };

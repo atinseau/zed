@@ -151,6 +151,7 @@ pub(super) async fn run(
         Ok(())
     })??;
     shot(cx, "patch").await;
+    git_documents_smoke::tap_open(view, false, cx).await?;
     ensure!(
         std::fs::read(root.join(".git/index"))? == index
             && std::fs::read(root.join(".git/HEAD"))? == head

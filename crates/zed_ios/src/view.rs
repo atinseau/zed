@@ -29,6 +29,8 @@ mod queue_view;
 pub(super) mod thread_search;
 #[path = "toolchain_view.rs"]
 mod toolchain_view;
+#[path = "git_documents.rs"]
+pub(super) mod git_documents;
 #[path = "tools_view.rs"]
 mod tools_view;
 pub(super) use tools_view::comparison_view;
@@ -548,6 +550,7 @@ impl Workspace {
                     push("Publier la branche", PanelAction::File("push"));
                     push("Ajouter un distant Git", PanelAction::File("add-remote"));
                     push("Historique du dépôt", PanelAction::File("git-log"));
+                    push("Ouvrir les fichiers modifiés", PanelAction::File("git::OpenModifiedFiles"));
                     for &(command, label) in comparison_view::ACTIONS {
                         push(label, PanelAction::File(command));
                     }
@@ -2344,6 +2347,7 @@ impl Workspace {
             "push" => self.open_remotes(SyncMode::Push, false, window, cx),
             "add-remote" => self.open_remotes(SyncMode::All, true, window, cx),
             "git-log" => self.open_git_history(false, window, cx),
+            "git::OpenModifiedFiles" => self.open_modified_files(window, cx),
             key if comparison_view::ACTIONS.iter().any(|(id,_)| *id == key) => self.project_diff(key,window,cx),
             "snippets" => self.show_snippets(window, cx),
             "word-completion" => self.show_completions(true, window, cx),
@@ -4107,6 +4111,28 @@ impl Render for Workspace {
                         w.prompt_commit(window, cx);
                     }
                 }))
+                .capture_action(cx.listener(|w, _: &git::OpenModifiedFiles, window, cx| {
+                    if w.form.is_some() {
+                        cx.propagate();
+                        return;
+                    }
+                    cx.stop_propagation();
+                    w.open_modified_files(window, cx);
+                }))
+                .when(show_panel && self.panel == Panel::Git && self.form.is_none(), |d| {
+                    let Some(report) = &self.git_report else { return d };
+                    if git_documents::selected_file(report, true).is_some() {
+                        d.capture_action(cx.listener(|w, _: &git_documents::OpenFileAtHead, window, cx| {
+                            cx.stop_propagation();
+                            w.open_git_document(true, window, cx);
+                        }))
+                    } else if git_documents::selected_file(report, false).is_some() {
+                        d.capture_action(cx.listener(|w, _: &git::ViewFile, window, cx| {
+                            cx.stop_propagation();
+                            w.open_git_document(false, window, cx);
+                        }))
+                    } else { d }
+                })
                 .capture_action(cx.listener(|w, _: &git::StageAll, window, cx| {
                     if w.form.is_none() {
                         cx.stop_propagation();
@@ -5063,6 +5089,7 @@ impl PanelAction {
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
+            Self::File("git::OpenModifiedFiles") => Some("⌘⌥G M"),
             Self::File("git::Diff") => Some("⌃⇧D"),
             Self::File(command) if command.starts_with("git::") => None,
             Self::File("forward") => Some("⌃⇧−"),

@@ -1701,6 +1701,7 @@ async fn save_and_close_on_disk(
         editor_shortcuts(&view, &directory, cx).await?;
         native_palette(&view, cx).await?;
         git_block_buttons(&view, cx).await?;
+        git_documents_smoke::batch(&view,cx).await?;
         if let Some(base) = smoke::sync_fixture()? {
             clone_buttons(&view, &project, &base, cx).await?;
         }
@@ -2298,6 +2299,7 @@ async fn git_block_buttons(
             eprintln!("ZED_IOS_LOG_DIFF_VISIBLE");
             cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
         }
+        git_documents_smoke::tap_open(view,true,cx).await?;
         view.update_in(cx,|w,window,cx|{
             for _ in 0..3{w.git_log_back(cx);}
             assert!(w.git_report.as_ref().is_some_and(|r|r.log.is_none()));
@@ -5099,6 +5101,8 @@ async fn blame_buttons(
     Ok(())
 }
 
+#[path="git_documents_smoke.rs"]
+pub(super) mod git_documents_smoke;
 #[path="comparison_smoke.rs"]
 pub(super) mod comparison_smoke;
 

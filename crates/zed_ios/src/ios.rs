@@ -3017,6 +3017,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             agent_access::RejectOnce,
             Some("AgentRequest || AgentPreview"),
         ),
+        KeyBinding::new("cmd-alt-g m", git::OpenModifiedFiles, Some("Editor")),
         KeyBinding::new("ctrl-shift-d", view::comparison_view::Diff, Some("Editor")),
         KeyBinding::new("ctrl-g d", view::comparison_view::Diff, Some("Editor")),
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),

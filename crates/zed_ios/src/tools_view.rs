@@ -96,6 +96,7 @@ impl Workspace {
                     .h(px(44.)),
                 )
                 .child(label(title))
+                .when(report.diff_target.is_some(), |h| h.child(git_documents::open_button(cx, false)))
         } else {
             header.child(icon("git_branch", BLUE)).child(label("Git"))
         };

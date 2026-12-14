@@ -135,6 +135,7 @@ fn check_git(project: &Project, pin: Option<String>) -> Result<()> {
             .as_ref()
             .is_some_and(|text| text.contains("fn run") && !text.contains("premier bloc"))
     );
+    view::git_documents::check_read(project, pin.clone(), &path, &text)?;
     let query = source_control::history::Query {
         path: Some(path.clone()),
         ..Default::default()

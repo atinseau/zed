@@ -15,6 +15,8 @@ mod agent;
 mod agent_access;
 #[path = "debug.rs"]
 pub(crate) mod debug;
+#[path = "notebook.rs"]
+pub(crate) mod notebook;
 #[path = "predictions.rs"]
 mod predictions;
 #[path = "recents.rs"]
@@ -154,6 +156,7 @@ impl LineEndings {
 }
 
 struct Document {
+    notebook: Option<notebook::State>,
     conflicts: Option<view::conflicts::Review>,
     predictions: Option<predictions::Handle>,
     format_on_save: bool,
@@ -563,7 +566,9 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active)
             && (self.wide_layout(window) || !self.compact_panel)
         {
-            if let Some(focus) = self.preview.single_focus(tab) {
+            if let Some(nb) = tab.notebook.as_ref().filter(|n| !n.raw) {
+                nb.focus(window, cx)
+            } else if let Some(focus) = self.preview.single_focus(tab) {
                 window.focus(focus, cx);
             } else {
                 window.focus(&tab.editor.focus_handle(cx), cx);
@@ -1159,6 +1164,8 @@ impl Workspace {
                             .context("Aucun fichier")?
                             .contents(true, cx)?,
                     )
+                } else if notebook::matches(&path) {
+                    Operation::Copy(crate::notebook_file::Book::new_file())
                 } else {
                     Operation::NewFile
                 };
@@ -1995,6 +2002,7 @@ impl Workspace {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor == *editor) else {
                     return;
                 };
+                notebook::sync(tab, window, cx);
                 if tab.conflicts.is_some() {
                     tab.refresh_conflicts(cx);
                 }
@@ -2038,6 +2046,7 @@ impl Workspace {
             },
         );
         Document {
+            notebook: notebook::State::open(&path, &editor, cx).ok(),
             pinned: false,
             conflicts: None,
             predictions: None,
@@ -2701,6 +2710,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         Ok(bindings) => cx.bind_keys(bindings),
         Err(error) => eprintln!("Keymap failed: {error:#}"),
     }
+    notebook::bind(cx);
     cx.bind_keys([
         KeyBinding::new(
             "ctrl-cmd-e",

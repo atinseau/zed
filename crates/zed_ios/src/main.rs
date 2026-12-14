@@ -15,6 +15,8 @@ mod languages;
 #[cfg(any(target_os = "ios", test))]
 mod markdown_link;
 #[cfg(any(target_os = "ios", test))]
+mod notebook_file;
+#[cfg(any(target_os = "ios", test))]
 mod prediction_text;
 #[cfg(any(target_os = "ios", test))]
 mod project_search;

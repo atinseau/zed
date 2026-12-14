@@ -48,28 +48,27 @@ pub(crate) enum Event {
 fn decode_png<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> std::result::Result<Option<Arc<gpui::RenderImage>>, D::Error> {
+    Ok(png(&String::deserialize(input)?))
+}
+pub(super) fn png(encoded: &str) -> Option<Arc<gpui::RenderImage>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let encoded = String::deserialize(input)?;
-    let result = (|| {
-        if encoded.len() > 524288 {
-            return None;
-        }
-        let bytes = STANDARD.decode(encoded.trim()).ok()?;
-        if image::guess_format(&bytes).ok()? != image::ImageFormat::Png {
-            return None;
-        }
-        let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()?;
-        if u64::from(size.0) * u64::from(size.1) > 1024 * 1024 {
-            return None;
-        }
-        let raster = crate::raster::decode(&bytes).ok()?;
-        Some(Arc::new(gpui::RenderImage::new(raster.frames)))
-    })();
-    Ok(result)
+    if encoded.len() > 524288 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded.trim()).ok()?;
+    if image::guess_format(&bytes).ok()? != image::ImageFormat::Png {
+        return None;
+    }
+    let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if u64::from(size.0) * u64::from(size.1) > 1024 * 1024 {
+        return None;
+    }
+    let raster = crate::raster::decode(&bytes).ok()?;
+    Some(Arc::new(gpui::RenderImage::new(raster.frames)))
 }
 impl super::session_wire::Message for Event {
     fn complete(&self) -> bool {

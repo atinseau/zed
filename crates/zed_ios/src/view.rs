@@ -3,6 +3,8 @@ use super::*;
 pub(super) mod conflicts;
 #[path = "debug_view.rs"]
 mod debug_view;
+#[path = "notebook_view.rs"]
+mod notebook_view;
 #[path = "panes.rs"]
 pub(super) mod panes;
 #[path = "picture.rs"]
@@ -467,6 +469,7 @@ impl Workspace {
                             | "tasks"
                             | "repl"
                             | "debug"
+                            | "notebook"
                             | "toolchain"
                             | "go-line"
                             | "outline"
@@ -1648,6 +1651,9 @@ impl Workspace {
         } else {
             body.child(tabs)
         };
+        if let Some(nb) = active.notebook.as_ref().filter(|n| !n.raw) {
+            return self.notebook_view(content, nb, available, window, cx);
+        }
         if let Some(progress) = self.html_progress() {
             content = content.child(
                 div()
@@ -1895,6 +1901,11 @@ impl Workspace {
                 && (t.conflicts.is_some() || t.base.contains("<<<<<<< "))
         }) {
             commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
+        }
+        if self.tabs.get(self.active).is_some_and(|t| {
+            notebook::matches(&t.path) && t.notebook.as_ref().is_none_or(|n| n.raw)
+        }) {
+            commands.push(("notebook", "file", "Ouvrir le notebook"))
         }
         if self.python_file() {
             commands.push(("repl", "terminal", "Jupyter…"));
@@ -2245,6 +2256,7 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            "notebook" => self.notebook_op(notebook::Op::Open, window, cx),
             "toolchain" => self.open_toolchains(None, window, cx),
             "repl" => self.open_repl(window, cx),
             "debug" => self.open_debug(window, cx),
@@ -3491,7 +3503,9 @@ impl Render for Workspace {
             {
                 top = top.child(self.mode_button(mode, cx));
             }
-            let language = if self.embedded_kind().is_some() {
+            let language = if tab.notebook.as_ref().is_some_and(|n| !n.raw) {
+                SharedString::from("Notebook")
+            } else if self.embedded_kind().is_some() {
                 SharedString::from(languages::suffix(&tab.path).to_ascii_uppercase())
             } else {
                 tab.language_name()
@@ -4438,6 +4452,18 @@ impl Render for Workspace {
                     }
                 },
             ))
+            .capture_action(
+                cx.listener(|w, _: &zed_actions::notebook::OpenNotebook, win, cx| {
+                    if w.form.is_none()
+                        && w.tabs
+                            .get(w.active)
+                            .is_some_and(|t| notebook::matches(&t.path))
+                    {
+                        cx.stop_propagation();
+                        w.notebook_op(notebook::Op::Open, win, cx)
+                    }
+                }),
+            )
             .map(|root| repl_view::bind(root, cx))
             .map(|root| debug_view::bind(root, cx))
             .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {
@@ -4658,6 +4684,7 @@ impl PanelAction {
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
+            Self::File("notebook") => "notebook::OpenNotebook".into(),
             Self::File("toolchain") => "toolchain::Select".into(),
             Self::File("repl") => "repl::Sessions".into(),
             Self::File("debug") => "debugger::Start".into(),

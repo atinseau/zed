@@ -7342,6 +7342,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-nb-") {
+        return notebook_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-repl-") {
         return repl_smoke::run(view, mode, id, cx).await;
     }
@@ -9653,6 +9656,8 @@ mod hint_smoke;
 pub(super) mod merge_smoke;
 #[path = "modal_smoke.rs"]
 mod modal_smoke;
+#[path = "notebook_smoke.rs"]
+mod notebook_smoke;
 #[path = "prediction_smoke.rs"]
 pub(super) mod prediction_smoke;
 #[path = "repl_smoke.rs"]

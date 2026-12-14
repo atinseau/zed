@@ -1,13 +1,13 @@
 ---
 title: Building Zed for iOS
-description: "Guide to checking that Zed compiles for iOS, and how Zed adapts to iOS."
+description: "Guide to building, signing and running Zed on iOS, and how Zed adapts to iOS."
 ---
 
 # Building Zed for iOS
 
 The `zed` crate compiles for iOS devices (`aarch64-apple-ios`) and the iOS simulator (`aarch64-apple-ios-sim`).
 GPUI runs on iOS through `gpui_platform_ios`, which `gpui_platform::current_platform` selects when `target_os = "ios"`.
-There is no script to bundle the app for iOS yet. This page covers compilation only.
+`script/bundle-ios` builds `Zed.app` for the simulator or for devices.
 
 ## Dependencies
 
@@ -38,6 +38,64 @@ script/check-ios
 The script runs `cargo check --package zed` for both iOS targets and passes any extra arguments to Cargo, for example `script/check-ios --keep-going`.
 It sets `IPHONEOS_DEPLOYMENT_TARGET` to `17.0` unless the variable is already set.
 
+## Bundling the app
+
+```sh
+script/bundle-ios                        # simulator, dev profile
+script/bundle-ios -t device -p release   # device, release profile
+```
+
+`-t` selects `simulator` (the default) or `device`, and `-p` selects the Cargo profile: `dev` (the default), `release-fast` or `release`.
+The script generates the licenses like `script/bundle-mac`, runs `cargo build --package zed --bin zed` for the target, and writes the bundle to `target/<target>/<profile directory>/bundle/ios/Zed.app`.
+Dev builds enable `util/debug-embed`, because the app cannot read the assets from the checkout. Every build embeds the assets in the binary, so the bundle holds no other resources.
+
+The bundle takes its name, bundle identifier and icon from the `[package.metadata.bundle-<channel>]` section of `crates/zed/Cargo.toml`, like the macOS bundle, for the channel in `crates/zed/RELEASE_CHANNEL`.
+`crates/zed/resources/ios/Info.plist` declares the scene delegate of GPUI, the `zed` URL scheme, file sharing with the Files app and the supported orientations.
+The script adds the version, the minimum iOS version, the supported platform, the device family and the SDK and Xcode versions.
+`script/ios/app-icon.swift` crops the opaque tile out of the macOS icon, and `actool` compiles it into the asset catalog of the bundle.
+
+## Running in the simulator
+
+```sh
+script/bundle-ios -i booted
+```
+
+`-i` installs the bundle on a booted simulator, given by UDID or `booted`, and launches it. The equivalent commands are:
+
+```sh
+xcrun simctl install booted target/aarch64-apple-ios-sim/debug/bundle/ios/Zed.app
+xcrun simctl launch --console-pty booted dev.zed.Zed-Dev
+```
+
+With `--console-pty`, Zed logs to the terminal. Otherwise it writes `Library/Logs/Zed/Zed.log` in the data container of the app, which `xcrun simctl get_app_container booted dev.zed.Zed-Dev data` prints.
+Arguments after the bundle identifier reach Zed like command line arguments, for example a folder and a file of the app container to open.
+
+## Signing for devices
+
+Device bundles are signed with the identity in `ZED_IOS_SIGNING_IDENTITY` and the provisioning profile in `ZED_IOS_PROVISIONING_PROFILE`:
+
+```sh
+security find-identity -v -p codesigning
+ZED_IOS_SIGNING_IDENTITY="Apple Development: Jane Doe" \
+ZED_IOS_PROVISIONING_PROFILE=~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/<UUID>.mobileprovision \
+  script/bundle-ios -t device
+```
+
+The script checks that the profile is an iOS profile, that it has not expired, that it allows the bundle identifier and that it contains the certificate of the identity.
+It expands the variables of `crates/zed/resources/ios/zed.entitlements` with the team of the profile, takes `get-task-allow` from the profile, and embeds the profile in the bundle.
+Without these variables, the device bundle is signed ad hoc and cannot be installed on a device. Simulator bundles are always signed ad hoc.
+The script never installs anything on a device.
+
+## Local projects
+
+An iOS app reads and writes files in its own container only. The `Documents` folder of the container appears in the Files app under the name of the app, thanks to `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`, so local projects live there.
+When Zed has no workspace to restore at launch, it opens that folder as a project instead of an empty window.
+Otherwise Zed restores the last session, and opens the paths and `zed://` URLs it receives, as on the desktop.
+
+GPUI has no iOS file picker yet: `prompt_for_paths` and `prompt_for_new_path` fail. Zed then shows the error and falls back to its own path prompt, as it does when the system prompt fails on Linux.
+
+iOS moves the data container of an app when the app is reinstalled or updated. Zed stores absolute paths in its database, so a session from before an update points to the old container and is not restored.
+
 ## How Zed adapts to iOS
 
 An iOS app runs in a sandbox. It cannot spawn processes, write outside its container, or replace its own bundle, and the App Store installs its updates.
@@ -48,6 +106,15 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | --- | --- | --- |
 | `crates/zed` (`main.rs`, `zed.rs`, `reliability.rs`) | The `crashes` crate is not a dependency. Zed installs no crash handler and uploads no minidumps, neither its own nor those of a remote server. | `minidump-writer` and `crash-handler` have no iOS backend. iOS reports crashes through MetricKit. |
 | `crates/zed/src/main.rs` | The single instance check always succeeds. | iOS runs at most one instance of an app. |
+| `crates/zed/src/main.rs` | Zed loads no login shell environment at launch, and opens the `Documents` folder of the app when it has no workspace to restore. | An app cannot spawn a shell, and its local files live in its container. |
+| `crates/zed/build.rs` | The binary links with `-ObjC`, as on macOS, and without the macOS frameworks. | WebRTC adds methods to UIKit classes in Objective-C categories, which the linker drops otherwise. iOS has no ScreenCaptureKit. |
+| `crates/paths` | Data, logs and caches use `~/Library/Application Support/Zed`, `~/Library/Logs/Zed` and `~/Library/Caches/Zed` as on macOS. The configuration lives in `~/Library/Application Support/Zed/config`. `paths::documents_dir` returns the `Documents` folder. | An app can only write to its container, where `~/.config` and `~/.cache` are not writable on a device. |
+| `crates/settings`, `crates/ui` | The default keymap is `default-macos.json`, with the macOS base keymaps and overrides, and Option is named "option". | Hardware keyboards for iOS have the Apple layout with Command and Option. |
+| `crates/editor`, `crates/workspace`, `crates/project_panel`, `crates/terminal` | Option copies a dragged selection, tab or file, and Option types characters in the terminal unless `option_as_meta` is set, as on macOS. | Same Apple keyboard conventions. |
+| `crates/project/src/environment.rs` | A local directory has an empty shell environment. | An app cannot spawn a shell. |
+| `crates/project_panel` | The "Trash" menu item is absent for local projects. | An iOS app has no trash for its files. |
+| `crates/workspace` | The error about a database changed by a newer version of Zed offers "Dismiss" instead of "Check for Updates". | The App Store updates the app. |
+| `crates/workspace/src/workspace.rs` (`client_side_decorations`) | The window content stays inside the safe area that GPUI reports, and the reserved areas show the title bar background. Desktop windows report no safe area, so nothing changes there. | The status bar, the camera housing and the home indicator cover parts of the screen. |
 | `crates/zed` (`zed.rs`, `app_menus.rs`) | The `install_cli` crate is not a dependency. The "Install CLI" menu item and the `cli: install cli binary` and `cli: register zed scheme` actions are absent. | An app cannot write to `/usr/local/bin`, and it declares its URL schemes in `Info.plist`. |
 | `crates/auto_update`, `crates/zed/src/zed/app_menus.rs` | Zed does not poll for updates, and the "Check for Updates" menu item and action are absent. The updater still downloads `remote_server` binaries for remote projects. | An app cannot replace its own bundle. TestFlight and the App Store update it. |
 | `crates/zed/src/zed.rs` | The file watcher is not probed at startup, as on macOS. | Native file watching uses kqueue, which every iOS app can use. |
@@ -60,3 +127,12 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/client/src/telemetry.rs` | Telemetry reports the OS as "iOS" with the version from `NSProcessInfo`, as on macOS. | iOS is a separate operating system with its own versions. |
 
 The `cli` crate stays in the iOS build for its request types. On iOS, no other process can hand a command line request to Zed, so the iOS `Info.plist` must not declare the `zed-cli` URL scheme.
+
+## Gaps in GPUI
+
+These iOS behaviors depend on GPUI, which Zed takes from `zed-industries/gpui`:
+
+- `PlatformInfo::is_mac` is false on iOS, so `Modifiers::secondary` and `Modifiers::secondary_key` in `gpui/src/platform/keystroke.rs` use Control instead of Command. With a hardware keyboard, Control-click goes to a definition where Command-click does on macOS.
+- `prompt_for_paths` and `prompt_for_new_path` of `gpui_platform_ios` fail with "not yet implemented", so Zed uses its own path prompt.
+- `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so the "Reveal in File Manager" and "Open in Default App" items of the project panel have no effect.
+- `gpui_platform_ios` connects one window scene with one window.

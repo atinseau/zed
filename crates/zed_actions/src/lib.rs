@@ -590,6 +590,18 @@ pub mod agent {
     actions!(
         agent,
         [
+            /// Opens the agent diff view to review changes.
+            OpenAgentDiff,
+            /// Keeps the current suggestion or change.
+            Keep,
+            /// Rejects the current suggestion or change.
+            Reject,
+            /// Rejects all suggestions or changes.
+            RejectAll,
+            /// Undoes the most recent reject operation, restoring the rejected changes.
+            UndoLastReject,
+            /// Keeps all suggestions or changes.
+            KeepAll,
             /// Opens the agent settings UI.
             #[action(deprecated_aliases = ["agent::OpenConfiguration"])]
             OpenSettings,

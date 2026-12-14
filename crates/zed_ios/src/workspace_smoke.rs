@@ -2359,6 +2359,9 @@ thread_local! {
 
 pub(super) fn locate_agent(controls: gpui::Div, apply: bool) -> gpui::Div {
     controls.on_children_prepainted(move |bounds, _, _| {
+        if apply {
+            review_smoke::MENU.set(bounds.first().map(|b| b.center()));
+        }
         if let Some(button) = bounds.last() {
             assert!(button.size.height >= px(44.) && button.size.width >= px(44.));
             let mut buttons = AGENT_BUTTONS.get();
@@ -7341,6 +7344,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-rv-") {
+        return review_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-ap-") {
         return profile_smoke::run(view, mode, id, cx).await;
     }
@@ -9666,6 +9672,8 @@ pub(super) mod prediction_smoke;
 pub(super) mod profile_smoke;
 #[path = "repl_smoke.rs"]
 mod repl_smoke;
+#[path = "review_smoke.rs"]
+pub(super) mod review_smoke;
 #[path = "task_smoke.rs"]
 pub(super) mod task_smoke;
 #[path = "toolchain_smoke.rs"]

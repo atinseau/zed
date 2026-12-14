@@ -83,7 +83,9 @@ pub use thread_import::{
     AcpThreadImportOnboarding, CrossChannelImportOnboarding, ThreadImportModal,
     channels_with_threads, import_threads_from_other_channels,
 };
-pub use zed_actions::agent::CycleFavoriteModels;
+pub use zed_actions::agent::{
+    CycleFavoriteModels, Keep, KeepAll, OpenAgentDiff, Reject, RejectAll, UndoLastReject,
+};
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
 
 pub(crate) fn resolve_agent_image(
@@ -303,24 +305,12 @@ actions!(
         ChatWithFollow,
         /// Opens the active thread as a markdown file.
         OpenActiveThreadAsMarkdown,
-        /// Opens the agent diff view to review changes.
-        OpenAgentDiff,
         /// Copies the current thread to the clipboard as JSON for debugging.
         CopyThreadToClipboard,
         /// Loads a thread from the clipboard JSON for debugging.
         LoadThreadFromClipboard,
         /// Reruns the rules-to-skills migration.
         RerunRulesToSkillsMigration,
-        /// Keeps the current suggestion or change.
-        Keep,
-        /// Rejects the current suggestion or change.
-        Reject,
-        /// Rejects all suggestions or changes.
-        RejectAll,
-        /// Undoes the most recent reject operation, restoring the rejected changes.
-        UndoLastReject,
-        /// Keeps all suggestions or changes.
-        KeepAll,
         /// Allow this operation only this time.
         AllowOnce,
         /// Allow this operation and remember the choice.

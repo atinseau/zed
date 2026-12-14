@@ -1,6 +1,6 @@
 use super::agent_access::Permission;
 use super::*;
-use crate::agent_review::{Input, MAX_BYTES, Review};
+use crate::agent_review::{Decision, Input, MAX_BYTES, Review};
 use crate::agent_tools;
 use serde_json::json;
 
@@ -32,6 +32,9 @@ pub(super) struct Thread {
     pub shown: usize,
     pub namespace: Option<String>,
     pub proposal: Option<Proposal>,
+    // In-memory only. A new turn or a permission change expires the undo.
+    pub rejected: Option<Proposal>,
+    pub review_menu: bool,
     pub pending: Option<Pending>,
     pub retry: Option<(String, bool)>,
     pub attachments: Vec<gpui::EntityId>,
@@ -278,7 +281,64 @@ fn run_request(
     Ok((answer, change))
 }
 
+pub(super) const REVIEWS: [(&str, &str, Decision); 5] = [
+    ("agent::Keep", "Garder la sélection", Decision::Keep),
+    ("agent::Reject", "Refuser la sélection", Decision::Reject),
+    ("agent::KeepAll", "Tout garder", Decision::KeepAll),
+    ("agent::RejectAll", "Tout refuser", Decision::RejectAll),
+    (
+        "agent::UndoLastReject",
+        "Annuler le dernier refus",
+        Decision::Undo,
+    ),
+];
+
+impl Thread {
+    pub(super) fn review_target(&self, decision: Decision) -> Option<uuid::Uuid> {
+        if self.profiles.is_some()
+            || self.library.is_some()
+            || self.record.archived
+            || self.pending.is_some()
+        {
+            return None;
+        }
+        let p = if decision == Decision::Undo {
+            self.proposal
+                .as_ref()
+                .or(self.rejected.as_ref())
+                .filter(|p| p.review.can_undo())?
+        } else {
+            self.proposal.as_ref()?
+        };
+        Some(p.id)
+    }
+}
+
 impl Workspace {
+    pub(super) fn review_command(
+        &mut self,
+        command: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_some() {
+            return;
+        }
+        let Some(t) = self.tabs.get(self.active).map(|t| &t.thread) else {
+            return;
+        };
+        if command == "agent::OpenAgentDiff" && t.proposal.is_some() {
+            self.tabs[self.active].thread.review_menu = false;
+            self.show_review(window, cx);
+        } else if let Some((_, _, op)) = REVIEWS.iter().find(|(name, _, _)| *name == command)
+            && let Some(id) = t.review_target(*op)
+        {
+            self.review_action(id, *op, window, cx);
+        } else {
+            self.message("Aucune modification à examiner", true, cx);
+        }
+    }
+
     pub(super) fn toggle_attachment(
         &mut self,
         owner: gpui::EntityId,
@@ -390,6 +450,8 @@ impl Workspace {
         }
         let url = endpoint(self.settings.endpoint())?;
         let id = uuid::Uuid::new_v4();
+        tab.thread.rejected = None;
+        tab.thread.review_menu = false;
         tab.thread.record.profile = profile;
         tab.thread.profiles = None;
         let input = Request {
@@ -564,31 +626,86 @@ impl Workspace {
         }
     }
 
+    pub(super) fn show_review(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.panel = Panel::Agent;
+        self.sidebar = true;
+        self.compact_panel = true;
+        win.focus(&self.agent_focus, cx);
+        win.dismiss_virtual_keyboard();
+        cx.notify();
+    }
+
+    pub(super) fn review_action(
+        &mut self,
+        id: uuid::Uuid,
+        decision: Decision,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.resolve_review(id, decision, win, cx) {
+            self.message(error.to_string(), true, cx);
+        }
+    }
+
+    #[cfg(target_env = "sim")]
     pub(super) fn apply_proposal(
         &mut self,
         id: uuid::Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.resolve_review(id, Decision::Finish, window, cx)
+    }
+
+    fn resolve_review(
+        &mut self,
+        id: uuid::Uuid,
+        decision: Decision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         ensure!(
-            !self.busy && !self.html_format_pending(),
+            !self.busy && !self.html_format_pending() && self.form.is_none(),
             "Opération en cours"
         );
-        let proposal = self
-            .tabs
-            .get(self.active)
-            .and_then(|t| t.thread.proposal.as_ref())
+        let thread = &self.tabs.get(self.active).context("Fichier fermé")?.thread;
+        ensure!(
+            thread.library.is_none()
+                && thread.pending.is_none()
+                && !thread.record.archived
+                && thread.profiles.is_none(),
+            "Conversation indisponible"
+        );
+        let proposal = thread
+            .proposal
+            .as_ref()
+            .or_else(|| {
+                if decision == Decision::Undo {
+                    thread.rejected.as_ref()
+                } else {
+                    None
+                }
+            })
             .filter(|p| p.id == id)
             .context("Proposition expirée")?;
-        let (selected, total) = proposal.review.counts();
-        ensure!(selected > 0, "Sélectionnez un bloc");
+        let (selected, _) = proposal.review.counts();
+        match decision {
+            Decision::Undo => {
+                ensure!(proposal.review.can_undo(), "Aucun refus à annuler");
+                self.profile_policy(true)?;
+            }
+            Decision::Keep | Decision::Reject | Decision::Finish => {
+                ensure!(selected > 0, "Sélectionnez un bloc")
+            }
+            _ => {}
+        }
         // Resolve every selected buffer before opening the first transaction.
         // Reopening the same path does not restore its previous identity.
         let mut plan = Vec::new();
         for file in &proposal.review.files {
-            if !file.blocks.iter().any(|block| block.selected) {
+            let Some(batch) = file.plan(decision)? else {
                 continue;
-            }
+            };
             let target = proposal
                 .targets
                 .get(file.input.id)
@@ -600,7 +717,7 @@ impl Workspace {
                 .with_context(|| format!("{} a été fermé ou renommé", file.input.path))?;
             tab.editor.update(cx, |editor, cx| {
                 ensure!(
-                    editor.text(cx) == file.input.text,
+                    editor.text(cx) == batch.expected,
                     "{} a changé. Relancez la demande.",
                     tab.path
                 );
@@ -611,21 +728,16 @@ impl Workspace {
                 );
                 anyhow::Ok(())
             })?;
-            plan.push((tab.editor.clone(), file));
+            plan.push((tab.editor.clone(), batch));
         }
-        for (buffer, file) in plan {
-            let edits = file
-                .blocks
-                .iter()
-                .filter(|block| block.selected)
-                .flat_map(|b| &b.edits)
-                .map(|(range, text)| {
-                    (
-                        editor::MultiBufferOffset(range.start)
-                            ..editor::MultiBufferOffset(range.end),
-                        text.as_str(),
-                    )
-                });
+        let modified = !plan.is_empty();
+        for (buffer, batch) in plan {
+            let edits = batch.edits.into_iter().map(|(range, text)| {
+                (
+                    editor::MultiBufferOffset(range.start)..editor::MultiBufferOffset(range.end),
+                    text,
+                )
+            });
             buffer.update(cx, |editor, cx| {
                 editor.finalize_last_transaction(cx);
                 editor.transact(window, cx, |editor, _, cx| editor.edit(edits, cx));
@@ -633,14 +745,41 @@ impl Workspace {
             });
         }
         let thread = &mut self.tabs[self.active].thread;
-        thread.proposal = None;
+        let mut proposal = thread
+            .proposal
+            .take()
+            .or_else(|| thread.rejected.take())
+            .context("Proposition expirée")?;
+        proposal.review.decide(decision);
+        // A second tap from a previous layout must never resolve another batch.
+        proposal.id = uuid::Uuid::new_v4();
+        let (_, remaining) = proposal.review.counts();
+        let (kept, total) = proposal.review.progress();
+        thread.review_menu = false;
+        thread.options = false;
+        thread.rejected = None;
+        if remaining > 0 {
+            thread.proposal = Some(proposal);
+        } else if proposal.review.can_undo() {
+            thread.rejected = Some(proposal);
+        }
         if let Some((_, answer)) = thread.record.turns.last_mut() {
-            *answer = format!("Blocs appliqués aux brouillons · {selected}/{total}");
+            *answer = if remaining > 0 {
+                format!("Revue en cours · {kept}/{total} appliqués · {remaining} à examiner")
+            } else if kept == 0 {
+                "Modification refusée".to_owned()
+            } else {
+                format!("Blocs appliqués aux brouillons · {kept}/{total}")
+            };
         }
         self.save_thread(self.tabs[self.active].editor.entity_id(), cx);
-        self.compact_panel = false;
-        self.focus(window, cx);
-        self.message("Brouillons modifiés · Annuler par fichier", false, cx);
+        if remaining == 0 && modified {
+            self.compact_panel = false;
+            self.focus(window, cx);
+            self.message("Brouillons modifiés · Annuler par fichier", false, cx);
+        } else {
+            self.show_review(window, cx);
+        }
         Ok(())
     }
 }

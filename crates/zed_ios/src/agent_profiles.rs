@@ -211,6 +211,9 @@ impl Workspace {
             "Limite de projets atteinte"
         );
         self.settings.agent_profiles.insert(key, next);
+        for tab in &mut self.tabs {
+            tab.thread.rejected = None;
+        }
         self.settings.checkpoint(cx);
         Ok(())
     }
@@ -300,6 +303,7 @@ impl Workspace {
                 let read = readable(profile);
                 let tab = &mut self.tabs[self.active];
                 let owner = tab.editor.entity_id();
+                tab.thread.rejected = None;
                 tab.thread.record.profile = id;
                 tab.thread.explore = read;
                 tab.thread.retry = None;

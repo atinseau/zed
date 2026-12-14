@@ -539,6 +539,19 @@ impl Workspace {
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
+            if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
+                if t.proposal.is_some() {
+                    push(
+                        "Examiner les modifications de l’agent",
+                        PanelAction::File("agent::OpenAgentDiff"),
+                    );
+                }
+                for (name, label, decision) in agent::REVIEWS {
+                    if t.review_target(decision).is_some() {
+                        push(label, PanelAction::File(name));
+                    }
+                }
+            }
             push(
                 "Choisir le profil de l’agent",
                 PanelAction::File("agent-select-profile"),
@@ -2271,6 +2284,7 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            name if name.starts_with("agent::") => self.review_command(name, window, cx),
             "agent-select-profile" | "agent-manage-profiles" => {
                 self.panel = Panel::Agent;
                 self.sidebar = true;
@@ -3570,11 +3584,17 @@ impl Render for Workspace {
         }
         let mut center = div().flex().flex_1().min_h_0();
         // Compact panels replace the editor. Keep a non-text dispatch target
-        // while the agent is open in compact mode or its profile picker is active.
+        // in compact mode. A side-by-side diff only takes keyboard focus
+        // on explicit review, allowing the user to return to the editor.
+        let reviewing = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.thread.proposal.is_some());
         let agent_panel = show_panel
             && self.form.is_none()
             && self.panel == Panel::Agent
             && (!wide
+                || (reviewing && self.agent_focus.is_focused(window))
                 || self
                     .tabs
                     .get(self.active)
@@ -3643,7 +3663,30 @@ impl Render for Workspace {
                 .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
             center = center.child(panel.when(agent_panel, |p| {
                 p.track_focus(&self.agent_focus)
-                    .key_context("DuoAgent")
+                    .key_context(if reviewing {
+                        "DuoAgent DuoAgentDiff"
+                    } else {
+                        "DuoAgent"
+                    })
+                    .on_action(cx.listener(|w, _: &zed_actions::agent::Keep, win, cx| {
+                        w.review_command("agent::Keep", win, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &zed_actions::agent::Reject, win, cx| {
+                        w.review_command("agent::Reject", win, cx)
+                    }))
+                    .on_action(cx.listener(|w, _: &zed_actions::agent::KeepAll, win, cx| {
+                        w.review_command("agent::KeepAll", win, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|w, _: &zed_actions::agent::RejectAll, win, cx| {
+                            w.review_command("agent::RejectAll", win, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &zed_actions::agent::UndoLastReject, win, cx| {
+                            w.review_command("agent::UndoLastReject", win, cx)
+                        }),
+                    )
                     .on_action(cx.listener(
                         |w, _: &agent_profiles::ToggleProfileSelector, win, cx| {
                             let open = w
@@ -3804,6 +3847,16 @@ impl Render for Workspace {
             ))
             .when(self.tabs.get(self.active).is_some(), |d| {
                 predictions::actions(panes::actions(d, cx), cx)
+                    .capture_action(cx.listener(
+                        |w, _: &zed_actions::agent::OpenAgentDiff, win, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.review_command("agent::OpenAgentDiff", win, cx);
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
                     .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
                         if w.form.is_none() {
                             cx.stop_propagation();
@@ -4826,6 +4879,12 @@ impl PanelAction {
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
             Self::File("forward") => Some("⌃⇧−"),
+            Self::File("agent::OpenAgentDiff") => Some("⌃⇧R"),
+            Self::File("agent::Keep") => Some("⌘Y"),
+            Self::File("agent::Reject") => Some("⌥⌘Z"),
+            Self::File("agent::KeepAll") => Some("⌥⇧Y"),
+            Self::File("agent::RejectAll") => Some("⌥⇧Z"),
+            Self::File("agent::UndoLastReject") => Some("⌥⇧U"),
             Self::File(command) if command.contains("::") => command.into(),
             Self::File(command) if Method::from_command(command).is_some() => {
                 Method::from_command(command)

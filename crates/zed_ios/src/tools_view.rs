@@ -776,6 +776,21 @@ impl Workspace {
             if !thread.error.is_empty() {
                 list = list.child(note(thread.error.clone(), ORANGE));
             }
+            if let Some(id) = thread.review_target(crate::agent_review::Decision::Undo) {
+                panel = panel.child(
+                    button(
+                        cx,
+                        "agent-undo-refusal",
+                        "undo",
+                        "Annuler le dernier refus",
+                        BLUE,
+                        move |w, win, cx| {
+                            w.review_action(id, crate::agent_review::Decision::Undo, win, cx)
+                        },
+                    )
+                    .h(px(44.)),
+                );
+            }
             if thread.retry.is_some() {
                 let retry = div().child(
                     button(
@@ -1144,32 +1159,43 @@ impl Workspace {
         }
         let id = change.id;
         let (selected, total) = change.review.counts();
+        use crate::agent_review::Decision;
+        let menu = self.tabs[self.active].thread.review_menu;
         let controls = row()
             .flex_none()
             .justify_around()
             .child(
                 button(
                     cx,
-                    "agent-reject",
-                    "close",
-                    "Refuser",
-                    MUTED,
-                    move |this, _, cx| {
-                        if let Some(tab) = this.tabs.get_mut(this.active)
-                            && tab.thread.proposal.as_ref().is_some_and(|p| p.id == id)
+                    "agent-review-options",
+                    if menu { "close" } else { "ellipsis" },
+                    "Revue",
+                    BLUE,
+                    move |w, _, cx| {
+                        if let Some(t) = w.tabs.get_mut(w.active).map(|t| &mut t.thread)
+                            && t.proposal.as_ref().is_some_and(|p| p.id == id)
                         {
-                            tab.thread.proposal = None;
-                            if let Some((_, answer)) = tab.thread.record.turns.last_mut() {
-                                *answer = "Modification refusée".to_owned();
-                            }
-                            let owner = tab.editor.entity_id();
-                            this.save_thread(owner, cx);
+                            t.review_menu = !menu;
                             cx.notify();
                         }
                     },
                 )
                 .h(px(44.)),
             )
+            .when(change.review.can_undo(), |r| {
+                r.child(
+                    button(
+                        cx,
+                        "agent-undo-refusal",
+                        "undo",
+                        "",
+                        BLUE,
+                        move |w, win, cx| w.review_action(id, Decision::Undo, win, cx),
+                    )
+                    .h(px(44.))
+                    .min_w(px(44.)),
+                )
+            })
             .child(
                 button(
                     cx,
@@ -1177,16 +1203,15 @@ impl Workspace {
                     "check",
                     "Appliquer",
                     if selected > 0 { GREEN } else { MUTED },
-                    move |this, window, cx| {
-                        if let Err(error) = this.apply_proposal(id, window, cx) {
-                            this.message(error.to_string(), true, cx);
-                        }
-                    },
+                    move |w, win, cx| w.review_action(id, Decision::Finish, win, cx),
                 )
                 .h(px(44.)),
             );
         #[cfg(target_env = "sim")]
-        let controls = if self.touch_test {
+        let testing_review = self.touch_test
+            || std::env::var("ZED_IOS_RECOVERY_STAGE").is_ok_and(|s| s.starts_with("tree-rv-"));
+        #[cfg(target_env = "sim")]
+        let controls = if testing_review {
             workspace_smoke::locate_agent(controls, true)
         } else {
             controls
@@ -1212,16 +1237,67 @@ impl Workspace {
                     ),
             );
         }
-        if let Some(prompt) = prompt {
+        if menu {
+            let mut options = div()
+                .id("review-menu")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
+            for (name, title, action) in agent::REVIEWS {
+                if action == Decision::Undo {
+                    continue;
+                }
+                let keep = matches!(action, Decision::Keep | Decision::KeepAll);
+                let enabled =
+                    selected > 0 || matches!(action, Decision::KeepAll | Decision::RejectAll);
+                let entry = div().child(
+                    button(
+                        cx,
+                        name,
+                        if keep { "check" } else { "close" },
+                        title,
+                        if !enabled {
+                            MUTED
+                        } else if keep {
+                            GREEN
+                        } else {
+                            0xffb3ae
+                        },
+                        move |w, win, cx| w.review_action(id, action, win, cx),
+                    )
+                    .h(px(44.))
+                    .justify_start()
+                    .w_full(),
+                );
+                #[cfg(target_env = "sim")]
+                let entry = if testing_review && action == Decision::Reject {
+                    workspace_smoke::review_smoke::mark(entry)
+                } else {
+                    entry
+                };
+                options = options.child(entry);
+            }
+            return panel.child(options.child(note("Garder modifie les brouillons. Appliquer termine la revue et refuse les blocs décochés.", MUTED)));
+        }
+        if let Some(prompt) = prompt
+            && prompt != &self.tabs[self.active].thread.record.title
+        {
             list = list.child(note(prompt.clone(), MUTED));
         }
         let mut index = 0;
         for (file_index, file) in change.review.files.iter().enumerate() {
-            let combined = total > 1 && file.blocks.len() == 1;
+            let remaining = file.blocks.iter().filter(|b| b.pending()).count();
+            if remaining == 0 {
+                continue;
+            }
+            let combined = total > 1 && remaining == 1;
             if !combined {
                 list = list.child(note(file.input.path.clone(), BLUE));
             }
             for (block_index, block) in file.blocks.iter().enumerate() {
+                if !block.pending() {
+                    continue;
+                }
                 if total > 1 {
                     let toggle =
                         row()
@@ -1241,14 +1317,18 @@ impl Workspace {
                                     format!("Bloc {}", block_index + 1)
                                 },
                             ))
-                            .child(if block.selected { "Retenu" } else { "Ignoré" })
+                            .child(if block.selected {
+                                "Coché"
+                            } else {
+                                "Décoché"
+                            })
                             .text_color(rgb(if block.selected { TEXT } else { MUTED }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_review(id, |r| r.toggle(file_index, block_index), cx)
                             }));
                     let controls = row().child(toggle);
                     #[cfg(target_env = "sim")]
-                    let controls = if self.touch_test && index == 0 {
+                    let controls = if testing_review && index == 0 {
                         workspace_smoke::locate_agent(controls, false)
                     } else {
                         controls

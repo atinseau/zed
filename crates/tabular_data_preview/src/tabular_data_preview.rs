@@ -223,6 +223,7 @@ impl Render for TabularDataPreviewPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(match &self.parse_error {
             Some(error) => div()
+                .track_focus(&self.focus_handle(cx))
                 .size_full()
                 .flex()
                 .items_center()
@@ -554,6 +555,54 @@ mod tests {
         }
         .await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[gpui::test]
+    async fn test_preview_keeps_focus_while_showing_parse_error(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "records.jsonl": "{\"name\":\"Ada\"}\n{\n" }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/records.jsonl"), cx)
+            })
+            .await
+            .unwrap();
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx))
+        });
+        let (pane, preview) = workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            TabularDataPreviewPane::open_preview_in_pane(editor.clone(), pane.clone(), window, cx);
+            let preview = pane
+                .read(cx)
+                .items_of_type::<TabularDataPreviewPane>()
+                .next();
+            (pane, preview)
+        });
+        let preview = preview.expect("preview did not open");
+        cx.condition(&preview, |preview, _| {
+            !preview.is_parsing && preview.parse_error.is_some()
+        })
+        .await;
+
+        cx.update(|window, cx| window.focus(&preview.focus_handle(cx), cx));
+        cx.run_until_parked();
+
+        // The error message replaces the table, so it must keep the item's focus
+        // handle in the element tree. Otherwise the pane loses focus and its actions.
+        cx.update(|window, cx| {
+            assert!(preview.focus_handle(cx).contains_focused(window, cx));
+            assert!(pane.focus_handle(cx).contains_focused(window, cx));
+        });
     }
 
     fn init_test(cx: &mut TestAppContext) {

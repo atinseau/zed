@@ -321,7 +321,8 @@ async fn load_directory_shell_environment(
     load_direnv: DirenvSettings,
     tx: mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<HashMap<String, String>> {
-    if let DirenvSettings::Disabled = load_direnv {
+    // An iOS app cannot spawn a shell, so a local directory has no shell environment.
+    if cfg!(target_os = "ios") || matches!(load_direnv, DirenvSettings::Disabled) {
         return Ok(HashMap::default());
     }
 

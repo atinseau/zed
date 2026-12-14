@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use futures::{
-    AsyncReadExt as _, FutureExt as _, StreamExt as _,
+    AsyncRead, AsyncReadExt as _, AsyncWrite, FutureExt as _, StreamExt as _,
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
 };
 use gpui::{AppContext as _, AsyncApp, Task};
@@ -148,14 +148,48 @@ fn parse_home_dir(output: &str) -> Option<String> {
 fn handle_rpc_messages_over_child_process_stdio(
     mut remote_proxy_process: Child,
     incoming_tx: UnboundedSender<Envelope>,
+    outgoing_rx: UnboundedReceiver<Envelope>,
+    connection_activity_tx: Sender<()>,
+    cx: &AsyncApp,
+) -> Task<Result<i32>> {
+    let child_stderr = remote_proxy_process.stderr.take().unwrap();
+    let child_stdout = remote_proxy_process.stdout.take().unwrap();
+    let child_stdin = remote_proxy_process.stdin.take().unwrap();
+    let exit_status = async move {
+        let exit_status = remote_proxy_process.status().await?;
+        let status = exit_status.code().unwrap_or_else(|| {
+            #[cfg(unix)]
+            let status = std::os::unix::process::ExitStatusExt::signal(&exit_status).unwrap_or(1);
+            #[cfg(not(unix))]
+            let status = 1;
+            status
+        });
+        anyhow::Ok(status)
+    };
+    handle_rpc_messages_over_stdio(
+        child_stdin,
+        child_stdout,
+        child_stderr,
+        exit_status,
+        incoming_tx,
+        outgoing_rx,
+        connection_activity_tx,
+        cx,
+    )
+}
+
+/// Exchanges messages with the proxy of the remote server through its standard streams, and
+/// returns its exit status once one of the streams closes.
+fn handle_rpc_messages_over_stdio(
+    mut proxy_stdin: impl AsyncWrite + Unpin + Send + 'static,
+    mut proxy_stdout: impl AsyncRead + Unpin + Send + 'static,
+    mut proxy_stderr: impl AsyncRead + Unpin + Send + 'static,
+    exit_status: impl Future<Output = Result<i32>> + Send + 'static,
+    incoming_tx: UnboundedSender<Envelope>,
     mut outgoing_rx: UnboundedReceiver<Envelope>,
     mut connection_activity_tx: Sender<()>,
     cx: &AsyncApp,
 ) -> Task<Result<i32>> {
-    let mut child_stderr = remote_proxy_process.stderr.take().unwrap();
-    let mut child_stdout = remote_proxy_process.stdout.take().unwrap();
-    let mut child_stdin = remote_proxy_process.stdin.take().unwrap();
-
     let mut stdin_buffer = Vec::new();
     let mut stdout_buffer = Vec::new();
     let mut stderr_buffer = Vec::new();
@@ -163,7 +197,7 @@ fn handle_rpc_messages_over_child_process_stdio(
 
     let stdin_task = cx.background_spawn(async move {
         while let Some(outgoing) = outgoing_rx.next().await {
-            write_message(&mut child_stdin, &mut stdin_buffer, outgoing).await?;
+            write_message(&mut proxy_stdin, &mut stdin_buffer, outgoing).await?;
         }
         anyhow::Ok(())
     });
@@ -173,19 +207,19 @@ fn handle_rpc_messages_over_child_process_stdio(
         async move {
             loop {
                 stdout_buffer.resize(MESSAGE_LEN_SIZE, 0);
-                let len = child_stdout.read(&mut stdout_buffer).await?;
+                let len = proxy_stdout.read(&mut stdout_buffer).await?;
 
                 if len == 0 {
                     return anyhow::Ok(());
                 }
 
                 if len < MESSAGE_LEN_SIZE {
-                    child_stdout.read_exact(&mut stdout_buffer[len..]).await?;
+                    proxy_stdout.read_exact(&mut stdout_buffer[len..]).await?;
                 }
 
                 let message_len = message_len_from_buffer(&stdout_buffer);
                 let envelope =
-                    read_message_with_len(&mut child_stdout, &mut stdout_buffer, message_len)
+                    read_message_with_len(&mut proxy_stdout, &mut stdout_buffer, message_len)
                         .await?;
                 connection_activity_tx.try_send(()).ok();
                 incoming_tx.unbounded_send(envelope).ok();
@@ -197,7 +231,7 @@ fn handle_rpc_messages_over_child_process_stdio(
         loop {
             stderr_buffer.resize(stderr_offset + 1024, 0);
 
-            let len = child_stderr
+            let len = proxy_stderr
                 .read(&mut stderr_buffer[stderr_offset..])
                 .await?;
             if len == 0 {
@@ -243,14 +277,7 @@ fn handle_rpc_messages_over_child_process_stdio(
                 result.context("stderr")
             }
         };
-        let exit_status = remote_proxy_process.status().await?;
-        let status = exit_status.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            let status = std::os::unix::process::ExitStatusExt::signal(&exit_status).unwrap_or(1);
-            #[cfg(not(unix))]
-            let status = 1;
-            status
-        });
+        let status = exit_status.await?;
         match result {
             Ok(_) => Ok(status),
             Err(error) => Err(error),

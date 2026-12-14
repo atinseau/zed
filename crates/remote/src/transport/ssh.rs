@@ -184,10 +184,10 @@ struct SshSocket {
     _proxy: askpass::PasswordProxy,
 }
 
-struct RemoteEnvironment {
-    shell: String,
-    platform: RemotePlatform,
-    os_version: Option<String>,
+pub(super) struct RemoteEnvironment {
+    pub shell: String,
+    pub platform: RemotePlatform,
+    pub os_version: Option<String>,
 }
 
 impl RemoteEnvironment {
@@ -610,10 +610,11 @@ impl RemoteConnection for SshRemoteConnection {
         let dest_path_str = dest_path.to_string();
         let src_path_display = src_path.display().to_string();
 
-        let mut sftp_command = self.build_sftp_command();
+        let mut sftp_command = self.socket.build_sftp_command();
         sftp_command.kill_on_drop(true);
         let mut scp_command =
-            self.build_scp_command(&src_path, &dest_path_str, Some(&["-C", "-r"]));
+            self.socket
+                .build_scp_command(&src_path, &dest_path_str, Some(&["-C", "-r"]));
         scp_command.kill_on_drop(true);
 
         cx.background_spawn(async move {
@@ -623,7 +624,7 @@ impl RemoteConnection for SshRemoteConnection {
             // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
             // This is for example the case on Windows as evidenced by this implementation snippet:
             // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-            if Self::is_sftp_available().await {
+            if SshSocket::is_sftp_available().await {
                 log::debug!("using SFTP for directory upload");
                 let mut child = sftp_command.spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
@@ -671,48 +672,21 @@ impl RemoteConnection for SshRemoteConnection {
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Task<Result<i32>> {
-        const VARS: [&str; 3] = ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"];
         delegate.set_status(Some("Starting proxy"), cx);
 
         let Some(remote_binary_path) = self.remote_binary_path.clone() else {
             return Task::ready(Err(anyhow!("Remote binary path not set")));
         };
 
-        let mut ssh_command = if self.ssh_platform.os.is_windows() {
-            // TODO: Set the `VARS` environment variables, we do not have `env` on windows
-            // so this needs a different approach
-            let mut proxy_args = vec![];
-            proxy_args.push("proxy".to_owned());
-            proxy_args.push("--identifier".to_owned());
-            proxy_args.push(unique_identifier);
-
-            if reconnect {
-                proxy_args.push("--reconnect".to_owned());
-            }
-            self.socket.ssh_command(
-                self.ssh_shell_kind,
-                &remote_binary_path.display(self.path_style()),
-                &proxy_args,
-                false,
-            )
-        } else {
-            let mut proxy_args = vec![];
-            for env_var in VARS {
-                if let Some(value) = std::env::var(env_var).ok() {
-                    proxy_args.push(format!("{env_var}={value}"));
-                }
-            }
-            proxy_args.push(remote_binary_path.display(self.path_style()).into_owned());
-            proxy_args.push("proxy".to_owned());
-            proxy_args.push("--identifier".to_owned());
-            proxy_args.push(unique_identifier);
-
-            if reconnect {
-                proxy_args.push("--reconnect".to_owned());
-            }
+        let (program, proxy_args) = proxy_command(
+            self.ssh_platform.os,
+            &remote_binary_path.display(self.path_style()),
+            unique_identifier,
+            reconnect,
+        );
+        let mut ssh_command =
             self.socket
-                .ssh_command(self.ssh_shell_kind, "env", &proxy_args, false)
-        };
+                .ssh_command(self.ssh_shell_kind, &program, &proxy_args, false);
 
         let ssh_proxy_process = match ssh_command
             // IMPORTANT: we kill this process when we drop the task that uses it.
@@ -989,39 +963,15 @@ impl SshRemoteConnection {
             (socket, Some(master_process))
         };
 
-        let is_windows = match known_os {
-            Some(os) => os.is_windows(),
-            None => socket.probe_is_windows().await,
-        };
-        log::info!("Remote is windows: {}", is_windows);
-
-        let RemoteEnvironment {
-            shell: ssh_shell,
+        let SshHost {
             platform: ssh_platform,
             os_version: ssh_os_version,
-        } = if is_windows {
-            socket.environment_windows().await?
-        } else {
-            socket.environment_posix().await?
-        };
-        log::info!("Remote shell discovered: {}", ssh_shell);
-
-        let ssh_shell_kind = ShellKind::new(&ssh_shell, is_windows);
-        log::info!("Remote platform discovered: {:?}", ssh_platform);
-
-        log::info!("Remote OS version discovered: {:?}", ssh_os_version);
-
-        let ssh_home_dir = if is_windows {
-            None
-        } else {
-            socket.home_dir(ssh_shell_kind).await
-        };
-        log::info!("Remote home directory discovered: {:?}", ssh_home_dir);
-
-        let (ssh_path_style, ssh_default_system_shell) = match ssh_platform.os {
-            RemoteOs::Windows => (PathStyle::Windows, ssh_shell.clone()),
-            _ => (PathStyle::Unix, String::from("/bin/sh")),
-        };
+            path_style: ssh_path_style,
+            shell: ssh_shell,
+            shell_kind: ssh_shell_kind,
+            default_system_shell: ssh_default_system_shell,
+            home_dir: ssh_home_dir,
+        } = socket.probe_host(known_os).await?;
 
         let mut this = Self {
             socket,
@@ -1041,14 +991,38 @@ impl SshRemoteConnection {
         let (release_channel, version) =
             cx.update(|cx| (ReleaseChannel::global(cx), AppVersion::global(cx)));
         this.remote_binary_path = Some(
-            this.ensure_server_binary(&delegate, release_channel, version, cx)
-                .await?,
+            RemoteServerInstaller {
+                session: &this.socket,
+                platform: this.ssh_platform,
+                shell_kind: this.ssh_shell_kind,
+            }
+            .ensure_server_binary(&delegate, release_channel, version, cx)
+            .await?,
         );
 
         Ok(this)
     }
+}
 
-    async fn ensure_server_binary(
+/// Installs the remote server of this version of Zed on an SSH host.
+pub(super) struct RemoteServerInstaller<'a, S> {
+    pub session: &'a S,
+    pub platform: RemotePlatform,
+    pub shell_kind: ShellKind,
+}
+
+impl<S: SshSession> RemoteServerInstaller<'_, S> {
+    fn path_style(&self) -> PathStyle {
+        if self.platform.os.is_windows() {
+            PathStyle::Windows
+        } else {
+            PathStyle::Unix
+        }
+    }
+
+    /// Returns the path of the remote server binary, relative to the home directory, after
+    /// downloading, building or uploading it when the host does not have it yet.
+    pub async fn ensure_server_binary(
         &self,
         delegate: &Arc<dyn RemoteClientDelegate>,
         release_channel: ReleaseChannel,
@@ -1063,7 +1037,7 @@ impl SshRemoteConnection {
             "zed-remote-server-{}-{}{}",
             release_channel.dev_name(),
             version_str,
-            if self.ssh_platform.os.is_windows() {
+            if self.platform.os.is_windows() {
                 ".exe"
             } else {
                 ""
@@ -1073,9 +1047,9 @@ impl SshRemoteConnection {
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
         let binary_exists_on_server = server_binary_responded(
-            self.socket
+            self.session
                 .run_command(
-                    self.ssh_shell_kind,
+                    self.shell_kind,
                     &dst_path.display(self.path_style()),
                     &["version"],
                     false,
@@ -1085,7 +1059,7 @@ impl SshRemoteConnection {
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
-            &self.ssh_platform,
+            &self.platform,
             delegate.as_ref(),
             binary_exists_on_server,
             cx,
@@ -1127,7 +1101,7 @@ impl SshRemoteConnection {
                 "{}-download-{}.{}",
                 binary_name,
                 std::process::id(),
-                if self.ssh_platform.os.is_windows() {
+                if self.platform.os.is_windows() {
                     "zip"
                 } else {
                     "gz"
@@ -1135,14 +1109,9 @@ impl SshRemoteConnection {
             ))
             .unwrap(),
         );
-        if !self.socket.connection_options.upload_binary_over_ssh
+        if !self.session.connection_options().upload_binary_over_ssh
             && let Some(url) = delegate
-                .get_download_url(
-                    self.ssh_platform,
-                    release_channel,
-                    wanted_version.clone(),
-                    cx,
-                )
+                .get_download_url(self.platform, release_channel, wanted_version.clone(), cx)
                 .await?
         {
             match self
@@ -1165,7 +1134,7 @@ impl SshRemoteConnection {
 
         let src_path = delegate
             .download_server_binary_locally(
-                self.ssh_platform,
+                self.platform,
                 release_channel,
                 wanted_version.clone(),
                 cx,
@@ -1190,15 +1159,15 @@ impl SshRemoteConnection {
     ) -> Result<()> {
         if let Some(parent) = tmp_path.parent() {
             let res = self
-                .socket
+                .session
                 .run_command(
-                    self.ssh_shell_kind,
+                    self.shell_kind,
                     "mkdir",
                     &["-p", parent.display(self.path_style()).as_ref()],
                     true,
                 )
                 .await;
-            if !self.ssh_platform.os.is_windows() {
+            if !self.platform.os.is_windows() {
                 // mkdir fails on windows if the path already exists ...
                 res?;
             }
@@ -1207,16 +1176,16 @@ impl SshRemoteConnection {
         delegate.set_status(Some("Downloading remote development server on host"), cx);
 
         let connection_timeout = self
-            .socket
-            .connection_options
+            .session
+            .connection_options()
             .connection_timeout
             .unwrap_or(10)
             .to_string();
 
         match self
-            .socket
+            .session
             .run_command(
-                self.ssh_shell_kind,
+                self.shell_kind,
                 "curl",
                 &[
                     "-f",
@@ -1234,8 +1203,8 @@ impl SshRemoteConnection {
             Ok(_) => {}
             Err(e) => {
                 if self
-                    .socket
-                    .run_command(self.ssh_shell_kind, "which", &["curl"], true)
+                    .session
+                    .run_command(self.shell_kind, "which", &["curl"], true)
                     .await
                     .is_ok()
                 {
@@ -1244,9 +1213,9 @@ impl SshRemoteConnection {
 
                 log::info!("curl is not available, trying wget");
                 match self
-                    .socket
+                    .session
                     .run_command(
-                        self.ssh_shell_kind,
+                        self.shell_kind,
                         "wget",
                         &[
                             "--connect-timeout",
@@ -1264,8 +1233,8 @@ impl SshRemoteConnection {
                     Ok(_) => {}
                     Err(e) => {
                         if self
-                            .socket
-                            .run_command(self.ssh_shell_kind, "which", &["wget"], true)
+                            .session
+                            .run_command(self.shell_kind, "which", &["wget"], true)
                             .await
                             .is_ok()
                         {
@@ -1290,15 +1259,15 @@ impl SshRemoteConnection {
     ) -> Result<()> {
         if let Some(parent) = tmp_path.parent() {
             let res = self
-                .socket
+                .session
                 .run_command(
-                    self.ssh_shell_kind,
+                    self.shell_kind,
                     "mkdir",
                     &["-p", parent.display(self.path_style()).as_ref()],
                     true,
                 )
                 .await;
-            if !self.ssh_platform.os.is_windows() {
+            if !self.platform.os.is_windows() {
                 // mkdir fails on windows if the path already exists ...
                 res?;
             }
@@ -1316,7 +1285,8 @@ impl SshRemoteConnection {
             tmp_path,
             size / 1024
         );
-        self.upload_file(src_path, tmp_path)
+        self.session
+            .upload_file(src_path, &tmp_path.display(self.path_style()))
             .await
             .context("failed to upload server binary")?;
         log::info!("uploaded remote development server in {:?}", t0.elapsed());
@@ -1332,7 +1302,7 @@ impl SshRemoteConnection {
     ) -> Result<()> {
         delegate.set_status(Some("Extracting remote development server"), cx);
 
-        if self.ssh_platform.os.is_windows() {
+        if self.platform.os.is_windows() {
             self.extract_server_binary_windows(dst_path, tmp_path).await
         } else {
             self.extract_server_binary_posix(dst_path, tmp_path).await
@@ -1368,8 +1338,8 @@ impl SshRemoteConnection {
             format!("chmod {server_mode} {orig_tmp_path} && mv {orig_tmp_path} {dst_path}",)
         };
         let args = shell_kind.args_for_shell(false, script.to_string());
-        self.socket
-            .run_command(self.ssh_shell_kind, "sh", &args, true)
+        self.session
+            .run_command(self.shell_kind, "sh", &args, true)
             .await?;
         Ok(())
     }
@@ -1404,12 +1374,14 @@ impl SshRemoteConnection {
         };
 
         let args = shell_kind.args_for_shell(false, script);
-        self.socket
-            .run_command(self.ssh_shell_kind, "powershell", &args, true)
+        self.session
+            .run_command(self.shell_kind, "powershell", &args, true)
             .await?;
         Ok(())
     }
+}
 
+impl SshSocket {
     fn build_scp_command(
         &self,
         src_path: &Path,
@@ -1420,11 +1392,9 @@ impl SshRemoteConnection {
         const SSH_DENY_ARGS_FOR_SCP: &[&str] = &["-X", "-Y"];
 
         let mut command = util::command::new_command("scp");
-        self.socket
-            .ssh_options(&mut command, false, Some(SSH_DENY_ARGS_FOR_SCP))
+        self.ssh_options(&mut command, false, Some(SSH_DENY_ARGS_FOR_SCP))
             .args(
-                self.socket
-                    .connection_options
+                self.connection_options
                     .port
                     .map(|port| vec!["-P".to_string(), port.to_string()])
                     .unwrap_or_default(),
@@ -1436,7 +1406,7 @@ impl SshRemoteConnection {
         // with `-` from being parsed as an option. They pass the username on to ssh via `-l`.
         command.arg("--").arg(src_path).arg(format!(
             "{}:{}",
-            self.socket.connection_options.scp_destination(),
+            self.connection_options.scp_destination(),
             dest_path_str
         ));
         command
@@ -1447,11 +1417,9 @@ impl SshRemoteConnection {
         const SSH_DENY_ARGS_FOR_SFTP: &[&str] = &["-X", "-Y"];
 
         let mut command = util::command::new_command("sftp");
-        self.socket
-            .ssh_options(&mut command, false, Some(SSH_DENY_ARGS_FOR_SFTP))
+        self.ssh_options(&mut command, false, Some(SSH_DENY_ARGS_FOR_SFTP))
             .args(
-                self.socket
-                    .connection_options
+                self.connection_options
                     .port
                     .map(|port| vec!["-P".to_string(), port.to_string()])
                     .unwrap_or_default(),
@@ -1459,16 +1427,47 @@ impl SshRemoteConnection {
         command.arg("-b").arg("-");
         command
             .arg("--")
-            .arg(self.socket.connection_options.scp_destination());
+            .arg(self.connection_options.scp_destination());
         command.stdin(Stdio::piped());
         command
     }
 
-    async fn upload_file(&self, src_path: &Path, dest_path: &RelPath) -> Result<()> {
-        log::debug!("uploading file {:?} to {:?}", src_path, dest_path);
+    async fn is_sftp_available() -> bool {
+        which::which("sftp").is_ok()
+    }
+}
+
+impl SshSession for SshSocket {
+    fn connection_options(&self) -> &SshConnectionOptions {
+        &self.connection_options
+    }
+
+    async fn run_command(
+        &self,
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+        allow_pseudo_tty: bool,
+    ) -> Result<String> {
+        let command = self.ssh_command(shell_kind, program, args, allow_pseudo_tty);
+        command_output(command, None).await
+    }
+
+    async fn run_command_with_input(
+        &self,
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+        input: &[u8],
+    ) -> Result<String> {
+        let command = self.ssh_command(shell_kind, program, args, false);
+        command_output(command, Some(input)).await
+    }
+
+    async fn upload_file(&self, src_path: &Path, dest_path_str: &str) -> Result<()> {
+        log::debug!("uploading file {:?} to {:?}", src_path, dest_path_str);
 
         let src_path_display = src_path.display().to_string();
-        let dest_path_str = dest_path.display(self.path_style());
 
         // We will try SFTP first, and if that fails, we will fall back to SCP.
         // If SCP fails also, we give up and return an error.
@@ -1479,7 +1478,7 @@ impl SshRemoteConnection {
         if Self::is_sftp_available().await {
             log::debug!("using SFTP for file upload");
             let mut command = self.build_sftp_command();
-            let sftp_batch = sftp_put_command(&src_path_display, &dest_path_str);
+            let sftp_batch = sftp_put_command(&src_path_display, dest_path_str);
 
             let mut child = command.spawn()?;
             if let Some(mut stdin) = child.stdin.take() {
@@ -1500,7 +1499,7 @@ impl SshRemoteConnection {
         }
 
         log::debug!("using SCP for file upload");
-        let mut command = self.build_scp_command(src_path, &dest_path_str, None);
+        let mut command = self.build_scp_command(src_path, dest_path_str, None);
         let output = command.output().await?;
 
         if output.status.success() {
@@ -1517,10 +1516,6 @@ impl SshRemoteConnection {
             dest_path_str,
             stderr,
         );
-    }
-
-    async fn is_sftp_available() -> bool {
-        which::which("sftp").is_ok()
     }
 }
 
@@ -1576,26 +1571,7 @@ impl SshSocket {
         allow_pseudo_tty: bool,
     ) -> util::command::Command {
         let mut command = util::command::new_command("ssh");
-        let program = shell_kind.prepend_command_prefix(program);
-        let mut to_run = shell_kind
-            .try_quote_prefix_aware(&program)
-            .expect("shell quoting")
-            .into_owned();
-        for arg in args {
-            // We're trying to work with: sh, bash, zsh, fish, tcsh, ...?
-            debug_assert!(
-                !arg.as_ref().contains('\n'),
-                "multiline arguments do not work in all shells"
-            );
-            to_run.push(' ');
-            to_run.push_str(&shell_kind.try_quote(arg.as_ref()).expect("shell quoting"));
-        }
-        let to_run = if shell_kind == ShellKind::Cmd {
-            to_run // 'cd' prints the current directory in CMD
-        } else {
-            let separator = shell_kind.sequential_commands_separator();
-            format!("cd{separator} {to_run}")
-        };
+        let to_run = remote_command(shell_kind, program, args);
         self.ssh_options(&mut command, true, None);
         if !allow_pseudo_tty {
             command.arg("-T");
@@ -1605,17 +1581,6 @@ impl SshSocket {
             .arg(to_run);
         log::debug!("ssh {:?}", command);
         command
-    }
-
-    async fn run_command(
-        &self,
-        shell_kind: ShellKind,
-        program: &str,
-        args: &[impl AsRef<str>],
-        allow_pseudo_tty: bool,
-    ) -> Result<String> {
-        let command = self.ssh_command(shell_kind, program, args, allow_pseudo_tty);
-        command_output(command, None).await
     }
 
     fn ssh_options<'a>(
@@ -1671,21 +1636,92 @@ impl SshSocket {
         };
         arguments
     }
+}
 
-    fn environment_posix_command(&self) -> Command {
-        self.ssh_command(ShellKind::Posix, "sh", &["-s"], false)
-    }
+/// The commands and file transfers that set up an SSH host, which both SSH transports share.
+///
+/// [`SshSocket`] runs them through the `ssh` binary, and the in-process transport of
+/// `super::russh` through its own SSH session.
+pub(super) trait SshSession {
+    fn connection_options(&self) -> &SshConnectionOptions;
 
-    fn environment_posix_argument_command(&self, script: &str) -> Command {
-        self.ssh_command(ShellKind::Posix, "sh", &["-c", script], false)
+    /// Runs `program` from the home directory of the user, through the login shell of the
+    /// user on the host, and returns its standard output. Fails when the program fails.
+    async fn run_command(
+        &self,
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+        allow_pseudo_tty: bool,
+    ) -> Result<String>;
+
+    /// Like [`Self::run_command`], writing `input` to the standard input of the program.
+    async fn run_command_with_input(
+        &self,
+        shell_kind: ShellKind,
+        program: &str,
+        args: &[impl AsRef<str>],
+        input: &[u8],
+    ) -> Result<String>;
+
+    /// Copies a local file to `dest_path_str`, which is relative to the home directory of the
+    /// user unless it is absolute.
+    async fn upload_file(&self, src_path: &Path, dest_path_str: &str) -> Result<()>;
+
+    /// Detects the platform, the shell and the home directory of the host.
+    async fn probe_host(&self, known_os: Option<RemoteOs>) -> Result<SshHost> {
+        let is_windows = match known_os {
+            Some(os) => os.is_windows(),
+            None => self.probe_is_windows().await,
+        };
+        log::info!("Remote is windows: {}", is_windows);
+
+        let RemoteEnvironment {
+            shell,
+            platform,
+            os_version,
+        } = if is_windows {
+            self.environment_windows().await?
+        } else {
+            self.environment_posix().await?
+        };
+        log::info!("Remote shell discovered: {}", shell);
+
+        let shell_kind = ShellKind::new(&shell, is_windows);
+        log::info!("Remote platform discovered: {:?}", platform);
+
+        log::info!("Remote OS version discovered: {:?}", os_version);
+
+        let home_dir = if is_windows {
+            None
+        } else {
+            self.home_dir(shell_kind).await
+        };
+        log::info!("Remote home directory discovered: {:?}", home_dir);
+
+        let (path_style, default_system_shell) = match platform.os {
+            RemoteOs::Windows => (PathStyle::Windows, shell.clone()),
+            _ => (PathStyle::Unix, String::from("/bin/sh")),
+        };
+        Ok(SshHost {
+            platform,
+            os_version,
+            path_style,
+            shell,
+            shell_kind,
+            default_system_shell,
+            home_dir,
+        })
     }
 
     async fn environment_posix(&self) -> Result<RemoteEnvironment> {
         let script = RemoteEnvironment::posix_script();
         probe_environment_posix(
-            self.environment_posix_command(),
-            || self.environment_posix_argument_command(&script),
-            &script,
+            self.run_command_with_input(ShellKind::Posix, "sh", &["-s"], script.as_bytes()),
+            async || {
+                self.run_command(ShellKind::Posix, "sh", &["-c", &script], false)
+                    .await
+            },
         )
         .await
     }
@@ -1798,6 +1834,81 @@ impl SshSocket {
     }
 }
 
+/// What the setup of an SSH connection learns about the host.
+pub(super) struct SshHost {
+    pub platform: RemotePlatform,
+    pub os_version: Option<String>,
+    pub path_style: PathStyle,
+    pub shell: String,
+    pub shell_kind: ShellKind,
+    pub default_system_shell: String,
+    pub home_dir: Option<String>,
+}
+
+/// The command line that `ssh` passes to the login shell of the user to run `program`
+/// from the home directory.
+///
+/// Some setups (e.g. Coder) change the directory when SSH'ing into a machine, so the
+/// command goes back to `$HOME` with `cd` first.
+pub(super) fn remote_command(
+    shell_kind: ShellKind,
+    program: &str,
+    args: &[impl AsRef<str>],
+) -> String {
+    let program = shell_kind.prepend_command_prefix(program);
+    let mut to_run = shell_kind
+        .try_quote_prefix_aware(&program)
+        .expect("shell quoting")
+        .into_owned();
+    for arg in args {
+        // We're trying to work with: sh, bash, zsh, fish, tcsh, ...?
+        debug_assert!(
+            !arg.as_ref().contains('\n'),
+            "multiline arguments do not work in all shells"
+        );
+        to_run.push(' ');
+        to_run.push_str(&shell_kind.try_quote(arg.as_ref()).expect("shell quoting"));
+    }
+    if shell_kind == ShellKind::Cmd {
+        to_run // 'cd' prints the current directory in CMD
+    } else {
+        let separator = shell_kind.sequential_commands_separator();
+        format!("cd{separator} {to_run}")
+    }
+}
+
+/// The program and arguments that start the proxy of the remote server on the host.
+pub(super) fn proxy_command(
+    os: RemoteOs,
+    remote_binary_path: &str,
+    unique_identifier: String,
+    reconnect: bool,
+) -> (String, Vec<String>) {
+    const VARS: [&str; 3] = ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"];
+    let mut proxy_args = vec![];
+    let program = if os.is_windows() {
+        // TODO: Set the `VARS` environment variables, we do not have `env` on windows
+        // so this needs a different approach
+        remote_binary_path.to_owned()
+    } else {
+        for env_var in VARS {
+            if let Some(value) = std::env::var(env_var).ok() {
+                proxy_args.push(format!("{env_var}={value}"));
+            }
+        }
+        proxy_args.push(remote_binary_path.to_owned());
+        "env".to_owned()
+    };
+    proxy_args.push("proxy".to_owned());
+    proxy_args.push("--identifier".to_owned());
+    proxy_args.push(unique_identifier);
+
+    if reconnect {
+        proxy_args.push("--reconnect".to_owned());
+    }
+    (program, proxy_args)
+}
+
 /// Whether running `<server binary> version` on the remote shows that the binary exists.
 ///
 /// The exit status alone is not enough: some SSH servers report 0 for every command
@@ -1843,11 +1954,10 @@ async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<St
 }
 
 async fn probe_environment_posix(
-    stdin_command: Command,
-    argument_command: impl FnOnce() -> Command,
-    script: &str,
+    stdin_probe: impl Future<Output = Result<String>>,
+    argument_probe: impl AsyncFnOnce() -> Result<String>,
 ) -> Result<RemoteEnvironment> {
-    let output = command_output(stdin_command, Some(script.as_bytes()))
+    let output = stdin_probe
         .await
         .context("determining remote environment")?;
     match RemoteEnvironment::parse_posix(&output) {
@@ -1856,7 +1966,7 @@ async fn probe_environment_posix(
             log::warn!(
                 "Failed to parse the remote environment probed via stdin, retrying with the script as an argument: {error:#}"
             );
-            let output = command_output(argument_command(), None)
+            let output = argument_probe()
                 .await
                 .context("determining remote environment")?;
             RemoteEnvironment::parse_posix(&output)
@@ -1904,7 +2014,7 @@ fn split_port_forward_tokens(spec: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
+pub(super) fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
     let tokens = if spec.contains('[') {
         split_port_forward_tokens(spec)?
     } else {
@@ -2633,7 +2743,7 @@ mod tests {
                 SshConnectionOptions::default(),
                 PathBuf::from("/tmp/zed-test.sock"),
             ))?;
-            let command = socket.environment_posix_command();
+            let command = socket.ssh_command(ShellKind::Posix, "sh", &["-s"], false);
             let remote_command = command
                 .get_args()
                 .last()
@@ -2707,13 +2817,21 @@ mod tests {
             PathBuf::from("/tmp/zed-test.sock"),
         ))?;
         let script = RemoteEnvironment::posix_script();
-        let stdin_command = stdin_consuming_remote_shell(&socket.environment_posix_command())?;
-        let argument_command =
-            stdin_consuming_remote_shell(&socket.environment_posix_argument_command(&script))?;
+        let stdin_command = stdin_consuming_remote_shell(&socket.ssh_command(
+            ShellKind::Posix,
+            "sh",
+            &["-s"],
+            false,
+        ))?;
+        let argument_command = stdin_consuming_remote_shell(&socket.ssh_command(
+            ShellKind::Posix,
+            "sh",
+            &["-c", &script],
+            false,
+        ))?;
         let environment = smol::block_on(probe_environment_posix(
-            stdin_command,
-            move || argument_command,
-            &script,
+            command_output(stdin_command, Some(script.as_bytes())),
+            async move || command_output(argument_command, None).await,
         ))?;
         assert_eq!(environment.shell, "/bin/bash");
         assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);

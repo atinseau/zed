@@ -62,6 +62,8 @@ use theme::ActiveTheme;
 
 #[path = "context_picker.rs"]
 mod context_picker;
+#[path = "diagnostic_context.rs"]
+mod diagnostic_context;
 #[path = "composer.rs"]
 mod composer;
 #[path = "blame.rs"]

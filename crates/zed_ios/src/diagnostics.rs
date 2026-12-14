@@ -221,6 +221,34 @@ fn drafts(workspace: &Workspace, cx: &App) -> BTreeMap<String, String> {
         .collect()
 }
 
+pub(in crate::ios) fn agent_issues(
+    report: Report,
+    set: &mut crate::agent_context::DiagnosticSet,
+) -> Result<()> {
+    validate_report(&report)?;
+    set.partial |= report.partial;
+    for hit in report.hits {
+        let Some(excerpt) = hit.excerpt else {
+            set.partial = true;
+            continue;
+        };
+        ensure!(
+            excerpt.text.len() <= 32768 && !hit.path.contains(char::is_control),
+            "Extrait distant invalide"
+        );
+        let problem = hit.diagnostic.context("Diagnostic manquant")?;
+        set.issues.push(crate::agent_context::Issue {
+            language: languages::name(&hit.path).to_lowercase(),
+            path: hit.path,
+            line: hit.line,
+            excerpt,
+            message: problem.message,
+            warning: problem.severity == DiagnosticSeverity::WARNING,
+        });
+    }
+    Ok(())
+}
+
 fn validate_report(report: &Report) -> Result<()> {
     ensure!(
         report.server == "project" && report.hits.len() <= 300,
@@ -317,6 +345,19 @@ impl Workspace {
         }
     }
 
+    pub(in crate::ios) fn diagnostic_request(&self, agent: bool, cx: &App) -> Request {
+        Request {
+            method: Method::ProjectDiagnostics,
+            agent_excerpts: agent.then_some(true),
+            path: String::new(),
+            offset: 0,
+            toolchain: toolchains::selection(&self.project, &self.settings, "basedpyright"),
+            buffers: drafts(self, cx),
+            change: None,
+            formatting: None,
+        }
+    }
+
     fn refresh_diagnostics(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let Some(Project::Server(remote)) =
             self.project.clone().filter(|_| self.paired_diagnostics())
@@ -341,20 +382,12 @@ impl Workspace {
         self.diagnostic_generation = self.diagnostic_generation.wrapping_add(1);
         let generation = self.diagnostic_generation;
         let owner = self.input.entity_id();
-        let buffers = drafts(self, cx);
-        let hashes: BTreeMap<_, _> = buffers
+        let request = self.diagnostic_request(false, cx);
+        let hashes: BTreeMap<_, _> = request
+            .buffers
             .iter()
             .map(|(p, s)| (p.clone(), crate::project_search::hash(s)))
             .collect();
-        let request = Request {
-            method: Method::ProjectDiagnostics,
-            path: String::new(),
-            offset: 0,
-            toolchain: toolchains::selection(&self.project, &self.settings, "basedpyright"),
-            buffers,
-            change: None,
-            formatting: None,
-        };
         cx.notify();
         let job = cx.background_spawn(async move {
             let Reply::Navigation(report) =

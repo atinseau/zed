@@ -1,5 +1,6 @@
 use super::*;
-use crate::agent_context::Sources;
+use crate::agent_context::{Levels, Sources};
+use diagnostic_context::Picker;
 
 impl Sources {
     pub(super) fn summary(&self) -> String {
@@ -18,6 +19,9 @@ impl Sources {
         } else {
             "Sans fichier".to_owned()
         };
+        if let Some(snapshot) = &self.diagnostics {
+            label = format!("{} · {label}", snapshot.label());
+        }
         label.push_str(if self.history {
             " · Historique inclus"
         } else {
@@ -68,6 +72,7 @@ impl Workspace {
                 |w, _, cx| {
                     if let Some(s) = w.composer.as_mut() {
                         s.sources.files.clear();
+                        s.sources.diagnostics = None;
                         cx.notify()
                     }
                 },
@@ -83,16 +88,41 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .px_3()
-            .bg(rgb(PANEL))
-            .child(header)
-            .child(caption(
-                if session.edit {
-                    "Pour modifier le code, joignez les fichiers entiers."
-                } else {
-                    "« Sélection » joint la ligne du curseur si aucun texte n’est sélectionné."
-                },
-                MUTED,
-            ));
+            .bg(rgb(PANEL));
+        if !matches!(session.diagnostic_picker, Picker::Idle) {
+            return list.child(self.diagnostic_choices(&session.diagnostic_picker, cx));
+        }
+        list = list.child(header);
+        if self.has_diagnostic_context() || sources.diagnostics.is_some() {
+            let mut line = row();
+            if self.has_diagnostic_context() {
+                line = line.child(control(cx, "@Diagnostics", BLUE, |w, win, cx| {
+                    w.load_diagnostic_context(win, cx)
+                }));
+            }
+            if let Some(snapshot) = &sources.diagnostics {
+                line = line.child(label(snapshot.label())).child(control(
+                    cx,
+                    "Retirer",
+                    TEXT,
+                    |w, _, cx| {
+                        if let Some(s) = w.composer.as_mut() {
+                            s.sources.diagnostics = None;
+                            cx.notify()
+                        }
+                    },
+                ));
+            }
+            list = list.child(line);
+        }
+        list = list.child(caption(
+            if session.edit {
+                "Pour modifier le code, joignez les fichiers entiers."
+            } else {
+                "« Sélection » joint la ligne du curseur si aucun texte n’est sélectionné."
+            },
+            MUTED,
+        ));
         if self
             .profile_policy(session.edit)
             .is_ok_and(|(_, a)| a.enabled())
@@ -196,14 +226,147 @@ impl Workspace {
             Ok((docs, _)) => caption(
                 format!(
                     "{} octets sur 32 Kio · {}",
-                    docs.iter().map(|d| d.text.len()).sum::<usize>(),
+                    docs.iter().map(|d| d.text.len()).sum::<usize>()
+                        + sources.diagnostics.as_ref().map_or(0, |d| d.text.len()),
                     self.settings.model()
                 ),
                 MUTED,
             ),
             Err(e) => caption(e.to_string(), 0xff9990),
         };
-        list.child(size.pt_2())
-            .child(caption(self.settings.endpoint().to_owned(), MUTED))
+        list = list
+            .child(size.pt_2())
+            .child(caption(self.settings.endpoint().to_owned(), MUTED));
+        if let Some(snapshot) = &sources.diagnostics {
+            list = list.child(caption(snapshot.text.clone(), TEXT));
+        }
+        list
+    }
+}
+
+fn control(
+    cx: &Cx,
+    title: &'static str,
+    tint: u32,
+    action: impl Fn(&mut Workspace, &mut Window, &mut Cx) + 'static,
+) -> gpui::Div {
+    let element = div()
+        .flex_none()
+        .child(button(cx, title, "", title, tint, action));
+    #[cfg(target_env = "sim")]
+    let element = workspace_smoke::agent_diagnostics_smoke::locate(title, element);
+    element
+}
+
+impl Workspace {
+    fn diagnostic_choices(&self, picker: &Picker, cx: &Cx) -> gpui::Div {
+        let mut header = row()
+            .child(control(cx, "Retour", TEXT, |w, _, cx| {
+                if matches!(
+                    w.composer.as_ref().map(|s| &s.diagnostic_picker),
+                    Some(Picker::Choices {
+                        preview: Some(_),
+                        ..
+                    })
+                ) {
+                    w.change_diagnostic_level(None, cx);
+                } else if let Some(s) = w.composer.as_mut() {
+                    s.diagnostic_picker = Picker::Idle;
+                    cx.notify()
+                }
+            }))
+            .child(div().flex_1());
+        if !matches!(picker, Picker::Loading(_)) {
+            header = header.child(control(cx, "Actualiser", BLUE, |w, win, cx| {
+                w.load_diagnostic_context(win, cx)
+            }));
+        }
+        if matches!(
+            picker,
+            Picker::Choices {
+                preview: Some(_),
+                ..
+            }
+        ) {
+            header = header.child(control(cx, "Joindre", BLUE, |w, _, cx| {
+                w.attach_diagnostics(cx)
+            }));
+        }
+        let mut body = div().child(header);
+        match picker {
+            Picker::Idle => body,
+            Picker::Loading(_) => body.child(caption("Analyse des diagnostics…", MUTED)),
+            Picker::Error(e) => body.child(caption(e.clone(), 0xff9990)),
+            Picker::Choices {
+                set,
+                preview,
+                error,
+            } => {
+                if let Some(e) = error {
+                    body = body.child(caption(e.clone(), 0xff9990));
+                }
+                if let Some(snapshot) = preview {
+                    return body
+                        .child(caption(
+                            format!(
+                                "{} · {} octets · {}",
+                                snapshot.label(),
+                                snapshot.text.len(),
+                                self.settings.model()
+                            ),
+                            BLUE,
+                        ))
+                        .child(caption(self.settings.endpoint().to_owned(), MUTED))
+                        .child(caption(snapshot.text.clone(), TEXT));
+                }
+                let (errors, warnings) = set.counts();
+                body = body.child(caption(
+                    if self.paired_diagnostics() {
+                        "Diagnostics du projet · Ce Mac et onglets ouverts"
+                    } else {
+                        "Diagnostics des onglets HTML et TOML actifs"
+                    },
+                    TEXT,
+                ));
+                if set.partial {
+                    body=body.child(caption("Analyse partielle · vérifiez les outils disponibles et la version du compagnon.",0xffc478));
+                }
+                if errors + warnings == 0 {
+                    return body.child(caption("Aucun diagnostic à joindre.", MUTED));
+                }
+                body = body.child(caption(
+                    "Choisissez les extraits à vérifier avant de les joindre au message.",
+                    MUTED,
+                ));
+                for (title, count, level, tint) in [
+                    ("Erreurs", errors, Levels::Errors, 0xff9990),
+                    ("Avertissements", warnings, Levels::Warnings, 0xffc478),
+                    (
+                        "Les deux",
+                        if errors > 0 && warnings > 0 {
+                            errors + warnings
+                        } else {
+                            0
+                        },
+                        Levels::Both,
+                        BLUE,
+                    ),
+                ] {
+                    if count > 0 {
+                        body = body.child(
+                            row()
+                                .border_t_1()
+                                .border_color(rgb(LINE))
+                                .child(control(cx, title, tint, move |w, _, cx| {
+                                    w.change_diagnostic_level(Some(level), cx)
+                                }))
+                                .child(div().flex_1())
+                                .child(count.to_string()),
+                        );
+                    }
+                }
+                body
+            }
+        }
     }
 }

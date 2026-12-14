@@ -133,7 +133,9 @@ impl Workspace {
             if all && !tab.format_on_save {
                 continue;
             }
-            let server = tab.semantic_server().context("Aucun formateur pour ce langage")?;
+            let server = tab
+                .semantic_server()
+                .context("Aucun formateur pour ce langage")?;
             ensure!(
                 !selection || server != "rust-analyzer",
                 "rustfmt ne prend pas en charge les sélections"
@@ -150,6 +152,7 @@ impl Workspace {
             let source = tab.editor.read(cx).text(cx);
             storage::validate_text(source.as_bytes())?;
             requests.push(Request {
+                agent_excerpts: None,
                 toolchain: toolchains::selection(&self.project, &self.settings, server),
                 method,
                 path: tab.path.clone(),

@@ -1,5 +1,5 @@
-//! Serializable for the in-memory queue fingerprint only. No source text is
-//! saved here. Every excerpt is re-resolved against the original buffer.
+//! Serializable for the in-memory queue fingerprint only. File selections are
+//! re-resolved at send time. An approved diagnostic excerpt is a frozen copy.
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::ops::Range;
@@ -7,6 +7,8 @@ use std::ops::Range;
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Sources {
     pub files: Vec<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticAttachment>,
     pub history: bool,
 }
 
@@ -135,5 +137,188 @@ mod tests {
         assert_eq!(s.resolve(text)?[0].1, "one\ntwo\n");
         assert!(Selection::new(&"x".repeat(32769), vec![0..0]).is_err());
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiagnosticAttachment {
+    pub stamp: [u8; 32],
+    pub text: String,
+    pub errors: usize,
+    pub warnings: usize,
+    pub partial: bool,
+}
+
+impl DiagnosticAttachment {
+    pub fn label(&self) -> String {
+        let mut counts = Vec::new();
+        for (n, title) in [(self.errors, "erreur"), (self.warnings, "avertissement")] {
+            if n > 0 {
+                counts.push(format!("{n} {title}{}", if n > 1 { "s" } else { "" }));
+            }
+        }
+        format!(
+            "{}{}",
+            counts.join(" · "),
+            if self.partial { " · partiel" } else { "" }
+        )
+    }
+}
+
+#[derive(serde::Deserialize, Debug)]
+pub struct Excerpt {
+    pub first: u32,
+    pub text: String,
+}
+
+pub struct Issue {
+    pub path: String,
+    pub language: String,
+    pub line: u32,
+    pub excerpt: Excerpt,
+    pub message: String,
+    pub warning: bool,
+}
+
+#[derive(Default)]
+pub struct DiagnosticSet {
+    pub stamp: [u8; 32],
+    pub issues: Vec<Issue>,
+    pub partial: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Levels {
+    Errors,
+    Warnings,
+    Both,
+}
+
+impl DiagnosticSet {
+    pub fn counts(&self) -> (usize, usize) {
+        let warnings = self.issues.iter().filter(|i| i.warning).count();
+        (self.issues.len() - warnings, warnings)
+    }
+
+    pub fn attachment(&self, levels: Levels) -> Result<DiagnosticAttachment> {
+        use std::fmt::Write;
+        let (mut errors, mut warnings) = self.counts();
+        let mut summary = Vec::new();
+        if levels == Levels::Errors {
+            warnings = 0;
+        }
+        if levels == Levels::Warnings {
+            errors = 0;
+        }
+        if errors > 0 {
+            summary.push(format!("{errors} errors"));
+        }
+        if warnings > 0 {
+            summary.push(format!("{warnings} warnings"));
+        }
+        ensure!(!summary.is_empty(), "Aucun diagnostic de ce niveau");
+        let mut text = format!("Diagnostics: {}\ndiagnostics\n", summary.join(", "));
+        if self.partial {
+            text.push_str("Partial results\n");
+        }
+        let mut last = None;
+        for i in &self.issues {
+            if (i.warning && warnings == 0) || (!i.warning && errors == 0) {
+                continue;
+            }
+            if last != Some(&i.path) {
+                writeln!(text, "{}", i.path)?;
+                last = Some(&i.path);
+            }
+            ensure!(
+                i.excerpt.first > 0 && i.line >= i.excerpt.first && i.line - i.excerpt.first <= 2,
+                "Position du diagnostic invalide"
+            );
+            let kind = if i.warning { "warning" } else { "error" };
+            let msg: String = i.message.chars().take(2000).collect();
+            // Keep a literal Markdown fence inside the excerpt.
+            let fence = "\x60".repeat(
+                i.excerpt
+                    .text
+                    .split(|c| c != '\x60')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or_default()
+                    .saturating_add(1)
+                    .max(3),
+            );
+            writeln!(text, "{fence}{}", i.language)?;
+            let mut found = false;
+            for (j, line) in i.excerpt.text.split('\n').enumerate() {
+                writeln!(text, "{line}")?;
+                if j == (i.line - i.excerpt.first) as usize {
+                    found = true;
+                    let prefix = format!(" {kind}: ");
+                    let indent = format!("\n//{}", " ".repeat(prefix.len()));
+                    writeln!(text, "//{prefix}{}", msg.replace('\n', &indent))?;
+                }
+            }
+            ensure!(found, "Extrait de diagnostic incomplet");
+            writeln!(text, "{fence}")?;
+            ensure!(
+                text.len() <= crate::agent_review::MAX_BYTES,
+                "Diagnostics trop longs · 32 Kio maximum"
+            );
+        }
+        Ok(DiagnosticAttachment {
+            stamp: self.stamp,
+            text,
+            errors,
+            warnings,
+            partial: self.partial,
+        })
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    fn issue(warning: bool) -> Issue {
+        Issue {
+            path: if warning { "old.py" } else { "app.py" }.into(),
+            language: "python".into(),
+            line: 4,
+            excerpt: Excerpt {
+                first: 2,
+                text: "# 🦀\n# line\nn = 'abc'\n# last".into(),
+            },
+            message: "type\nnext".into(),
+            warning,
+        }
+    }
+    #[test]
+    fn diagnostic_levels_and_message_alignment() -> Result<()> {
+        let set = DiagnosticSet {
+            issues: vec![issue(false), issue(true)],
+            ..Default::default()
+        };
+        let errors = set.attachment(Levels::Errors)?;
+        assert_eq!(
+            errors.text,
+            "Diagnostics: 1 errors\ndiagnostics\napp.py\n\x60\x60\x60python\n# 🦀\n# line\nn = 'abc'\n// error: type\n//        next\n# last\n\x60\x60\x60\n"
+        );
+        assert!(!set.attachment(Levels::Warnings)?.text.contains("app.py"));
+        assert_eq!(
+            set.attachment(Levels::Both)?.label(),
+            "1 erreur · 1 avertissement"
+        );
+        Ok(())
+    }
+    #[test]
+    fn diagnostic_empty_oversize_and_malformed_rejected() {
+        let mut set = DiagnosticSet::default();
+        assert!(set.attachment(Levels::Errors).is_err());
+        let mut x = issue(false);
+        x.line = 8;
+        set.issues.push(x);
+        assert!(set.attachment(Levels::Both).is_err());
+        set.issues[0].line = 2;
+        set.issues[0].excerpt.text = "x".repeat(32768);
+        assert!(set.attachment(Levels::Both).is_err());
     }
 }

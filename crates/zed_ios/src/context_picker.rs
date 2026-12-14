@@ -64,6 +64,7 @@ impl Workspace {
             .collect();
         Sources {
             files,
+            diagnostics: None,
             history: true,
         }
     }
@@ -108,6 +109,17 @@ impl Workspace {
         let mut documents = Vec::new();
         let mut targets = Vec::new();
         let mut size = 0usize;
+        if let Some(snapshot) = &sources.diagnostics {
+            ensure!(
+                snapshot.stamp == self.diagnostic_context_stamp(cx)?,
+                "Contexte modifié · actualisez les diagnostics"
+            );
+            size = snapshot.text.len();
+            ensure!(
+                size <= MAX_BYTES,
+                "Diagnostics trop longs (32 Kio au total)"
+            );
+        }
         for source in &sources.files {
             let tab = self
                 .tabs
@@ -198,6 +210,7 @@ impl Workspace {
         } else {
             session.picking = !session.picking;
         }
+        session.diagnostic_picker = Default::default();
         if session.picking {
             window.focus(&self.agent_focus, cx);
             window.dismiss_virtual_keyboard();

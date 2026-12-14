@@ -51,6 +51,14 @@ impl Workspace {
         if !expanded {
             input = input.flex_none().w_full();
         }
+        let mention = size <= limit
+            && self
+                .input
+                .read(cx)
+                .text(cx)
+                .trim_end()
+                .ends_with("@diagnostics")
+            && self.has_diagnostic_context();
         let details = if size > limit {
             format!("Trop long · {size} / {limit} octets")
         } else {
@@ -105,9 +113,14 @@ impl Workspace {
                     cx,
                     "pick-context",
                     "paperclip",
-                    "Contexte",
+                    if mention { "@Diagnostics" } else { "Contexte" },
                     BLUE,
-                    |w, win, cx| w.open_context(false, win, cx),
+                    move |w, win, cx| {
+                        w.open_context(false, win, cx);
+                        if mention {
+                            w.load_diagnostic_context(win, cx);
+                        }
+                    },
                 ))
                 .child(
                     div()

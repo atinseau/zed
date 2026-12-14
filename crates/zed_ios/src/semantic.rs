@@ -114,6 +114,8 @@ impl Method {
 #[derive(Serialize)]
 pub(crate) struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
+    agent_excerpts: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     toolchain: Option<toolchains::Selection>,
     path: String,
     method: Method,
@@ -127,6 +129,7 @@ pub(crate) struct Request {
 
 #[derive(Deserialize)]
 struct Hit {
+    excerpt: Option<crate::agent_context::Excerpt>,
     path: String,
     start: usize,
     end: usize,
@@ -325,6 +328,7 @@ impl Workspace {
         let editor_id = tab.editor.entity_id();
         let offset = cursor(tab, cx);
         let request = Request {
+            agent_excerpts: None,
             toolchain: toolchains::selection(&self.project, &self.settings, name),
             change: None,
             formatting: None,

@@ -317,6 +317,7 @@ impl Workspace {
         } else {
             let name = tab.semantic_server().context("Langage indisponible")?;
             let request = Request {
+                agent_excerpts: None,
                 toolchain: toolchains::selection(&self.project, &self.settings, name),
                 method: Method::Rename,
                 path: tab.path.clone(),

@@ -7,7 +7,7 @@ type View = WeakEntity<Workspace>;
 
 thread_local! {
     static HISTORY:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
-    static CLEAR:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    pub(super) static CLEAR:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
 }
 pub(in crate::ios) fn locate(row: gpui::Div) -> gpui::Div {
     row.on_children_prepainted(|b, _, _| {
@@ -15,13 +15,13 @@ pub(in crate::ios) fn locate(row: gpui::Div) -> gpui::Div {
         CLEAR.set(b.get(2).map(|b| b.center()));
     })
 }
-async fn key(view: &View, key: &'static str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn key(view: &View, key: &'static str, cx: &mut Cx) -> Result<()> {
     pause(cx, 160).await;
     picker_keystroke(view, key, cx).await?;
     pause(cx, 180).await;
     Ok(())
 }
-async fn send(view: &View, prompt: &str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn send(view: &View, prompt: &str, cx: &mut Cx) -> Result<()> {
     view.update_in(cx, |w, win, cx| -> Result<()> {
         ensure!(
             !w.picking_context() && w.form.is_some(),

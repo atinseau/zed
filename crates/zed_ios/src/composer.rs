@@ -22,6 +22,7 @@ pub(super) struct Session {
     pub expanded: bool,
     pub edit: bool,
     pub picking: bool,
+    pub diagnostic_picker: diagnostic_context::Picker,
     pub sources: crate::agent_context::Sources,
     pub draft_slot: Option<usize>,
 }
@@ -64,6 +65,7 @@ impl Workspace {
             sources,
             edit,
             picking: false,
+            diagnostic_picker: Default::default(),
             destination,
             expanded: false,
             draft_slot: slot,

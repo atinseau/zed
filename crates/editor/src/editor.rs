@@ -5038,10 +5038,12 @@ impl Editor {
             snippet
                 .tabstops
                 .iter()
-                .map(|tabstop| {
+                .enumerate()
+                .map(|(index, tabstop)| {
                     let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
                         tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
                     });
+                    let is_last_tabstop = index + 1 == snippet.tabstops.len();
                     let mut tabstop_ranges = tabstop
                         .ranges
                         .iter()
@@ -5055,7 +5057,15 @@ impl Editor {
                                 let start =
                                     (insertion_start + tabstop_range.start).min(snapshot.len());
                                 let end = (insertion_start + tabstop_range.end).min(snapshot.len());
-                                snapshot.anchor_before(start)..snapshot.anchor_after(end)
+                                // An empty final tabstop right after a placeholder (e.g. `$1$0`)
+                                // must stay after the text typed into that placeholder.
+                                let range_start =
+                                    if is_last_tabstop && is_end_tabstop && start == end {
+                                        snapshot.anchor_after(start)
+                                    } else {
+                                        snapshot.anchor_before(start)
+                                    };
+                                range_start..snapshot.anchor_after(end)
                             })
                         })
                         .collect::<Vec<_>>();

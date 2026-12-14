@@ -117,6 +117,10 @@ pub fn os_name(cx: &App) -> String {
     {
         "macOS".to_string()
     }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS".to_string()
+    }
     #[cfg(target_os = "linux")]
     {
         format!("Linux {}", cx.compositor_name())
@@ -140,6 +144,10 @@ pub fn guessed_os_name() -> String {
     #[cfg(target_os = "macos")]
     {
         "macOS".to_string()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS".to_string()
     }
     #[cfg(target_os = "linux")]
     {
@@ -177,7 +185,7 @@ pub fn os_version() -> String {
            // MacOS branch in particular is quite slow, hence we ought to "avoid" it in tests.
            "test binary".to_owned()
        }
-       target_os = "macos" => {
+       any(target_os = "macos", target_os = "ios") => {
            static MACOS_VERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
                Regex::new(r"(\s*\(Build [^)]*[0-9]\))").unwrap()
            });

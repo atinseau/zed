@@ -115,59 +115,60 @@ pub fn init(cx: &mut App) {
         if window.is_none() {
             return;
         }
-        workspace
-            .register_action(
-                move |workspace, action: &zed_actions::Extensions, window, cx| {
-                    let provides_filter = action.category_filter.map(|category| match category {
-                        ExtensionCategoryFilter::Themes => ExtensionProvides::Themes,
-                        ExtensionCategoryFilter::IconThemes => ExtensionProvides::IconThemes,
-                        ExtensionCategoryFilter::Languages => ExtensionProvides::Languages,
-                        ExtensionCategoryFilter::Grammars => ExtensionProvides::Grammars,
-                        ExtensionCategoryFilter::LanguageServers => {
-                            ExtensionProvides::LanguageServers
+        workspace.register_action(
+            move |workspace, action: &zed_actions::Extensions, window, cx| {
+                let provides_filter = action.category_filter.map(|category| match category {
+                    ExtensionCategoryFilter::Themes => ExtensionProvides::Themes,
+                    ExtensionCategoryFilter::IconThemes => ExtensionProvides::IconThemes,
+                    ExtensionCategoryFilter::Languages => ExtensionProvides::Languages,
+                    ExtensionCategoryFilter::Grammars => ExtensionProvides::Grammars,
+                    ExtensionCategoryFilter::LanguageServers => ExtensionProvides::LanguageServers,
+                    ExtensionCategoryFilter::ContextServers => ExtensionProvides::ContextServers,
+                    ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
+                    ExtensionCategoryFilter::DebugAdapters => ExtensionProvides::DebugAdapters,
+                });
+
+                let existing = workspace
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .find_map(|item| item.downcast::<ExtensionsPage>());
+
+                if let Some(existing) = existing {
+                    existing.update(cx, |extensions_page, cx| {
+                        if provides_filter.is_some() {
+                            extensions_page.change_provides_filter(provides_filter, cx);
                         }
-                        ExtensionCategoryFilter::ContextServers => {
-                            ExtensionProvides::ContextServers
+                        if let Some(id) = action.id.as_ref() {
+                            extensions_page.focus_extension(id, window, cx);
                         }
-                        ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
-                        ExtensionCategoryFilter::DebugAdapters => ExtensionProvides::DebugAdapters,
                     });
 
-                    let existing = workspace
-                        .active_pane()
-                        .read(cx)
-                        .items()
-                        .find_map(|item| item.downcast::<ExtensionsPage>());
-
-                    if let Some(existing) = existing {
-                        existing.update(cx, |extensions_page, cx| {
-                            if provides_filter.is_some() {
-                                extensions_page.change_provides_filter(provides_filter, cx);
-                            }
-                            if let Some(id) = action.id.as_ref() {
-                                extensions_page.focus_extension(id, window, cx);
-                            }
-                        });
-
-                        workspace.activate_item(&existing, true, true, window, cx);
-                    } else {
-                        let extensions_page = ExtensionsPage::new(
-                            workspace,
-                            provides_filter,
-                            action.id.as_deref(),
-                            window,
-                            cx,
-                        );
-                        workspace.add_item_to_active_pane(
-                            Box::new(extensions_page),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        )
-                    }
-                },
-            )
+                    workspace.activate_item(&existing, true, true, window, cx);
+                } else {
+                    let extensions_page = ExtensionsPage::new(
+                        workspace,
+                        provides_filter,
+                        action.id.as_deref(),
+                        window,
+                        cx,
+                    );
+                    workspace.add_item_to_active_pane(
+                        Box::new(extensions_page),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    )
+                }
+            },
+        );
+        // Dev extensions are compiled by Cargo and the Clang of the WASI SDK, and an
+        // iOS app cannot spawn processes.
+        if cfg!(target_os = "ios") {
+            return;
+        }
+        workspace
             .register_action(move |workspace, _: &InstallDevExtension, window, cx| {
                 let store = ExtensionStore::global(cx);
                 let prompt = workspace.prompt_for_open_path(
@@ -1476,14 +1477,16 @@ impl Render for ExtensionsPage {
                             .gap_1p5()
                             .justify_between()
                             .child(Headline::new("Extensions").size(HeadlineSize::Large))
-                            .child(
+                            .when(!cfg!(target_os = "ios"), |this| {
+                                this.child(
                                 Button::new("install-dev-extension", "Install Dev Extension")
                                     .style(ButtonStyle::Outlined)
                                     .size(ButtonSize::Medium)
                                     .on_click(|_event, window, cx| {
                                         window.dispatch_action(Box::new(InstallDevExtension), cx)
                                     }),
-                            ),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()

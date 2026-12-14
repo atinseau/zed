@@ -48,7 +48,7 @@ script/bundle-ios -t device -p release   # device, release profile
 `-t` selects `simulator` (the default) or `device`, and `-p` selects the Cargo profile: `dev` (the default), `release-fast` or `release`.
 The script generates the licenses like `script/bundle-mac`, runs `cargo build --package zed --bin zed` for the target, and writes the bundle to `target/<target>/<profile directory>/bundle/ios/Zed.app`.
 Dev builds enable `util/debug-embed`, because the app cannot read the assets from the checkout. Every build embeds the assets in the binary, so the bundle holds no other resources.
-Dev builds also contain the remote server for SSH hosts, see [Remote projects](#remote-projects).
+Builds of the dev channel also contain the remote server for SSH hosts, see [Remote projects](#remote-projects).
 
 The bundle takes its name, bundle identifier and icon from the `[package.metadata.bundle-<channel>]` section of `crates/zed/Cargo.toml`, like the macOS bundle, for the channel in `crates/zed/RELEASE_CHANNEL`.
 `crates/zed/resources/ios/Info.plist` declares the scene delegate of GPUI, the `zed` URL scheme, file sharing with the Files app and the supported orientations.
@@ -127,7 +127,8 @@ For a host key that the known hosts file does not list, it asks the question of 
 `-J`, `ProxyJump` and `ProxyCommand` fail with an explicit error, because they need another SSH connection or a local process. Other options are logged and ignored.
 Zed does not read `~/.ssh/config` and has no SSH agent. No interface imports keys yet: on the simulator, copy a key to `.ssh` in the data container that `xcrun simctl get_app_container booted dev.zed.Zed-Dev data` prints.
 
-Desktop dev builds build `remote_server` from the checkout when they connect to a host, as `ZED_BUILD_REMOTE_SERVER` controls, or upload the binary of `ZED_COPY_REMOTE_SERVER`. An iOS app cannot run Cargo, so `script/bundle-ios` builds `remote_server` for each Rust target of `ZED_IOS_REMOTE_SERVER_TARGETS` (`aarch64-apple-darwin` by default) in dev bundles, and stores it compressed as `remote_server/zed-remote-server-<os>-<arch>.gz`, the name of the release assets.
+Desktop dev builds build `remote_server` from the checkout when they connect to a host, as `ZED_BUILD_REMOTE_SERVER` controls, or upload the binary of `ZED_COPY_REMOTE_SERVER`. An iOS app cannot run Cargo, so `script/bundle-ios` builds `remote_server` with the profile of the app for each Rust target of `ZED_IOS_REMOTE_SERVER_TARGETS` (`aarch64-apple-darwin` by default) in bundles of the dev channel, and stores it compressed as `remote_server/zed-remote-server-<os>-<arch>.gz`, the name of the release assets.
+Optimized bundles of the dev channel, such as `script/bundle-ios -t device -p release-fast`, enable the `build-remote-server-binary` feature of the `remote` crate so that they look for this binary too, as optimized desktop builds do with the same feature.
 An iOS dev build uploads this binary instead of building one, and honors `ZED_COPY_REMOTE_SERVER` and `ZED_BUILD_REMOTE_SERVER` like the desktop. It fails with an explicit error for a host whose platform the bundle lacks. Building for Linux requires a C toolchain for the Linux target, for example with `cargo zigbuild` on the desktop.
 Other release channels download the remote server of their version, like the desktop.
 

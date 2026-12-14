@@ -6,6 +6,7 @@ use std::{
 
 use crate::paths::SanitizedPath;
 use itertools::Itertools;
+use path::app_container::AppContainer;
 use serde::{Deserialize, Serialize};
 
 /// A list of absolute paths, with an associated display order.
@@ -94,10 +95,23 @@ impl PathList {
     }
 
     pub fn deserialize(serialized: &SerializedPathList) -> Self {
+        Self::deserialize_in(serialized, AppContainer::current())
+    }
+
+    /// Deserializes a list serialized by [`Self::serialize_in`] with the same container,
+    /// possibly moved since then.
+    fn deserialize_in(serialized: &SerializedPathList, container: Option<&AppContainer>) -> Self {
         let mut paths: Vec<PathBuf> = if serialized.paths.is_empty() {
             Vec::new()
         } else {
-            serialized.paths.split('\n').map(PathBuf::from).collect()
+            serialized
+                .paths
+                .split('\n')
+                .map(|path| match container {
+                    Some(container) => container.from_stored(Path::new(path)).into_owned(),
+                    None => PathBuf::from(path),
+                })
+                .collect()
         };
 
         let mut order: Vec<usize> = serialized
@@ -118,6 +132,12 @@ impl PathList {
     }
 
     pub fn serialize(&self) -> SerializedPathList {
+        self.serialize_in(AppContainer::current())
+    }
+
+    /// Serializes the list, storing the paths inside `container` relative to its root. See
+    /// [`path::app_container`].
+    fn serialize_in(&self, container: Option<&AppContainer>) -> SerializedPathList {
         use std::fmt::Write as _;
 
         let mut paths = String::new();
@@ -125,7 +145,10 @@ impl PathList {
             if !paths.is_empty() {
                 paths.push('\n');
             }
-            paths.push_str(&path.to_string_lossy());
+            match container {
+                Some(container) => paths.push_str(&container.to_stored(path).to_string_lossy()),
+                None => paths.push_str(&path.to_string_lossy()),
+            }
         }
 
         let mut order = String::new();
@@ -218,6 +241,46 @@ mod tests {
                 &PathBuf::from("c"),
                 &PathBuf::from("a"),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_path_list_in_moved_app_container() {
+        let old_container = AppContainer::new(PathBuf::from("/Containers/Application/OLD"));
+        let new_container = AppContainer::new(PathBuf::from("/Containers/Application/NEW"));
+
+        let list = PathList::new(&[
+            "/Containers/Application/OLD/Documents/zed",
+            "/Containers/Application/OLD/Documents/app",
+            "/Containers/Application/OLD",
+        ]);
+        let serialized = list.serialize_in(Some(&old_container));
+        assert_eq!(serialized.paths, ".\nDocuments/app\nDocuments/zed");
+        assert_eq!(serialized.order, "2,1,0");
+
+        let deserialized = PathList::deserialize_in(&serialized, Some(&new_container));
+        assert_eq!(
+            deserialized.ordered_paths().collect_array().unwrap(),
+            [
+                &PathBuf::from("/Containers/Application/NEW/Documents/zed"),
+                &PathBuf::from("/Containers/Application/NEW/Documents/app"),
+                &PathBuf::from("/Containers/Application/NEW"),
+            ]
+        );
+        assert_eq!(
+            deserialized.serialize_in(Some(&new_container)).paths,
+            serialized.paths,
+            "the stored form does not depend on the location of the container"
+        );
+
+        // Paths outside the container, like those of remote projects, are stored unchanged.
+        let list = PathList::new(&["/home/user/zed", "/Containers/Application/OLDER/zed"]);
+        let serialized = list.serialize_in(Some(&old_container));
+        assert_eq!(serialized.paths, list.serialize_in(None).paths);
+        assert_eq!(
+            PathList::deserialize_in(&serialized, Some(&new_container)),
+            list
         );
     }
 }

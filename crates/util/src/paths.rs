@@ -18,6 +18,7 @@ use path::rel_path::RelPath;
 use path::rel_path::RelPathBuf;
 
 pub use path::PathStyle;
+pub use path::app_container;
 
 /// Returns the path to the user's home directory.
 ///

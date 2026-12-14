@@ -490,8 +490,12 @@ impl TerminalDb {
             let mut next_index = statement.bind(&item_id, 1)?;
             next_index = statement.bind(&workspace_id, next_index)?;
             next_index = statement.bind(&working_directory, next_index)?;
+            // `working_directory_path` mirrors `working_directory` as text, in the form in which
+            // `working_directory` is stored.
             statement.bind(
-                &working_directory.to_string_lossy().into_owned(),
+                &util::paths::app_container::to_stored(&working_directory)
+                    .to_string_lossy()
+                    .into_owned(),
                 next_index,
             )?;
             statement.exec()

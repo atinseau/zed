@@ -34,11 +34,13 @@ impl StaticColumnCount for SerializedEditor {
 impl Bind for SerializedEditor {
     fn bind(&self, statement: &Statement, start_index: i32) -> Result<i32> {
         let start_index = statement.bind(&self.abs_path, start_index)?;
+        // `buffer_path` mirrors `path` as text, in the form in which `path` is stored.
         let start_index = statement.bind(
-            &self
-                .abs_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            &self.abs_path.as_ref().map(|p| {
+                util::paths::app_container::to_stored(p)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
             start_index,
         )?;
         let start_index = statement.bind(&self.contents, start_index)?;

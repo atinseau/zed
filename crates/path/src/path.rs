@@ -23,6 +23,7 @@ use crate::path_component::{
 use crate::rel_path::{RelPath, StripPrefixError};
 
 pub mod abs_path;
+pub mod app_container;
 mod path_component;
 pub mod rel_path;
 mod windows_prefix;

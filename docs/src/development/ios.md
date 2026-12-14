@@ -94,7 +94,10 @@ Otherwise Zed restores the last session, and opens the paths and `zed://` URLs i
 
 GPUI has no iOS file picker yet: `prompt_for_paths` and `prompt_for_new_path` fail. Zed then shows the error and falls back to its own path prompt, as it does when the system prompt fails on Linux.
 
-iOS moves the data container of an app when the app is reinstalled or updated. Zed stores absolute paths in its database, so a session from before an update points to the old container and is not restored.
+iOS moves the data container of an app to a new directory each time it installs or updates the app, and keeps its contents.
+Zed therefore stores the paths inside the container relative to its root, which is the home directory of the app, and resolves them against the current root when it reads them back, so the session, the recent projects and the open items survive an update.
+`path::app_container` does the conversion, `sqlez` applies it to every `Path` and `PathBuf` value of the databases and `PathList` to the lists of workspace paths. The few text columns that copy a path apply it too.
+Paths outside the container, like those of remote projects, are stored unchanged. Paths that an earlier build stored as absolute paths keep pointing to the container of that build, which Zed cannot map to the new container without guessing its location, so Zed leaves those workspaces out of its recent projects and deletes them after seven days, like any workspace whose folders no longer exist.
 
 ## How Zed adapts to iOS
 
@@ -112,6 +115,7 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/settings`, `crates/ui` | The default keymap is `default-macos.json`, with the macOS base keymaps and overrides, and Option is named "option". | Hardware keyboards for iOS have the Apple layout with Command and Option. |
 | `crates/editor`, `crates/workspace`, `crates/project_panel`, `crates/terminal` | Option copies a dragged selection, tab or file, and Option types characters in the terminal unless `option_as_meta` is set, as on macOS. | Same Apple keyboard conventions. |
 | `crates/project/src/environment.rs` | A local directory has an empty shell environment. | An app cannot spawn a shell. |
+| `crates/path`, `crates/sqlez`, `crates/util` (`PathList`), `crates/workspace`, `crates/editor`, `crates/terminal_view`, `crates/git_ui` | Paths inside the app container are stored relative to its root and resolved against the current root. | iOS moves the data container of the app at each installation or update. |
 | `crates/project_panel` | The "Trash" menu item is absent for local projects. | An iOS app has no trash for its files. |
 | `crates/workspace` | The error about a database changed by a newer version of Zed offers "Dismiss" instead of "Check for Updates". | The App Store updates the app. |
 | `crates/workspace/src/workspace.rs` (`client_side_decorations`) | The window content stays inside the safe area that GPUI reports, and the reserved areas show the title bar background. Desktop windows report no safe area, so nothing changes there. | The status bar, the camera housing and the home indicator cover parts of the screen. |

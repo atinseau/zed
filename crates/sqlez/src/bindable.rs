@@ -313,9 +313,12 @@ impl<T: Bind, const COUNT: usize> Bind for [T; COUNT] {
 }
 
 impl StaticColumnCount for &Path {}
+/// Paths are stored in the form given by [`path::app_container::to_stored`], so that the paths
+/// inside the app container survive its move on iOS.
 impl Bind for &Path {
     fn bind(&self, statement: &Statement, start_index: i32) -> Result<i32> {
-        self.as_os_str()
+        path::app_container::to_stored(self)
+            .as_os_str()
             .as_encoded_bytes()
             .bind(statement, start_index)
     }
@@ -329,10 +332,8 @@ impl Bind for Arc<Path> {
 }
 impl Column for Arc<Path> {
     fn column(statement: &mut Statement, start_index: i32) -> Result<(Self, i32)> {
-        let blob = statement.column_blob(start_index)?;
-
-        path::try_from_bytes::<PathBuf>(blob)
-            .map(|path| (Arc::from(path.as_path()), start_index + 1))
+        let (path, next_index) = PathBuf::column(statement, start_index)?;
+        Ok((Arc::from(path.as_path()), next_index))
     }
 }
 
@@ -347,7 +348,11 @@ impl Column for PathBuf {
     fn column(statement: &mut Statement, start_index: i32) -> Result<(Self, i32)> {
         let blob = statement.column_blob(start_index)?;
 
-        path::try_from_bytes::<PathBuf>(blob).map(|path| (path, start_index + 1))
+        let path = path::try_from_bytes::<&Path>(blob)?;
+        Ok((
+            path::app_container::from_stored(path).into_owned(),
+            start_index + 1,
+        ))
     }
 }
 

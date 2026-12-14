@@ -5153,12 +5153,12 @@ impl workspace::SerializableItem for GitGraph {
     ) -> Option<Task<gpui::Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let repo = self.get_repository(cx)?;
-        let repo_working_path = repo
-            .read(cx)
-            .snapshot()
-            .work_directory_abs_path
-            .to_string_lossy()
-            .to_string();
+        // Stored in the form of a path column, which `get_git_graph` reads back.
+        let repo_working_path = util::paths::app_container::to_stored(
+            &repo.read(cx).snapshot().work_directory_abs_path,
+        )
+        .to_string_lossy()
+        .to_string();
 
         let selected_sha = self
             .selected_entry_idx

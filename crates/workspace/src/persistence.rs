@@ -40,7 +40,11 @@ use sqlez::{
 };
 
 use ui::{App, SharedString, px};
-use util::{ResultExt, maybe, paths::PathStyle, rel_path::RelPath};
+use util::{
+    ResultExt, maybe,
+    paths::{PathStyle, app_container},
+    rel_path::RelPath,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -1535,7 +1539,9 @@ impl WorkspaceDb {
                     && relative_worktree_path != String::default()
                 {
                     ToolchainScope::Subproject(
-                        Arc::from(worktree_root_path.as_ref()),
+                        Arc::from(
+                            app_container::from_stored(Path::new(&worktree_root_path)).as_ref(),
+                        ),
                         relative_path.into(),
                     )
                 } else {
@@ -1638,7 +1644,7 @@ impl WorkspaceDb {
                     for toolchain in toolchains {
                         let query = sql!(INSERT OR REPLACE INTO user_toolchains(remote_connection_id, workspace_id, worktree_root_path, relative_worktree_path, language_name, name, path, raw_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8));
                         let (workspace_id, worktree_root_path, relative_worktree_path) = match scope {
-                            ToolchainScope::Subproject(ref worktree_root_path, ref path) => (Some(workspace.id), Some(worktree_root_path.to_string_lossy().into_owned()), Some(path.as_unix_str().to_owned())),
+                            ToolchainScope::Subproject(ref worktree_root_path, ref path) => (Some(workspace.id), Some(app_container::to_stored(worktree_root_path).to_string_lossy().into_owned()), Some(path.as_unix_str().to_owned())),
                             ToolchainScope::Project => (Some(workspace.id), None, None),
                             ToolchainScope::Global => (None, None, None),
                         };
@@ -2603,7 +2609,7 @@ impl WorkspaceDb {
                                 language_name: LanguageName::new(&language),
                                 as_json: serde_json::Value::from_str(&json).ok()?,
                             },
-                           Arc::from(worktree_root_path.as_ref()),
+                           Arc::from(app_container::from_stored(Path::new(&worktree_root_path)).as_ref()),
                             RelPath::from_unix_str(&relative_worktree_path).log_err()?.into(),
                         ))
                     },
@@ -2638,7 +2644,9 @@ impl WorkspaceDb {
 
             insert((
                 workspace_id,
-                worktree_root_path.to_string_lossy().into_owned(),
+                app_container::to_stored(&worktree_root_path)
+                    .to_string_lossy()
+                    .into_owned(),
                 relative_worktree_path.as_unix_str(),
                 toolchain.language_name.as_ref(),
                 toolchain.name.as_ref(),
@@ -2700,11 +2708,12 @@ VALUES {placeholders};"#
                 let mut statement = Statement::prepare(conn, query)?;
                 let mut next_index = 1;
                 for (abs_path, host) in trusted_worktrees {
-                    let abs_path = abs_path.as_ref().map(|abs_path| abs_path.to_string_lossy());
-                    next_index = statement.bind(
-                        &abs_path.as_ref().map(|abs_path| abs_path.as_ref()),
-                        next_index,
-                    )?;
+                    let abs_path = abs_path.as_ref().map(|abs_path| {
+                        app_container::to_stored(abs_path)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    next_index = statement.bind(&abs_path.as_deref(), next_index)?;
                     next_index =
                         statement.bind(&remote_identity_columns(host.as_ref()), next_index)?;
                 }

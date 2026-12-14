@@ -988,6 +988,13 @@ impl VsCodeSettings {
         })
     }
 
+    // VS Code has no iOS terminal settings, and an iOS app has no local shell.
+    #[cfg(target_os = "ios")]
+    fn project_terminal_settings_content(&self) -> ProjectTerminalSettingsContent {
+        ProjectTerminalSettingsContent::default()
+    }
+
+    #[cfg(not(target_os = "ios"))]
     fn project_terminal_settings_content(&self) -> ProjectTerminalSettingsContent {
         #[cfg(target_os = "windows")]
         let platform = "windows";

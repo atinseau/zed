@@ -5,6 +5,8 @@ pub(super) mod conflicts;
 mod debug_view;
 #[path = "notebook_view.rs"]
 mod notebook_view;
+#[path = "entry_open.rs"]
+pub(super) mod entry_open;
 #[path = "tab_switcher.rs"]
 pub(super) mod tab_switcher;
 #[path = "panes.rs"]
@@ -1103,10 +1105,12 @@ impl Workspace {
                     ));
             }
             Panel::Files => {
-                list = list
+                list = entry_open::bind(list, cx)
                     .track_scroll(&self.file_scroll)
                     .track_focus(&self.tree_focus)
-                    .key_context("ProjectPanel")
+                    .key_context(if self.settings.editing_mode == modal::EditingMode::Vim {
+                        "ProjectPanel not_editing"
+                    } else { "ProjectPanel" })
                     .on_action(
                         cx.listener(|w, _: &entry_rename::SelectParent, window, cx| {
                             w.browse_directory(true, window, cx)
@@ -1318,6 +1322,7 @@ impl Workspace {
                     let dirty = self.tabs.iter().any(|t| t.dirty && t.path == path);
                     let active = selected && self.tree_menu;
                     let origin = path.clone();
+                    let selected_path = path.clone();
                     let moving = self.entry_history.cut().is_some_and(|s| s.path == path);
                     let open = row()
                         .id(("entry", index))
@@ -1367,7 +1372,9 @@ impl Workspace {
                         controls
                     };
                     let mut line = div().child(controls);
-                    if active {
+                    if active && self.tree_open_menu && !folder {
+                        line = line.child(self.tree_open_options(&selected_path, cx));
+                    } else if active {
                         let menu = row()
                             .flex_wrap()
                             .pl_2()
@@ -1464,7 +1471,7 @@ impl Workspace {
                                 )
                                 .h(px(44.)),
                             );
-                        let search = row().bg(rgb(TITLE)).px_2().child(
+                        let search = row().bg(rgb(TITLE)).px_2().justify_between().flex_wrap().child(
                             button(
                                 cx,
                                 "tree-search",
@@ -1475,6 +1482,19 @@ impl Workspace {
                             )
                             .h(px(44.)),
                         );
+                        let search = if !folder && !picture::supported(&selected_path) {
+                            let more = row().child(button(cx, "tree-open", "chevron_right", "Ouvrir…", BLUE,
+                                move |w,_,cx|{
+                                    if w.tree_menu && w.tree_selection.as_ref()==Some(&selected_path) && !w.busy {
+                                        w.tree_open_menu=true;
+                                        w.file_scroll.scroll_to_top_of_item(w.tree_row(index));
+                                        cx.notify();
+                                    }
+                                }).h(px(44.)));
+                            #[cfg(target_env = "sim")]
+                            let more = workspace_smoke::agent_diagnostics_smoke::locate("tree-open", more);
+                            search.child(more)
+                        } else { search };
                         #[cfg(target_env = "sim")]
                         let search = workspace_smoke::locate_directory_search(search);
                         line = line.child(cut).child(paths).child(search);
@@ -1688,7 +1708,9 @@ impl Workspace {
                                 rgb(MUTED).into()
                             })
                             .child(file_icon(&tab.path))
-                            .child(div().truncate().child(tab.tab_title().to_owned()))
+                            .child(div().truncate()
+                                .when(self.tree_preview == Some(tab.editor.entity_id()), |d| d.italic())
+                                .child(tab.tab_title().to_owned()))
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.activate(index, window, cx)
                             })),

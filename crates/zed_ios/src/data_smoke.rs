@@ -197,7 +197,7 @@ async fn key(
     Ok(())
 }
 
-async fn svg(
+pub(super) async fn svg(
     view: &WeakEntity<Workspace>,
     mode: Mode,
     cx: &mut AsyncWindowContext,

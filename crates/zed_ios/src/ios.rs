@@ -131,6 +131,7 @@ actions!(
 );
 
 enum Completion {
+    TreeOpen(view::entry_open::Request),
     Markdown(view::preview::Mode, String),
     PrepareEntry(entry_rename::Intent),
     BrowseTree(Option<String>),
@@ -490,6 +491,8 @@ struct Workspace {
     ending_focus: gpui::FocusHandle,
     tree_selection: Option<String>,
     tree_menu: bool,
+    tree_open_menu: bool,
+    tree_preview: Option<gpui::EntityId>,
     entry_history: entry_rename::History,
     file_scroll: gpui::ScrollHandle,
     tab_scroll: gpui::ScrollHandle,
@@ -593,6 +596,8 @@ impl Workspace {
             ending_focus: cx.focus_handle(),
             tree_selection: None,
             tree_menu: false,
+            tree_open_menu: false,
+            tree_preview: None,
             entry_history: Default::default(),
             file_scroll: gpui::ScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
@@ -1656,6 +1661,7 @@ impl Workspace {
                             this.split = None;
                             this.closed.clear();
                             this.alternate = None;
+                            this.tree_preview = None;
                             this.tab_history.clear();
                             this.tabs.clear();
                             this.skipped.clear();
@@ -1720,6 +1726,13 @@ impl Workspace {
                     }
                     Ok(Reply::Image(raster)) => this.show_picture(path,raster,window,cx),
                     Ok(Reply::Document(text, parent, read_only)) => {
+                        if let Some(Completion::TreeOpen(request)) = completion {
+                            if this.project.as_ref() == Some(&project) {
+                                this.finish_tree_open(path, Some(PreparedText::from_file(text, parent, read_only)), request, window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if let Some(Completion::Navigate(step)) = &completion {
                             if this.history.version != step.version {
                                 cx.notify();
@@ -1943,6 +1956,9 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         self.active = index;
+        if self.tree_preview == Some(self.tabs[index].editor.entity_id()) {
+            self.tree_preview = None;
+        }
         self.visit_tab(index);
         if self.tabs[index].draft_title.is_none() {
             self.finder.remember(&self.tabs[index].path);
@@ -2003,6 +2019,9 @@ impl Workspace {
         }
         self.note_closed(index, cx);
         let closed = self.tabs.remove(index).editor.entity_id();
+        if self.tree_preview == Some(closed) {
+            self.tree_preview = None;
+        }
         self.tab_history.retain(|entry| *entry != closed);
         for tab in &mut self.tabs {
             tab.thread.attachments.retain(|id| *id != closed);
@@ -2213,6 +2232,9 @@ impl Workspace {
                 }
                 let family = semantic::server_name(&tab.path);
                 let buffer = tab.buffer.read(cx);
+                if this.tree_preview == Some(editor.entity_id()) {
+                    this.tree_preview = None;
+                }
                 tab.dirty = tab.draft_title.is_some() || buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
                 tab.checkpoint(matches!(this.project, Some(Project::Server(_))), cx);
@@ -2767,6 +2789,7 @@ impl Workspace {
         self.preview.view = None;
         self.preview.embedded = None;
         self.alternate = None;
+        self.tree_preview = None;
         self.tab_history.clear();
         self.tabs = tabs;
         self.sync_extension_languages(cx);
@@ -3531,6 +3554,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             Some("ProjectPanel"),
         ),
         KeyBinding::new("space", entry_rename::Open, Some("ProjectPanel")),
+        KeyBinding::new("pageup", view::entry_open::ScrollUp, Some("ProjectPanel")),
+        KeyBinding::new("pagedown", view::entry_open::ScrollDown, Some("ProjectPanel")),
         KeyBinding::new("ctrl-cmd-o", zed_actions::OpenRemote::default(), None),
         KeyBinding::new(
             "ctrl-cmd-shift-o",

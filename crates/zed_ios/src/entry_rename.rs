@@ -311,11 +311,14 @@ impl Workspace {
             return;
         };
         let path = join(&self.directory, &entry.name);
+        self.tree_open_menu = false;
         self.tree_menu = menu && !(self.tree_menu && self.tree_selection.as_ref() == Some(&path));
         self.tree_selection = Some(path);
-        self.file_scroll.scroll_to_item(
-            index + 1 + usize::from(self.tabs.is_empty() && !self.closed.is_empty()),
-        );
+        if self.tree_menu {
+            self.file_scroll.scroll_to_top_of_item(self.tree_row(index));
+        } else {
+            self.file_scroll.scroll_to_item(self.tree_row(index));
+        }
         window.focus(&self.tree_focus, cx);
         window.dismiss_virtual_keyboard();
         cx.notify();
@@ -398,18 +401,15 @@ impl Workspace {
         match key {
             "up" => self.select_entry(i.saturating_sub(1), false, window, cx),
             "down" => self.select_entry((i + 1).min(self.entries.len() - 1), false, window, cx),
+            "escape" if self.tree_menu && self.tree_open_menu => {
+                self.tree_open_menu = false;
+                cx.notify();
+            }
             "escape" => {
                 self.tree_menu = false;
                 cx.notify();
             }
-            "open" => {
-                let e = &self.entries[i];
-                if e.folder {
-                    self.browse_directory(false, window, cx);
-                } else {
-                    self.choose(join(&self.directory, &e.name), false, window, cx);
-                }
-            }
+            "open" => self.open_tree_selection(view::entry_open::Target::PreviewTab, window, cx),
             _ => {}
         }
     }

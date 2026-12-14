@@ -28,7 +28,7 @@ impl agent::Thread {
     pub(super) fn can_continue(&self) -> bool {
         !self.private && self.record.revision > 0 && !self.record.turns.is_empty()
     }
-    fn can_replace(&self) -> Result<()> {
+    pub(super) fn can_replace(&self) -> Result<()> {
         ensure!(
             !self.private
                 && !self.failed

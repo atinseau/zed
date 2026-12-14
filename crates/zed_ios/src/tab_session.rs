@@ -321,6 +321,9 @@ impl Workspace {
         let focus = self.tabs[self.active].editor.entity_id();
         let mut tab = self.tabs.remove(index);
         tab.pinned = !tab.pinned;
+        if self.tree_preview == Some(tab.editor.entity_id()) {
+            self.tree_preview = None;
+        }
         let destination = self.tabs.partition_point(|t| t.pinned);
         self.tabs.insert(destination, tab);
         self.active = self

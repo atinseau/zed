@@ -51,11 +51,12 @@ impl Split {
         if self.zoom {
             return None;
         }
-        layout(
-            self.size.width.into(),
-            self.size.height.into(),
-            self.columns,
-        )
+        // Keep both files visible on a folded portrait screen when the
+        // requested columns no longer fit. A second view of one file can hide.
+        let width = f32::from(self.size.width);
+        let height = f32::from(self.size.height);
+        let columns = self.columns && (self.mirror.is_some() || width >= 480.);
+        layout(width, height, columns)
     }
     fn towards(&self, d: Direction) -> bool {
         self.axis().unwrap_or(self.columns) == columns(d) && self.second != second(d)
@@ -168,6 +169,32 @@ impl Workspace {
                 return;
             }
         };
+        self.install_split(direction, other, mirror, window, cx);
+    }
+
+    pub(super) fn split_entry(
+        &mut self,
+        direction: Direction,
+        other: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let mirror = (tab.editor.entity_id() == other).then(|| {
+            tab.editor.update(cx, |editor, cx| cx.new(|cx| editor.clone(window, cx)))
+        });
+        self.install_split(direction, other, mirror, window, cx);
+    }
+
+    fn install_split(
+        &mut self,
+        direction: Direction,
+        other: gpui::EntityId,
+        mirror: Option<Entity<Editor>>,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) {
+        self.tree_preview = None;
         self.split = Some(Split {
             other,
             mirror,
@@ -504,7 +531,7 @@ impl Workspace {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .on_children_prepainted(move |bounds, _, cx| {
+            .on_children_prepainted(move |bounds, window, cx| {
                 if let Some(b) = bounds.first() {
                     let _ = weak.update(cx, |w, cx| {
                         if let Some(split) = &mut w.split
@@ -512,6 +539,9 @@ impl Workspace {
                         {
                             split.size = b.size;
                             split.drag = None;
+                            // Rebuild the pair after prepaint, even if the keyboard
+                            // animation has already delivered its final frame.
+                            window.on_next_frame(|window, _| window.refresh());
                             cx.notify();
                         }
                     });

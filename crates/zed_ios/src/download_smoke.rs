@@ -98,12 +98,6 @@ async fn confirm(view: &View, error: bool, cx: &mut Cx) -> Result<()> {
 
 pub(super) async fn run(view: &View, mode: &str, id: uuid::Uuid, cx: &mut Cx) -> Result<()> {
     view.update_in(cx, |w, win, cx| -> Result<()> {
-        eprintln!(
-            "ZED_DOWNLOAD_LAYOUT {mode} · {:?} · {:?} · wide={}",
-            win.viewport_size(),
-            win.insets().safe_area,
-            w.wide_layout(win)
-        );
         if mode == "local" {
             w.execute(String::new(), Operation::List, win, cx);
         } else {
@@ -143,6 +137,19 @@ pub(super) async fn run(view: &View, mode: &str, id: uuid::Uuid, cx: &mut Cx) ->
     }
     select(view, "Assets", cx).await?;
     key(view, "shift-f10", cx).await?;
+    // The first window size can still refer to the outside display at launch.
+    // Sample the painted project menu, then keep the viewport stable for all shots.
+    let layout = view.update_in(cx, |w, win, _| {
+        (
+            win.viewport_size(),
+            win.insets().safe_area,
+            w.wide_layout(win),
+        )
+    })?;
+    eprintln!(
+        "ZED_DOWNLOAD_LAYOUT {mode} · {:?} · {:?} · wide={}",
+        layout.0, layout.1, layout.2
+    );
     capture("dl", mode, id, "menu", cx).await?;
     tap(view, "tree-download", cx).await?;
     wait_for_storage(view, cx).await?;
@@ -218,6 +225,14 @@ pub(super) async fn run(view: &View, mode: &str, id: uuid::Uuid, cx: &mut Cx) ->
         view.read_with(cx, |w, _| matches!(w.project, Some(Project::Server(_)))
             && w.tree_selection.as_deref() == Some("guide.md"))?,
         "Session SSH perdue"
+    );
+    ensure!(
+        view.update_in(cx, |w, win, _| (
+            win.viewport_size(),
+            win.insets().safe_area,
+            w.wide_layout(win)
+        ))? == layout,
+        "Disposition modifiée pendant le téléchargement"
     );
     eprintln!(
         "ZED_DOWNLOAD_OK {mode} · GPUI · touch · palette · folder · cancel · conflict · stale source · stale destination · limit · new project"

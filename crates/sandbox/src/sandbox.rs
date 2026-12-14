@@ -5,6 +5,14 @@
 //! a Process Security Environment (an AppContainer). Restricted-network policies are enforced by an
 //! in-process HTTP/HTTPS proxy (the `http_proxy` crate) that this crate
 //! constructs and owns; callers only describe intent via [`SandboxPolicy`].
+//!
+//! Other platforms, such as iOS where an app cannot spawn processes, have no
+//! backend: [`Sandbox::wrap`] returns [`SandboxError::UnsupportedPlatform`] and
+//! the resolved policy is never read.
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
 
 use std::{
     collections::HashMap,
@@ -1024,7 +1032,12 @@ impl Sandbox {
             let _ = policy;
             windows_psec::check_available().map_err(map_anyhow_error)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "ios")]
+        {
+            let _ = policy;
+            Err(SandboxError::UnsupportedPlatform)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "ios")))]
         {
             let _ = policy;
             Ok(())

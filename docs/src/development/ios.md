@@ -48,6 +48,7 @@ script/bundle-ios -t device -p release   # device, release profile
 `-t` selects `simulator` (the default) or `device`, and `-p` selects the Cargo profile: `dev` (the default), `release-fast` or `release`.
 The script generates the licenses like `script/bundle-mac`, runs `cargo build --package zed --bin zed` for the target, and writes the bundle to `target/<target>/<profile directory>/bundle/ios/Zed.app`.
 Dev builds enable `util/debug-embed`, because the app cannot read the assets from the checkout. Every build embeds the assets in the binary, so the bundle holds no other resources.
+Dev builds also contain the remote server for SSH hosts, see [Remote projects](#remote-projects).
 
 The bundle takes its name, bundle identifier and icon from the `[package.metadata.bundle-<channel>]` section of `crates/zed/Cargo.toml`, like the macOS bundle, for the channel in `crates/zed/RELEASE_CHANNEL`.
 `crates/zed/resources/ios/Info.plist` declares the scene delegate of GPUI, the `zed` URL scheme, file sharing with the Files app and the supported orientations.
@@ -99,6 +100,34 @@ Zed therefore stores the paths inside the container relative to its root, which 
 `path::app_container` does the conversion, `sqlez` applies it to every `Path` and `PathBuf` value of the databases and `PathList` to the lists of workspace paths. The few text columns that copy a path apply it too.
 Paths outside the container, like those of remote projects, are stored unchanged. Paths that an earlier build stored as absolute paths keep pointing to the container of that build, which Zed cannot map to the new container without guessing its location, so Zed leaves those workspaces out of its recent projects and deletes them after seven days, like any workspace whose folders no longer exist.
 
+## Remote projects
+
+Zed opens SSH projects on iOS like on the desktop, from the `ssh_connections` settings, the remote projects modal or an `ssh://` URL.
+It installs `remote_server` on the host, starts its proxy and talks to it with the same protocol, so language servers, Git, search and project symbols run on the host.
+The difference is the SSH client. An iOS app cannot start the `ssh` binary, so `remote::transport::russh` connects to the host inside Zed with the [russh](https://crates.io/crates/russh) crate.
+It runs the commands of `remote::transport::ssh` on SSH channels, uploads files with SFTP and shares the code that detects the platform of the host and installs the remote server.
+
+The connection reads the same options as `ssh`:
+
+| Option | Source |
+| --- | --- |
+| Host, port, user | The connection, then the first `-p`, `-l`, `-o Port=`, `-o User=` or `-o HostName=` of its `args`. The default port is 22. Without a user, Zed takes `USER` or `LOGNAME` from its environment, and fails with an error that asks for one when neither is set. |
+| Identity files | Each `-i` and `-o IdentityFile=` of `args`. Without them, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa` and `~/.ssh/id_ed25519`. Relative paths and `~` are relative to the home directory of the app, which is its data container on iOS. |
+| Known hosts | `~/Library/Application Support/Zed/ssh/known_hosts` in the data container, or the file of `-o UserKnownHostsFile=`. |
+| Port forwards | `port_forwards`, `-L` and `-o LocalForward=`. Zed listens on the local ports and forwards the connections through the session. |
+| Timeout | `connection_timeout` or `-o ConnectTimeout=`, 17 seconds by default, like the wait of the `ssh` transport for a connection that opens no prompt. |
+
+Zed tries the identity files, then keyboard-interactive and password authentication, and asks for passphrases and passwords with the prompts of `ssh`.
+For a host key that the known hosts file does not list, it asks the question of `ssh` and adds the key once the user answers `yes` or the fingerprint. It refuses a key that differs from the known one, with the warning of `ssh`.
+`-J`, `ProxyJump` and `ProxyCommand` fail with an explicit error, because they need another SSH connection or a local process. Other options are logged and ignored.
+Zed does not read `~/.ssh/config` and has no SSH agent. No interface imports keys yet: on the simulator, copy a key to `.ssh` in the data container that `xcrun simctl get_app_container booted dev.zed.Zed-Dev data` prints.
+
+Desktop dev builds build `remote_server` from the checkout when they connect to a host, as `ZED_BUILD_REMOTE_SERVER` controls, or upload the binary of `ZED_COPY_REMOTE_SERVER`. An iOS app cannot run Cargo, so `script/bundle-ios` builds `remote_server` for each Rust target of `ZED_IOS_REMOTE_SERVER_TARGETS` (`aarch64-apple-darwin` by default) in dev bundles, and stores it compressed as `remote_server/zed-remote-server-<os>-<arch>.gz`, the name of the release assets.
+An iOS dev build uploads this binary instead of building one, and honors `ZED_COPY_REMOTE_SERVER` and `ZED_BUILD_REMOTE_SERVER` like the desktop. It fails with an explicit error for a host whose platform the bundle lacks. Building for Linux requires a C toolchain for the Linux target, for example with `cargo zigbuild` on the desktop.
+Other release channels download the remote server of their version, like the desktop.
+
+Run `cargo test --package remote --features russh` to test the transport on the desktop. On macOS, the tests connect to the `sshd` of the system, run as the current user on a free port.
+
 ## How Zed adapts to iOS
 
 An iOS app runs in a sandbox. It cannot spawn processes, write outside its container, or replace its own bundle, and the App Store installs its updates.
@@ -110,6 +139,8 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/zed` (`main.rs`, `zed.rs`, `reliability.rs`) | The `crashes` crate is not a dependency. Zed installs no crash handler and uploads no minidumps, neither its own nor those of a remote server. | `minidump-writer` and `crash-handler` have no iOS backend. iOS reports crashes through MetricKit. |
 | `crates/zed/src/main.rs` | The single instance check always succeeds. | iOS runs at most one instance of an app. |
 | `crates/zed/src/main.rs` | Zed loads no login shell environment at launch, and opens the `Documents` folder of the app when it has no workspace to restore. | An app cannot spawn a shell, and its local files live in its container. |
+| `crates/remote` | SSH connections use `remote::transport::russh`, and dev builds take the remote server from the app bundle, see [Remote projects](#remote-projects). The `russh` feature builds the transport on other platforms for its tests. | An app cannot start the `ssh` binary or run Cargo. |
+| `crates/remote` | Terminals, tasks, debug adapters, ACP agents and context servers of SSH projects fail with "Zed connects to this SSH host without an ssh process, and cannot run this command on the host through one". | The desktop runs them through a local `ssh` process. |
 | `crates/zed/build.rs` | The binary links with `-ObjC`, as on macOS, and without the macOS frameworks. | WebRTC adds methods to UIKit classes in Objective-C categories, which the linker drops otherwise. iOS has no ScreenCaptureKit. |
 | `crates/paths` | Data, logs and caches use `~/Library/Application Support/Zed`, `~/Library/Logs/Zed` and `~/Library/Caches/Zed` as on macOS. The configuration lives in `~/Library/Application Support/Zed/config`. `paths::documents_dir` returns the `Documents` folder. | An app can only write to its container, where `~/.config` and `~/.cache` are not writable on a device. |
 | `crates/settings`, `crates/ui` | The default keymap is `default-macos.json`, with the macOS base keymaps and overrides, and Option is named "option". | Hardware keyboards for iOS have the Apple layout with Command and Option. |

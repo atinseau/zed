@@ -263,22 +263,26 @@ impl Workspace {
             }
         }
         if split.is_some() || request.target == Target::PreviewTab {
-            // GPUI installs the focused editor's UIKit text handler during paint.
-            // Dismissing before that installation would immediately reopen the keyboard.
-            cx.on_next_frame(window, move |_, window, cx| {
-                cx.on_next_frame(window, move |workspace, window, cx| {
-                    if workspace.form.is_none()
-                        && workspace.tabs.get(workspace.active).is_some_and(|tab| {
-                            tab.editor.entity_id() == active
-                                && tab.editor.focus_handle(cx).is_focused(window)
-                        })
-                    {
-                        window.dismiss_virtual_keyboard();
-                    }
-                });
-            });
+            self.dismiss_after_open(active,window,cx);
         }
         cx.notify();
+    }
+
+    pub(in crate::ios) fn dismiss_after_open(&self, active:EntityId, window:&mut Window,cx:&mut Cx) {
+        // GPUI installs the focused editor's UIKit text handler during paint.
+        // Dismissing before that installation would immediately reopen the keyboard.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |workspace, window, cx| {
+                if workspace.form.is_none()
+                    && workspace.tabs.get(workspace.active).is_some_and(|tab| {
+                        tab.editor.entity_id() == active
+                            && tab.editor.focus_handle(cx).is_focused(window)
+                    })
+                {
+                    window.dismiss_virtual_keyboard();
+                }
+            });
+        });
     }
 
     pub(super) fn tree_open_options(&self, path: &str, cx: &Cx) -> gpui::Div {

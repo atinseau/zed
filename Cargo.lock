@@ -24090,6 +24090,7 @@ dependencies = [
  "lsp",
  "markdown",
  "markdown_preview",
+ "menu",
  "nbformat",
  "objc2 0.6.3",
  "objc2-ui-kit",

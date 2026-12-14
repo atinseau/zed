@@ -115,6 +115,7 @@ impl Picker {
             index: None,
             cursor: None,
             lookup: Some(semantic::Lookup {
+                calls: None,
                 method,
                 report: None,
             }),
@@ -429,6 +430,10 @@ impl Workspace {
     ) {
         let Some(state) = &self.symbols else { return };
         if self.busy || revision != state.revision || state.input != self.input.read(cx).text(cx) {
+            return;
+        }
+        if state.lookup.as_ref().is_some_and(|l| l.method.hierarchy()) {
+            self.open_call(i, false, window, cx);
             return;
         }
         let Some(row) = state.rows.get(i) else { return };

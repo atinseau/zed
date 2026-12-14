@@ -2112,6 +2112,44 @@ impl Workspace {
 }
 
 impl Workspace {
+    fn calls_bar(&self, panel: gpui::Div, state: &symbols::Picker, lookup: &semantic::Lookup, cx: &Cx) -> gpui::Div {
+        use semantic::calls::Step;
+        let panel = panel.track_focus(&self.diagnostic_focus).key_context("DuoCalls")
+            .capture_action(cx.listener(|w, _: &zed_actions::ToggleDirection, win, cx| {
+                cx.stop_propagation();
+                w.call_step(Step::Reverse,win,cx);
+            }))
+            .capture_action(cx.listener(|w, _: &menu::SelectChild, win, cx| {
+                cx.stop_propagation();
+                w.call_step(Step::Child,win,cx);
+            }))
+            .capture_action(cx.listener(|w, _: &menu::SelectParent, win, cx| {
+                cx.stop_propagation();
+                w.call_step(Step::Parent,win,cx);
+            }))
+            .capture_action(cx.listener(|w, _: &menu::SecondaryConfirm, win, cx| {
+                cx.stop_propagation();
+                w.call_step(Step::Adjacent,win,cx);
+            }));
+        let Some(report) = &lookup.report else {return panel};
+        let revision=state.revision;
+        let control=|id:&'static str,icon:&'static str,step:Step,active:bool| {
+            let item=div().child(button(cx,id,icon,"",if active {BLUE} else {MUTED},move |w,win,cx|{
+                if active && w.symbols.as_ref().is_some_and(|s|s.revision==revision){
+                    w.call_step(step,win,cx);
+                }
+            }).size(px(44.)));
+            #[cfg(target_env = "sim")]
+            let item=workspace_smoke::agent_diagnostics_smoke::locate(id,item);
+            item
+        };
+        let controls=row().px_1().h(px(44.)).flex_none()
+            .when(lookup.has_parent(),|r|r.child(control("calls-back","chevron_left",Step::Parent,!state.pending)))
+            .child(label(report.description.clone()).pl_1().text_size(px(14.)))
+            .child(control("calls-reverse","arrow_right_left",Step::Reverse,!state.pending));
+        panel.child(controls)
+    }
+
     pub(super) fn symbols_panel(
         &self,
         panel: gpui::Div,
@@ -2119,6 +2157,7 @@ impl Workspace {
         state: &symbols::Picker,
         cx: &Cx,
     ) -> gpui::Div {
+        let hierarchy=state.lookup.as_ref().is_some_and(|l|l.method.hierarchy());
         let diagnostics_view = state.lookup.as_ref().is_some_and(|l| l.method.diagnostic());
         let project = state.lookup.as_ref().is_some_and(|l| l.method == Method::ProjectDiagnostics);
         let panel = panel.when(diagnostics_view, |d| d.track_focus(&self.diagnostic_focus)
@@ -2143,7 +2182,7 @@ impl Workspace {
                     MUTED,
                     move |w, window, cx| {
                         if w.input.focus_handle(cx).is_focused(window) {
-                            if diagnostics_view { window.focus(&w.diagnostic_focus, cx); } else { window.blur(cx); }
+                            if diagnostics_view || hierarchy { window.focus(&w.diagnostic_focus, cx); } else { window.blur(cx); }
                             window.dismiss_virtual_keyboard();
                         } else {
                             window.focus(&w.input.focus_handle(cx), cx);
@@ -2173,6 +2212,9 @@ impl Workspace {
         } else {
             panel.child(header)
         };
+        if let Some(lookup)=state.lookup.as_ref().filter(|l|l.method.hierarchy()){
+            panel=self.calls_bar(panel,state,lookup,cx);
+        }
         if diagnostics_view {
             let toggle = button(cx, "diagnostic-warnings",
                 if self.include_warnings { "check" } else { "" },
@@ -2320,6 +2362,14 @@ impl Workspace {
                     ))
                     .child(list);
             }
+            if lookup.method.hierarchy(){
+                if !state.message.is_empty(){
+                    panel=panel.child(note(state.message.clone(),ORANGE));
+                }
+                if state.rows.is_empty(){
+                    return panel.child(note(if !state.input.is_empty(){"Aucun appel pour ce filtre"}else if lookup.method==Method::IncomingCalls{"Aucun appel entrant"}else{"Aucun appel sortant"},MUTED));
+                }
+            }
             if lookup.method == Method::Hover {
                 return panel.child(note(report.server.clone(), BLUE)).child(
                     div()
@@ -2347,7 +2397,7 @@ impl Workspace {
                 MUTED,
             ));
         }
-        if !state.message.is_empty() {
+        if !state.message.is_empty() && !state.lookup.as_ref().is_some_and(|l|l.method.hierarchy()) {
             panel = panel.child(note(state.message.clone(), ORANGE))
         }
         if state.input.len() > 1024 {
@@ -2399,7 +2449,7 @@ impl Workspace {
                                                 .truncate()
                                                 .text_size(px(11.))
                                                 .text_color(rgb(MUTED))
-                                                .child(item.path.to_string()),
+                                                .child(state.lookup.as_ref().and_then(|l|l.call_detail(item.id)).unwrap_or_else(|| item.path.to_string())),
                                         )
                                     }),
                             )
@@ -2416,7 +2466,23 @@ impl Workspace {
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.pick_symbol(revision, index, window, cx)
                             }));
-                        let controls = div().w_full().child(result);
+                        let controls = if hierarchy {
+                            use semantic::calls::Step;
+                            let action = |name: &'static str, glyph, step| {
+                                let item = div().child(button(cx,(name,index),glyph,"",BLUE,move |w,win,cx|{
+                                    if let Some(s)=w.symbols.as_mut().filter(|s|!s.pending && s.revision==revision && index<s.rows.len()){
+                                        s.selected=index;
+                                        w.call_step(step,win,cx);
+                                    }
+                                }).size(px(44.)));
+                                #[cfg(target_env = "sim")]
+                                let item=if index==0 {workspace_smoke::agent_diagnostics_smoke::locate(name,item)}else{item};
+                                item
+                            };
+                            row().w_full().child(result.flex_1().min_w_0().pr_1())
+                                .child(action("calls-split","split",Step::Adjacent))
+                                .child(action("calls-child","chevron_right",Step::Child))
+                        } else {div().w_full().child(result)};
                         #[cfg(target_env = "sim")]
                         let controls = if workspace.touch_test
                             && state.project

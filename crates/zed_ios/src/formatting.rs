@@ -152,6 +152,7 @@ impl Workspace {
             let source = tab.editor.read(cx).text(cx);
             storage::validate_text(source.as_bytes())?;
             requests.push(Request {
+                call_root: None,
                 agent_excerpts: None,
                 toolchain: toolchains::selection(&self.project, &self.settings, server),
                 method,

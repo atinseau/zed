@@ -4768,6 +4768,12 @@ impl Render for Workspace {
                     w.capture_navigation(Method::Implementation, window, cx)
                 },
             ))
+            .capture_action(cx.listener(|w, _: &zed_actions::ShowIncomingCalls, win, cx| {
+                w.capture_navigation(Method::IncomingCalls,win,cx)
+            }))
+            .capture_action(cx.listener(|w, _: &zed_actions::ShowOutgoingCalls, win, cx| {
+                w.capture_navigation(Method::OutgoingCalls,win,cx)
+            }))
             .capture_action(cx.listener(|w, _: &diagnostics::Deploy, win, cx| {
                 if w.paired_diagnostics() && w.accepts_editor_commands(win,cx) {
                     cx.stop_propagation();

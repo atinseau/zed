@@ -375,6 +375,7 @@ impl Pending {
             let name = w.navigation_server()?;
             let tab = w.tabs.get(w.active)?;
             let request = Request {
+                call_root: None,
                 agent_excerpts: None,
                 toolchain: toolchains::selection(&w.project, &w.settings, name),
                 path: tab.path.clone(),

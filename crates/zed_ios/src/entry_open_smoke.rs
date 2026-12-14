@@ -84,7 +84,7 @@ fn pair(view: &View, path: &str, peer: &str, columns: bool, cx: &mut Cx) -> Resu
     })?
 }
 
-async fn visible_pair(view: &View, mode: &str, direction: &str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn visible_pair(view: &View, mode: &str, direction: &str, cx: &mut Cx) -> Result<()> {
     let mut last = None;
     let mut stable = 0;
     for _ in 0..55 {

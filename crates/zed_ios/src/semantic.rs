@@ -1,4 +1,6 @@
 use super::*;
+#[path = "call_hierarchy.rs"]
+pub(super) mod calls;
 #[path = "completion.rs"]
 pub(super) mod completion;
 #[path = "diagnostics.rs"]
@@ -16,6 +18,8 @@ use std::collections::BTreeMap;
 pub(super) enum Method {
     Definition,
     References,
+    IncomingCalls,
+    OutgoingCalls,
     TypeDefinition,
     Implementation,
     Hover,
@@ -31,7 +35,10 @@ pub(super) enum Method {
 }
 
 impl Method {
-    pub const ALL: [Self; 13] = [
+    pub fn hierarchy(self) -> bool {
+        matches!(self, Self::IncomingCalls | Self::OutgoingCalls)
+    }
+    pub const ALL: [Self; 15] = [
         Self::Completion,
         Self::SignatureHelp,
         Self::CodeAction,
@@ -41,6 +48,8 @@ impl Method {
         Self::Diagnostics,
         Self::Definition,
         Self::References,
+        Self::IncomingCalls,
+        Self::OutgoingCalls,
         Self::TypeDefinition,
         Self::Implementation,
         Self::Hover,
@@ -52,6 +61,8 @@ impl Method {
     pub fn command(self) -> &'static str {
         match self {
             Self::Definition => "editor::GoToDefinition",
+            Self::IncomingCalls => "call_hierarchy::ShowIncomingCalls",
+            Self::OutgoingCalls => "call_hierarchy::ShowOutgoingCalls",
             Self::References => "editor::FindAllReferences",
             Self::TypeDefinition => "editor::GoToTypeDefinition",
             Self::Implementation => "editor::GoToImplementation",
@@ -70,6 +81,8 @@ impl Method {
     pub fn caption(self) -> &'static str {
         match self {
             Self::Definition => "Aller à la définition",
+            Self::IncomingCalls => "Appels entrants",
+            Self::OutgoingCalls => "Appels sortants",
             Self::References => "Trouver les références",
             Self::TypeDefinition => "Définition du type",
             Self::Implementation => "Implémentations",
@@ -88,6 +101,8 @@ impl Method {
     pub fn shortcut(self) -> &'static str {
         match self {
             Self::Definition => "F12",
+            Self::IncomingCalls => "⌘K ⌘H",
+            Self::OutgoingCalls => "",
             Self::References => "⌥⇧F12",
             Self::TypeDefinition => "⌘F12",
             Self::Implementation => "⇧F12",
@@ -116,6 +131,8 @@ pub(crate) struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_excerpts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    call_root: Option<calls::Node>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     toolchain: Option<toolchains::Selection>,
     path: String,
     method: Method,
@@ -129,6 +146,7 @@ pub(crate) struct Request {
 
 #[derive(Deserialize)]
 struct Hit {
+    call: Option<calls::Edge>,
     excerpt: Option<crate::agent_context::Excerpt>,
     path: String,
     start: usize,
@@ -142,6 +160,7 @@ struct Hit {
 
 #[derive(Deserialize)]
 pub(crate) struct Report {
+    root: Option<calls::Node>,
     pub server: String,
     pub partial: bool,
     pub description: String,
@@ -163,6 +182,7 @@ pub(crate) struct Report {
 pub(super) struct Lookup {
     pub method: Method,
     pub report: Option<Report>,
+    pub calls: Option<calls::Trail>,
 }
 
 impl Lookup {
@@ -202,6 +222,9 @@ impl Lookup {
                     return true;
                 }
                 let mut haystack = format!("{} {}", hit.path, hit.preview);
+                if let Some(edge) = &hit.call {
+                    haystack.push_str(&format!(" {} {}", edge.name, edge.node.path));
+                }
                 if let Some(problem) = &hit.diagnostic {
                     haystack.push_str(&format!(" {} {}", problem.label(), problem.message));
                 }
@@ -209,11 +232,14 @@ impl Lookup {
                 query.split_whitespace().all(|word| haystack.contains(word))
             })
             .map(|(id, hit)| symbols::Row {
-                label: hit
-                    .diagnostic
-                    .as_ref()
-                    .map(|d| d.label().into())
-                    .unwrap_or_else(|| hit.preview.clone().into()),
+                label: if let Some(edge) = &hit.call {
+                    edge.caption().into()
+                } else {
+                    hit.diagnostic
+                        .as_ref()
+                        .map(|d| d.label().into())
+                        .unwrap_or_else(|| hit.preview.clone().into())
+                },
                 path: hit.path.as_str().into(),
                 line: hit.line,
                 depth: 0,
@@ -249,6 +275,25 @@ impl Workspace {
             return None;
         }
         self.tabs.get(self.active)?.semantic_server()
+    }
+
+    fn navigation_request(&self, method: Method, name: &str, offset: usize, cx: &App) -> Request {
+        Request {
+            call_root: None,
+            agent_excerpts: None,
+            toolchain: toolchains::selection(&self.project, &self.settings, name),
+            change: None,
+            formatting: None,
+            path: self.tabs[self.active].path.clone(),
+            method,
+            offset,
+            buffers: self
+                .tabs
+                .iter()
+                .filter(|doc| server_name(&doc.path) == Some(name))
+                .map(|doc| (doc.path.clone(), doc.editor.read(cx).text(cx)))
+                .collect(),
+        }
     }
 
     pub(super) fn capture_navigation(
@@ -327,21 +372,11 @@ impl Workspace {
         }
         let editor_id = tab.editor.entity_id();
         let offset = cursor(tab, cx);
-        let request = Request {
-            agent_excerpts: None,
-            toolchain: toolchains::selection(&self.project, &self.settings, name),
-            change: None,
-            formatting: None,
-            path: tab.path.clone(),
-            method,
-            offset,
-            buffers: self
-                .tabs
-                .iter()
-                .filter(|doc| server_name(&doc.path) == Some(name))
-                .map(|doc| (doc.path.clone(), doc.editor.read(cx).text(cx)))
-                .collect(),
-        };
+        let request = self.navigation_request(method, name, offset, cx);
+        if method.hierarchy() {
+            self.begin_hierarchy(request, window, cx);
+            return;
+        }
         let digest = crate::project_search::hash(&tab.editor.read(cx).text(cx));
         let inputs = (method == Method::Diagnostics).then(|| diagnostics::inputs(self, name, cx));
         if method == Method::Rename {

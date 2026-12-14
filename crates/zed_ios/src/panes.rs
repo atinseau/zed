@@ -172,7 +172,7 @@ impl Workspace {
         self.install_split(direction, other, mirror, window, cx);
     }
 
-    pub(super) fn split_entry(
+    pub(in crate::ios) fn split_entry(
         &mut self,
         direction: Direction,
         other: gpui::EntityId,

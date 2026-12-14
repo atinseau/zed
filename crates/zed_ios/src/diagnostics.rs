@@ -348,6 +348,7 @@ impl Workspace {
     pub(in crate::ios) fn diagnostic_request(&self, agent: bool, cx: &App) -> Request {
         Request {
             method: Method::ProjectDiagnostics,
+            call_root: None,
             agent_excerpts: agent.then_some(true),
             path: String::new(),
             offset: 0,

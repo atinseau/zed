@@ -142,6 +142,7 @@ enum Completion {
     Jump(finder::Position),
     Save(PendingSave, Option<language::LineEnding>),
     SaveDraft(Entity<Editor>, language::TextBufferSnapshot, AfterDraft),
+    Call(Box<semantic::calls::Jump>),
     Reveal(project_find::Destination, Option<Box<diagnostics::Pending>>),
 }
 struct PendingSave {
@@ -895,7 +896,7 @@ impl Workspace {
                 && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
             if ending {
                 window.focus(&self.ending_focus, cx);
-            } else if lookup.is_some_and(Method::diagnostic) {
+            } else if lookup.is_some_and(|method|method.diagnostic() || method.hierarchy()) {
                 window.focus(&self.diagnostic_focus, cx);
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
@@ -1729,6 +1730,13 @@ impl Workspace {
                     }
                     Ok(Reply::Image(raster)) => this.show_picture(path,raster,window,cx),
                     Ok(Reply::Document(text, parent, read_only)) => {
+                        if let Some(Completion::Call(jump)) = completion {
+                            if this.project.as_ref() == Some(&project) && jump.matches(&path) {
+                                this.finish_call(*jump, Some(PreparedText::from_file(text, parent, read_only)), window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if let Some(Completion::TreeOpen(request)) = completion {
                             if this.project.as_ref() == Some(&project) {
                                 this.finish_tree_open(path, Some(PreparedText::from_file(text, parent, read_only)), request, window, cx);
@@ -3585,6 +3593,14 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
     context_picker::bind(cx);
     view::thread_search::bind(cx);
     view::outline_panel::bind(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-k cmd-h", zed_actions::ShowIncomingCalls, Some("Editor && mode == full")),
+        KeyBinding::new("cmd-k cmd-h", zed_actions::ToggleDirection, Some("DuoCalls || (DuoCalls > Editor)")),
+        KeyBinding::new("cmd-k right", menu::SelectChild, Some("DuoCalls || (DuoCalls > Editor)")),
+        KeyBinding::new("cmd-k left", menu::SelectParent, Some("DuoCalls || (DuoCalls > Editor)")),
+        KeyBinding::new("cmd-enter", menu::SecondaryConfirm, Some("DuoCalls || (DuoCalls > Editor)")),
+        KeyBinding::new("ctrl-enter", menu::SecondaryConfirm, Some("DuoCalls || (DuoCalls > Editor)")),
+    ]);
 
     if modal {
         match settings::KeymapFile::load_asset_allow_partial_failure(settings::VIM_KEYMAP_PATH, cx)

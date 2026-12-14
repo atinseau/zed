@@ -7402,6 +7402,9 @@ async fn run_resume_stage(
     if let Some(stage) = stage.strip_prefix("tree-br-") {
         return branch_review_smoke::run(view, stage, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-ch-") {
+        return calls_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-ol-") {
         return outline_smoke::run(view, mode, id, cx).await;
     }
@@ -9801,6 +9804,8 @@ mod branch_review_smoke;
 pub(super) mod agent_diagnostics_smoke;
 #[path = "thread_mention_smoke.rs"]
 mod thread_mention_smoke;
+#[path = "calls_smoke.rs"]
+mod calls_smoke;
 #[path = "outline_smoke.rs"]
 mod outline_smoke;
 #[path = "entry_open_smoke.rs"]

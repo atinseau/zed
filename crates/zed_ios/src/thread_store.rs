@@ -20,6 +20,29 @@ pub fn scope(project: &str, url: &str, model: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// The same shape backs the transient disclosure and an explicitly saved
+/// result. Never serialize disclosure state or include the payload in Debug.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub id: Uuid,
+    pub turn: usize,
+    pub slot: usize,
+    pub title: String,
+    pub tool: String,
+    pub shared: Option<String>,
+    #[serde(skip)]
+    pub open: bool,
+}
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access")
+            .field("turn", &self.turn)
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Record {
     pub id: String,
@@ -29,6 +52,7 @@ pub struct Record {
     pub archived: bool,
     pub profile: String,
     pub review: String,
+    pub saved_tools: Vec<Access>,
     pub turns: Vec<(String, String)>,
 }
 impl Default for Record {
@@ -41,6 +65,7 @@ impl Default for Record {
             archived: false,
             profile: String::new(),
             review: String::new(),
+            saved_tools: vec![],
             turns: vec![],
         }
     }
@@ -63,10 +88,70 @@ impl Record {
         }
         self.turns.push((prompt, answer));
     }
+    pub fn export_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(
+            &serde_json::json!({"title":self.title,"file":self.path,"turns":self.turns}),
+        )?)
+    }
+
     pub fn context(&self) -> Vec<(String, String)> {
         self.turns[self.turns.len().saturating_sub(4)..].to_vec()
     }
+    pub fn keep_tool(&mut self, access: &Access) -> Result<()> {
+        ensure!(
+            !self.archived && self.revision > 0 && access.open && access.shared.is_some(),
+            "Résultat indisponible"
+        );
+        let index = self
+            .saved_tools
+            .partition_point(|a| (a.turn, a.slot) < (access.turn, access.slot));
+        self.saved_tools.insert(index, access.clone());
+        if let Err(e) = self.validate_tools() {
+            self.saved_tools.remove(index);
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn forget_tool(&mut self, id: Uuid) -> Result<()> {
+        let i = self
+            .saved_tools
+            .iter()
+            .position(|a| a.id == id)
+            .context("Résultat absent")?;
+        self.saved_tools.remove(i);
+        Ok(())
+    }
+
+    fn validate_tools(&self) -> Result<()> {
+        use crate::agent_tools::{MAX_CALLS, MAX_RESULT};
+        let mut ids = std::collections::HashSet::new();
+        let mut previous = None;
+        for a in &self.saved_tools {
+            let position = (a.turn, a.slot);
+            ensure!(
+                a.turn < self.turns.len()
+                    && a.slot < MAX_CALLS
+                    && previous.is_none_or(|last| last < position)
+                    && !a.id.is_nil()
+                    && ids.insert(a.id)
+                    && matches!(
+                        a.tool.as_str(),
+                        "read_file" | "list_directory" | "grep" | "find_path"
+                    )
+                    && a.title.len() <= 8192
+                    && a.title.starts_with(&format!("Partagé · {} · ", a.tool))
+                    && a.shared
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= MAX_RESULT),
+                "Résultat d’outil invalide"
+            );
+            previous = Some(position);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
+        self.validate_tools()?;
         ensure!(
             Uuid::parse_str(&self.id).is_ok()
                 && self.revision >= 0
@@ -151,6 +236,14 @@ impl Store {
         {
             db.exec("ALTER TABLE threads ADD COLUMN review TEXT NOT NULL DEFAULT ''")?()?;
         }
+        // Keep tool snapshots out of both the model context and the history search text.
+        if db.select_row::<i64>(
+            "SELECT count(*) FROM pragma_table_info('threads') WHERE name='saved_tools'",
+        )?()?
+            == Some(0)
+        {
+            db.exec("ALTER TABLE threads ADD COLUMN saved_tools TEXT NOT NULL DEFAULT '[]'")?()?;
+        }
         db.exec(
             "CREATE INDEX IF NOT EXISTS scoped_threads ON threads(scope,archived,updated DESC,id)",
         )?()?;
@@ -187,8 +280,8 @@ impl Store {
             .collect())
     }
     pub fn get(&self, id: &str) -> Result<Record> {
-        let (revision,title,path,archived,data,profile,review)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String)>(
-            "SELECT revision,title,path,archived,turns,profile,review FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576")?(
+        let (revision,title,path,archived,data,profile,review,saved)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String,String,String)>(
+            "SELECT revision,title,path,archived,turns,profile,review,saved_tools FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000 AND length(CAST(review AS BLOB))<=1048576 AND length(CAST(saved_tools AS BLOB))<=33554432")?(
             (self.scope.as_str(),id))?.context("Conversation introuvable")?;
         let record = Record {
             id: id.into(),
@@ -198,6 +291,8 @@ impl Store {
             archived,
             profile,
             review,
+            saved_tools: serde_json::from_str(&saved)
+                .context("Résultats enregistrés illisibles")?,
             turns: serde_json::from_str(&data).context("Historique illisible")?,
         };
         record.validate()?;
@@ -213,6 +308,8 @@ impl Store {
     pub fn save(&self, item: &Record) -> Result<()> {
         item.validate()?;
         let data = serde_json::to_string(&item.turns)?;
+        let saved = serde_json::to_string(&item.saved_tools)?;
+        ensure!(saved.len() <= 33554432, "Résultats trop volumineux");
         let mut search = format!("{}\n{}", item.title, item.path);
         for (prompt, answer) in &item.turns {
             search.push('\n');
@@ -231,15 +328,15 @@ impl Store {
             timestamp,
             search.to_lowercase(),
             data.as_str(),
-            (item.profile.as_str(), item.review.as_str()),
+            (item.profile.as_str(), item.review.as_str(), saved.as_str()),
             self.scope.as_str(),
             item.id.as_str(),
         );
         if item.revision == 0 {
-            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,review,scope,id,revision)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
+            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,review,saved_tools,scope,id,revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
         } else {
-            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,review=?,revision=revision+1
+            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,review=?,saved_tools=?,revision=revision+1
                 WHERE scope=? AND id=? AND revision=?")?((values,item.revision))?;
         }
         self.changed()
@@ -323,6 +420,108 @@ mod tests {
         assert_eq!(db.get(&r.id)?.turns.len(), 7);
         Ok(())
     }
+    #[test]
+    fn saved_tools_scoped_ordered_and_separate_from_context() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.sqlite");
+        let s = scope("ssh:repo", "endpoint", "model");
+        let db = Store::open(&path, s.clone())?;
+        let mut r = Record::default();
+        r.push("a", "Question".into(), "Réponse".into());
+        db.save(&r)?;
+        let mut r = db.get(&r.id)?;
+        let original = r.clone();
+        let card = |slot| Access {
+            id: Uuid::new_v4(),
+            turn: 0,
+            slot,
+            title: "Partagé · read_file · Onglet ouvert\nLire test.py".into(),
+            tool: "read_file".into(),
+            shared: Some(format!("contenu isolé {slot}")),
+            open: true,
+        };
+        let first = card(0);
+        let second = card(2);
+        r.keep_tool(&second)?;
+        r.keep_tool(&first)?;
+        assert!(r.keep_tool(&card(0)).is_err());
+        assert!(
+            r.keep_tool(&Access {
+                id: first.id,
+                ..card(1)
+            })
+            .is_err()
+        );
+        assert!(
+            r.keep_tool(&Access {
+                shared: None,
+                ..card(1)
+            })
+            .is_err()
+        );
+        assert!(r.keep_tool(&Access { turn: 1, ..card(1) }).is_err());
+        assert!(r.keep_tool(&card(4)).is_err());
+        assert!(
+            r.keep_tool(&Access {
+                title: "Refusé · read_file".into(),
+                ..card(1)
+            })
+            .is_err()
+        );
+        assert!(
+            r.keep_tool(&Access {
+                open: false,
+                ..card(1)
+            })
+            .is_err()
+        );
+        assert!(
+            r.keep_tool(&Access {
+                shared: Some("x".repeat(8193)),
+                ..card(1)
+            })
+            .is_err()
+        );
+        db.save(&r)?;
+        assert!(db.save(&original).is_err());
+        drop(db);
+        let other = Store::open(&path, scope("ssh:repo", "other", "model"))?;
+        assert!(other.get(&r.id).is_err());
+        let db = Store::open(&path, s)?;
+        let mut saved = db.get(&r.id)?;
+        assert_eq!(saved.saved_tools.len(), 2);
+        assert!(saved.saved_tools.iter().all(|a| !a.open));
+        assert_eq!(saved.saved_tools[0].id, first.id);
+        assert_eq!(saved.saved_tools[1].shared, second.shared);
+        assert_eq!(saved.context(), original.context());
+        assert!(!format!("{saved:?}").contains("isolé"));
+        assert_eq!(saved.export_json()?, original.export_json()?);
+        assert!(
+            db.list(&Filter {
+                query: "isolé".into(),
+                ..Default::default()
+            })?
+            .is_empty()
+        );
+        assert!(other.save(&saved).is_err());
+        saved.push("a", "Suite".into(), "Fin".into());
+        saved.archived = true;
+        saved.title = "Archive".into();
+        db.save(&saved)?;
+        let mut archive = db.get(&r.id)?;
+        assert!(!archive.saved_tools.is_empty() && archive.keep_tool(&card(1)).is_err());
+        archive.forget_tool(first.id)?;
+        assert!(archive.forget_tool(first.id).is_err());
+        db.save(&archive)?;
+        let restored = db.get(&r.id)?;
+        assert!(restored.archived && restored.turns.len() == 2);
+        assert_eq!(restored.saved_tools.len(), 1);
+        assert_eq!(restored.saved_tools[0].id, second.id);
+        db.remove(&restored)?;
+        assert!(db.get(&r.id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn rename_archive_search_delete_without_resurrection() -> Result<()> {
         let dir = tempfile::tempdir()?;

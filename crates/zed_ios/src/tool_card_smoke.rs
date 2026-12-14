@@ -15,10 +15,9 @@ use super::task_smoke::capture;
 use super::*;
 use gpui::{AsyncWindowContext, WeakEntity};
 
-pub(super) async fn run(
+pub(super) async fn open(
     view: &WeakEntity<Workspace>,
     mode: &str,
-    id: uuid::Uuid,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     view.update_in(cx, |w, win, cx| -> Result<()> {
@@ -44,6 +43,16 @@ pub(super) async fn run(
         );
         w.thread_command("thread-new", win, cx);
         w.show_review(win, cx);
+        Ok(())
+    })??;
+    Ok(())
+}
+
+pub(super) async fn seed(
+    view: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Result<uuid::Uuid> {
+    view.update(cx, |w, cx| {
         w.ask_agent("Quel est le rôle du projet ?".into(), false, cx)
     })??;
     wait_thread(view, cx).await?;
@@ -89,6 +98,30 @@ pub(super) async fn run(
         w.output_command("agent::ToggleSearch", win, cx);
         Ok(card)
     })??;
+    Ok(card)
+}
+
+pub(super) async fn toggle(
+    view: &WeakEntity<Workspace>,
+    card: uuid::Uuid,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    TARGET.set(Some(card));
+    CARD.set(None);
+    view.update(cx, |_, cx| cx.notify())?;
+    tap_control(view, &CARD, cx).await?;
+    pause(cx, 300).await;
+    Ok(())
+}
+
+pub(super) async fn run(
+    view: &WeakEntity<Workspace>,
+    mode: &str,
+    id: uuid::Uuid,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    open(view, mode, cx).await?;
+    let card = seed(view, cx).await?;
     macro_rules! query {
         ($q:literal) => {{
             view.update_in(cx, |w, win, cx| -> Result<()> {

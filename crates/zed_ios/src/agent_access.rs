@@ -22,22 +22,13 @@ use uuid::Uuid;
 
 actions!(agent, [AllowOnce, RejectOnce]);
 
-/// Memory-only copy of what the user actually released. Never added to
-/// Record, follow-up messages, the project index, or the exported thread.
-pub(super) struct Access {
-    pub id: Uuid,
-    pub turn: usize,
-    pub title: String,
-    tool: &'static str,
-    pub shared: Option<String>,
-    pub open: bool,
-}
+pub(super) use crate::thread_store::Access;
 impl Access {
     pub fn visible(&self) -> std::borrow::Cow<'_, str> {
         match (&self.shared, self.open) {
             (Some(content), true) => {
                 let mut text = format!("{}\n", self.title);
-                match self.tool {
+                match self.tool.as_str() {
                     "grep"
                         if let Some((heading, parts)) =
                             crate::agent_search::grep_sections(content) =>
@@ -321,7 +312,8 @@ impl Workspace {
                 id: a.id,
                 turn: thread.record.turns.len(),
                 title,
-                tool,
+                tool: tool.to_owned(),
+                slot: thread.activity.len(),
                 shared: decision,
                 open: false,
             });

@@ -523,12 +523,7 @@ impl Workspace {
             .get(self.active)
             .and_then(|t| t.thread.output.as_ref())
         {
-            return output.panel(
-                panel,
-                header,
-                self.tabs[self.active].thread.pending.as_ref().map(|p| p.id),
-                cx,
-            );
+            return output.panel(panel, header, &self.tabs[self.active].thread, cx);
         }
         let panel = panel.child(self.thread_header(header, cx));
         let mut list = div()

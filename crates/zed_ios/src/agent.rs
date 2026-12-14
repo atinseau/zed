@@ -471,6 +471,9 @@ impl Workspace {
             edit,
         };
         tab.thread.activity.clear();
+        for card in &mut tab.thread.record.saved_tools {
+            card.open = false;
+        }
         tab.thread.links.clear();
         tab.thread.show_activity = false;
         tab.thread.picking = false;

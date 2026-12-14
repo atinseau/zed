@@ -300,6 +300,19 @@ impl Workspace {
                         TEXT,
                     ));
             }
+            if !thread.record.saved_tools.is_empty() || !thread.activity.is_empty() {
+                list = list.child(
+                    button(
+                        cx,
+                        "thread-tools",
+                        "bookmark",
+                        "Résultats des outils",
+                        BLUE,
+                        |w, win, cx| w.output_command("results", win, cx),
+                    )
+                    .h(px(44.)),
+                );
+            }
             list = list.child(command(cx, "thread-copy", "copy", "Copier en JSON", TEXT));
             if !thread.private {
                 list = list.child(command(

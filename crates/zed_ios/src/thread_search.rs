@@ -77,6 +77,8 @@ pub(crate) struct Output {
     task: Option<gpui::Task<()>>,
     hits: Vec<Hit>,
     active: usize,
+    confirm_removal: Option<uuid::Uuid>,
+    pub(crate) save_error: Option<String>,
 }
 
 impl agent::Thread {
@@ -101,6 +103,12 @@ impl agent::Thread {
                 let tools = self
                     .activity
                     .iter()
+                    .chain(
+                        self.record
+                            .saved_tools
+                            .iter()
+                            .filter(|a| !self.activity.iter().any(|b| b.id == a.id)),
+                    )
                     .filter(move |call| call.turn == turn)
                     .map(|call| {
                         (
@@ -121,11 +129,16 @@ impl agent::Thread {
         let Some(access) = self
             .activity
             .iter_mut()
-            .find(|call| call.id == id && call.shared.is_some() && call.open == was_open)
+            .find(|call| call.id == id)
+            .or_else(|| self.record.saved_tools.iter_mut().find(|a| a.id == id))
+            .filter(|a| a.shared.is_some() && a.open == was_open)
         else {
             return;
         };
         access.open = !was_open;
+        if let Some(o) = self.output.as_mut() {
+            o.confirm_removal = None;
+        }
         self.refresh_output(cx);
         cx.notify();
     }
@@ -167,6 +180,19 @@ impl agent::Thread {
 }
 
 impl Output {
+    pub(crate) fn drop_saved_tool(&mut self, id: uuid::Uuid, cx: &mut Cx) {
+        if let Some(i) = self
+            .roles
+            .iter()
+            .position(|r| matches!(r,Role::Tool{id:k,..} if *k==id))
+        {
+            self.roles.remove(i);
+            self.docs.remove(i);
+            self.list.splice(i..i + 1, 0);
+            self.scan(false, cx);
+        }
+    }
+
     pub(crate) fn position(&self) -> (usize, usize) {
         (
             if self.hits.is_empty() {
@@ -367,7 +393,9 @@ impl Workspace {
         };
         let opening = t.output.is_none();
         if opening {
-            if !key.starts_with("agent::ScrollOutput") && key != "agent::ToggleSearch" {
+            if !key.starts_with("agent::ScrollOutput")
+                && !matches!(key, "agent::ToggleSearch" | "results")
+            {
                 return;
             }
             let registry = self.preview.registry(cx);
@@ -429,6 +457,8 @@ impl Workspace {
                 task: None,
                 hits: vec![],
                 active: 0,
+                confirm_removal: None,
+                save_error: None,
             });
         }
         let t = &mut self.tabs[self.active].thread;
@@ -437,6 +467,15 @@ impl Workspace {
         self.sidebar = true;
         self.compact_panel = true;
         match key {
+            "results" => {
+                if let Some(i) = o.roles.iter().position(|r| matches!(r, Role::Tool { .. })) {
+                    o.list.scroll_to(ListOffset {
+                        item_ix: i,
+                        offset_in_item: px(0.),
+                    });
+                }
+                self.show_review(win, cx);
+            }
             "agent::DismissThreadSearch" if !o.searching => {
                 t.output = None;
                 self.show_review(win, cx);
@@ -503,6 +542,9 @@ impl Workspace {
         cx.notify();
     }
 }
+
+#[path = "saved_tools.rs"]
+mod saved_tools;
 
 pub(crate) fn disclosure(
     view: gpui::WeakEntity<Workspace>,
@@ -573,7 +615,7 @@ impl Output {
         &self,
         panel: gpui::Div,
         header: gpui::Div,
-        pending: Option<uuid::Uuid>,
+        thread: &agent::Thread,
         cx: &Cx,
     ) -> gpui::Div {
         let button = |key, icon| control(cx, key, icon, false);
@@ -630,7 +672,7 @@ impl Output {
                     .child(button("agent::ToggleSearch", "magnifying_glass")),
             )
         };
-        if let Some(id) = pending {
+        if let Some(id) = thread.pending.as_ref().map(|p| p.id) {
             root = root.child(
                 row()
                     .pl_3()
@@ -649,9 +691,10 @@ impl Output {
                     ),
             );
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.save_error.as_ref().or(self.error.as_ref()) {
             root = root.child(div().px_2().text_color(rgb(ORANGE)).child(error.clone()));
         }
+        let actions = saved_tools::Actions::new(thread, self, cx);
         let docs = self.docs.clone();
         let roles = self.roles.clone();
         let view = cx.entity().downgrade();
@@ -678,9 +721,13 @@ impl Output {
                         .border_color(rgb(LINE))
                         .flex()
                         .items_start()
-                        .child(disclosure(view.clone(), id, expanded)),
+                        .child(disclosure(view.clone(), id, expanded))
+                        .when(
+                            expanded == Some(false) && actions.saved.contains(&id),
+                            |r| r.child(div().pt_1().pr_1().child(icon("pin", GREEN))),
+                        ),
                 };
-                row.child(
+                let row = row.child(
                     div().min_w_0().flex_1().child(
                         MarkdownElement::new(docs[i].clone(), style)
                             .image_resolver(|_, _| None)
@@ -692,8 +739,17 @@ impl Output {
                                 }
                             }),
                     ),
-                )
-                .into_any_element()
+                );
+                match role {
+                    Role::Tool {
+                        id,
+                        expanded: Some(true),
+                    } => div()
+                        .child(row)
+                        .children(actions.controls(id))
+                        .into_any_element(),
+                    _ => row.into_any_element(),
+                }
             })
             .flex_1()
             .min_h_0()

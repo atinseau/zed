@@ -65,6 +65,8 @@ pub(super) struct Library {
 pub(super) enum Edit {
     Rename(String),
     Archive,
+    KeepTool(Uuid),
+    ForgetTool(Uuid),
     Remove,
 }
 
@@ -255,9 +257,24 @@ impl Workspace {
         );
         let mut record = thread.record.clone();
         let remove = matches!(edit, Edit::Remove);
+        let tool_edit = matches!(edit, Edit::KeepTool(_) | Edit::ForgetTool(_));
+        let mut forgotten = None;
         match edit {
             Edit::Rename(name) => record.title = name,
             Edit::Archive => record.archived = !record.archived,
+            Edit::KeepTool(id) => {
+                ensure!(!thread.private, "Conversation temporaire");
+                let access = thread
+                    .activity
+                    .iter()
+                    .find(|a| a.id == id)
+                    .context("Résultat périmé")?;
+                record.keep_tool(access)?;
+            }
+            Edit::ForgetTool(id) => {
+                record.forget_tool(id)?;
+                forgotten = Some(id);
+            }
             Edit::Remove => {}
         }
         thread.options = false;
@@ -278,9 +295,23 @@ impl Workspace {
                 if let Some(tab) = w.tabs.iter_mut().find(|t| t.thread.record.id == key) {
                     tab.thread.writing -= 1;
                     match result {
-                        Ok(Some(record)) => tab.thread.record = record,
+                        Ok(Some(record)) => {
+                            tab.thread.record = record;
+                            if let Some(id) = forgotten
+                                && !tab.thread.activity.iter().any(|a| a.id == id)
+                                && let Some(output) = tab.thread.output.as_mut()
+                            {
+                                output.drop_saved_tool(id, cx);
+                            }
+                        }
                         Ok(None) => tab.thread = Default::default(),
-                        Err(error) => tab.thread.error = error.to_string(),
+                        Err(error) => {
+                            if tool_edit && let Some(o) = tab.thread.output.as_mut() {
+                                o.save_error = Some(error.to_string());
+                            } else {
+                                tab.thread.error = error.to_string();
+                            }
+                        }
                     }
                     cx.notify();
                 }
@@ -350,9 +381,7 @@ impl Workspace {
                 return self.message("Sélectionnez une conversation.", true, cx);
             }
             "thread-copy" => {
-                if let Ok(text) = serde_json::to_string_pretty(
-                    &serde_json::json!({"title":record.title,"file":record.path,"turns":record.turns}),
-                ) {
+                if let Ok(text) = record.export_json() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.message("Conversation copiée en JSON", false, cx);
                 }

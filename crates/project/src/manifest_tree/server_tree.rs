@@ -257,7 +257,10 @@ impl LanguageServerTree {
             Some(language_name),
             cx,
         );
-        if !settings.enable_language_server {
+        // This tree belongs to local projects. An iOS app cannot spawn processes, so no
+        // language server can run for a local project there, and the project has none, as
+        // when `enable_language_server` is off. Remote projects run theirs on the host.
+        if !settings.enable_language_server || cfg!(target_os = "ios") {
             return Default::default();
         }
         let available_lsp_adapters = self.languages.lsp_adapters(language_name);

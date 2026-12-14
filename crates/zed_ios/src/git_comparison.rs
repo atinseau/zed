@@ -71,7 +71,7 @@ impl Comparison {
     }
 }
 
-fn patch_text(diff: &git2::Diff<'_>, index: usize) -> Result<String> {
+pub(super) fn patch_text(diff: &git2::Diff<'_>, index: usize) -> Result<String> {
     // Use the raw delta index. No pathspec can match sibling files.
     let mut output = PatchText::default();
     if let Some(mut item) = git2::Patch::from_diff(diff, index)? {

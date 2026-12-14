@@ -46,11 +46,7 @@ impl Workspace {
                 })
                 .h(px(44.)),
             )
-            .child(label(if page.query.compare {
-                "Comparer avec…"
-            } else {
-                "Branches"
-            }))
+            .child(if page.query.compare { label("Comparer avec…") } else { stash_view::tabs(false) })
             .child(
                 button(cx, "branch-search", "filter", "", BLUE, |w, window, cx| {
                     w.present(Form::BranchFilter, window, cx)

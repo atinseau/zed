@@ -37,7 +37,7 @@ pub(super) mod git_panel;
 pub(super) mod git_documents;
 #[path = "tools_view.rs"]
 mod tools_view;
-pub(super) use tools_view::{comparison_view, git_graph};
+pub(super) use tools_view::{comparison_view, git_graph, stash_view};
 use panes::Menu;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
@@ -248,6 +248,8 @@ impl Workspace {
                     _ => "Récupérer les références",
                 }
                 .into(),
+                Form::Stash(kind) => format!("Stash · {}",stash_view::title(*kind)),
+                Form::StashFilter => "Filtrer les stashs".into(),
                 Form::GitFilter => "Chercher un commit".into(),
                 Form::TrackBranch(remote, _) => format!("Suivre {remote}"),
                 Form::RenameBranch(..) => "Renommer la branche".into(),
@@ -565,6 +567,7 @@ impl Workspace {
                     push("Git · Modifications non validées", PanelAction::File("git_panel::ShowUncommittedChanges"));
                     push("Git · Changements de la branche", PanelAction::File("git_panel::ShowBranchChanges"));
                     push("Ouvrir les fichiers modifiés", PanelAction::File("git::OpenModifiedFiles"));
+                    for &(command,label) in stash_view::ACTIONS { push(label,PanelAction::File(command)); }
                     for &(command, label) in comparison_view::ACTIONS {
                         push(label, PanelAction::File(command));
                     }
@@ -2545,6 +2548,9 @@ impl Workspace {
             PanelAction::File("git_panel::ShowBranchChanges") => return self.git_target(git_tabs::Target::Branch,window,cx),
             PanelAction::File("git::Init") => return self.initialize_git(window, cx),
             PanelAction::File("git::OpenModifiedFiles") => return self.open_modified_files(window, cx),
+            PanelAction::File(name) if stash_view::ACTIONS.iter().any(|(id,_)| *id == name) => {
+                return self.stash_command(name, window, cx);
+            }
             PanelAction::File(name) if comparison_view::ACTIONS.iter().any(|(id,_)| *id == name) => {
                 return self.project_diff(name, window, cx);
             }
@@ -3065,7 +3071,8 @@ impl Workspace {
             }
             Form::AddToolchain => "Activer",
             Form::GoToLine => "Aller",
-            Form::GitFilter | Form::BranchFilter => "Chercher",
+            Form::Stash(_) => "Créer",
+            Form::GitFilter | Form::BranchFilter | Form::StashFilter => "Chercher",
             Form::TrackBranch(..) => "Créer",
             Form::RenameBranch(..) => "Renommer",
             Form::Commit => "Commit",
@@ -3849,6 +3856,12 @@ impl Render for Workspace {
                             win.focus(&w.git_focus, cx);
                             win.dismiss_virtual_keyboard();
                         }));
+                    if let Some(page)=self.stash_page() {
+                        return stash_view::picker(p,true,page.query.selected.is_some(),self.stash.pending.is_some() || self.stash.creating,cx);
+                    }
+                    if self.git_report.as_ref().and_then(|r|r.picker.as_ref()).is_some_and(|p|!p.query.compare) {
+                        return stash_view::picker(p,false,false,false,cx);
+                    }
                     let p = git_tabs::listen(p, cx);
                     if let Some(page) = self.git_report.as_ref().and_then(|r| r.log.as_ref()) {
                         git_graph::listen(p, page, self.graph.picking.is_some(), cx)
@@ -4213,7 +4226,7 @@ impl Render for Workspace {
                 }),
             )
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git_tabs::Toggle, window, cx| {
+                stash_view::bind(d,cx).capture_action(cx.listener(|w, _: &git_tabs::Toggle, window, cx| {
                     cx.stop_propagation();
                     w.toggle_git_panel(window,cx)
                 }))

@@ -154,6 +154,7 @@ impl Workspace {
                 && report.log.is_none()
                 && report.sync.is_none()
                 && report.comparison.is_none()
+                && report.stashes.is_none()
                 && report.picker.is_none()
         })
     }

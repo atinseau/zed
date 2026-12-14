@@ -131,8 +131,11 @@ impl Workspace {
         let directory = self.directory.clone();
         let settings = self.settings.snapshot();
         self.busy = true;
+        let stash = matches!(command,GitCommand::Stash{..});
         self.message(
-            if matches!(command, GitCommand::Transfer(_)) {
+            if stash {
+                "Stash Git…"
+            } else if matches!(command, GitCommand::Transfer(_)) {
                 "Intégration des commits…"
             } else {
                 "Changement de branche…"
@@ -180,6 +183,10 @@ impl Workspace {
                     .as_ref()
                     .map(|p| p.notice.clone())
                     .unwrap_or_else(|| format!("Branche active · {}", report.branch));
+                if let Some(page)=&report.stashes {
+                    notice=page.notice.clone();
+                    w.stash=Default::default();
+                }
                 let mut issue = false;
                 w.invalidate_language_items();
                 w.invalidate_blame(cx);
@@ -256,7 +263,12 @@ impl Workspace {
                 }
                 w.git_report = Some(report);
                 w.git_error.clear();
-                w.focus(window, cx);
+                if stash && w.panel==Panel::Git && w.form.is_none() {
+                    window.focus(&w.git_focus,cx);
+                    window.dismiss_virtual_keyboard();
+                } else {
+                    w.focus(window, cx);
+                }
                 w.remember(cx);
                 w.message(notice, issue, cx);
             });

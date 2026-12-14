@@ -12,6 +12,8 @@ pub(in crate::ios) mod comparison_view;
 pub(in crate::ios) mod git_graph;
 #[path = "git_log_view.rs"]
 pub(super) mod git_log_view;
+#[path = "stash_view.rs"]
+pub(in crate::ios) mod stash_view;
 #[path = "sync_view.rs"]
 mod sync_view;
 
@@ -96,6 +98,7 @@ impl Workspace {
         };
         for (command, glyph, caption) in [
             ("git::OpenModifiedFiles", "file_diff", "Ouvrir les fichiers modifiés"),
+            ("git::ViewStash", "archive", "Stashs"),
             ("remotes", "cloud_download", "Distants"),
             ("git_panel::ShowBranchChanges", "git_branch", "Changements de la branche"),
             ("git_panel::CompareAgainstBase", "arrow_right_left", "Choisir la base…"),
@@ -120,6 +123,7 @@ impl Workspace {
                     }
                     workspace.git_options = false;
                     match command {
+                        "git::ViewStash" => workspace.stash_command(command, window, cx),
                         "remotes" => workspace.open_remotes(SyncMode::All, false, window, cx),
                         "git_panel::CompareAgainstBase" => window.dispatch_action(Box::new(git_tabs::CompareAgainstBase),cx),
                         "git_panel::ShowBranchChanges" => window.dispatch_action(Box::new(git_tabs::ShowBranchChanges),cx),
@@ -147,6 +151,9 @@ impl Workspace {
     }
 
     pub(super) fn git_panel(&self, wide: bool, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if let Some(page)=self.stash_page(){
+            return self.stash_panel(panel,header,page,cx);
+        }
         if let Some(report) = &self.git_report
             && let Some(comparison) = &report.comparison
         {

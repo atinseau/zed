@@ -259,6 +259,8 @@ enum Form {
     ProjectReplace,
     ProjectFilter,
     GitFilter,
+    Stash(source_control::stash::Kind),
+    StashFilter,
     CloneUrl,
     CloneName(String),
     CloneConfirm(String, String),
@@ -441,6 +443,7 @@ struct Workspace {
     git_tabs: view::git_tabs::Tabs,
     review: view::comparison_view::Review,
     graph: view::git_graph::Graph,
+    stash: view::stash_view::State,
     git_selection: crate::git_listing::Selection,
     git_scroll: gpui::ScrollHandle,
     language_items: Vec<language_tools::Item>,
@@ -540,6 +543,7 @@ impl Workspace {
             git_tabs: Default::default(),
             review: Default::default(),
             graph: Default::default(),
+            stash: Default::default(),
             git_selection: Default::default(),
             git_scroll: Default::default(),
             profiles: Profiles::default(),
@@ -682,6 +686,7 @@ impl Workspace {
                     .unwrap_or(&self.project_find.query.text),
             ),
             Form::ProjectFilter => Some(self.project_find.query.filters.as_str()),
+            Form::StashFilter => self.stash_page().map(|p|p.query.filter.as_str()),
             Form::BranchFilter => self
                 .git_report
                 .as_ref()
@@ -702,6 +707,8 @@ impl Workspace {
         .map(str::to_owned);
         let hint = match &form {
             Form::RenameEntry(_) => "Nouveau nom ou chemin relatif",
+            Form::StashFilter => "Message, SHA ou numéro",
+            Form::Stash(_) => "Message facultatif",
             Form::GitFilter => "Message, auteur ou SHA",
             Form::Commit => "Message du commit",
             Form::Merge(_) => "Message du commit de fusion",
@@ -921,7 +928,7 @@ impl Workspace {
         ) {
             self.input = cx.new(|cx| Editor::single_line(window, cx));
         }
-        let focus_graph = matches!(self.form, Some(Form::GitFilter)) && self.panel == Panel::Git;
+        let focus_graph = matches!(self.form, Some(Form::GitFilter | Form::Stash(_) | Form::StashFilter)) && self.panel == Panel::Git;
         let focus_tree = self.panel == Panel::Files
             && matches!(
                 self.form,
@@ -1024,6 +1031,17 @@ impl Workspace {
         }
         match form {
             Form::RenameEntry(source) => self.submit_entry_rename(source, input, window, cx)?,
+            Form::Stash(kind) => {
+                ensure!(text.len()<=1024 && !text.chars().any(char::is_control),"Message de 1 024 octets maximum");
+                self.dismiss(window,cx);
+                self.submit_stash(source_control::stash::Operation::Save{kind,message:text},window,cx);
+            }
+            Form::StashFilter => {
+                ensure!(text.len()<=256 && !text.chars().any(char::is_control),"Filtre de 256 octets maximum");
+                self.dismiss(window,cx);
+                self.stash=Default::default();
+                self.run_git(GitCommand::Stashes(source_control::stash::Query{filter:text,..Default::default()}),cx);
+            }
             Form::GitFilter => {
                 ensure!(
                     text.len() <= 256 && !text.chars().any(char::is_control),
@@ -2438,7 +2456,7 @@ impl Workspace {
         self.git_error.clear();
         let preserve = matches!(
             command,
-            GitCommand::Transfer(_) | GitCommand::AddRemote { .. } | GitCommand::History(_)
+            GitCommand::Transfer(_) | GitCommand::AddRemote { .. } | GitCommand::History(_) | GitCommand::Stashes(_)
         );
         let resolved = match &command {
             GitCommand::Resolve { path, .. } => Some(path.clone()),
@@ -3094,6 +3112,13 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("ctrl-g d", view::comparison_view::Diff, Some("Editor")),
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+        KeyBinding::new("cmd-1", view::stash_view::ActivateBranchesTab, Some("GitPicker")),
+        KeyBinding::new("cmd-2", view::stash_view::ActivateStashTab, Some("GitPicker")),
+        KeyBinding::new("ctrl-shift-v", view::stash_view::ShowStashItem, Some("GitPicker && list")),
+        KeyBinding::new("ctrl-shift-backspace", view::stash_view::DropStashItem, Some("GitPicker && list")),
+        KeyBinding::new("ctrl-space", view::stash_view::ApplyCurrentStash, Some("GitPicker && detail")),
+        KeyBinding::new("ctrl-shift-space", view::stash_view::PopCurrentStash, Some("GitPicker && detail")),
+        KeyBinding::new("ctrl-shift-backspace", view::stash_view::DropCurrentStash, Some("GitPicker && detail")),
         KeyBinding::new("tab", view::git_graph::FocusNextTabStop, Some("DuoGit && graph")),
         KeyBinding::new("shift-tab", view::git_graph::FocusPreviousTabStop, Some("DuoGit && graph")),
         KeyBinding::new("tab", view::git_graph::FocusNextTabStop, Some("GitGraphSearchBar > Editor")),

@@ -23,6 +23,8 @@ mod hunks;
 mod index_edit;
 #[path = "git_merge.rs"]
 pub mod merge;
+#[path = "git_stash.rs"]
+pub mod stash;
 #[path = "git_sync.rs"]
 pub mod sync;
 
@@ -36,6 +38,8 @@ pub enum Command {
     },
     Transfer(sync::Transfer),
     History(history::Query),
+    Stashes(stash::Query),
+    Stash { operation: stash::Operation, dirty: Vec<String> },
     Compare(comparison::Query),
     CompareAt {
         path: String,
@@ -94,6 +98,8 @@ pub struct Report {
     pub initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<sync::Panel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stashes: Option<stash::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_head: Option<String>,
     pub branch: String,
@@ -454,6 +460,11 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     if matches!(request.command, Status | Init) {
         return Ok(current);
     }
+    if let Stashes(query) = request.command {
+        current.stashes = Some(stash::browse(&repo, query)?);
+        ensure!(serde_json::to_vec(&current)?.len() < LIMIT as usize - 256, "Stash trop volumineux");
+        return Ok(current);
+    }
     if let Remotes(mode) = request.command {
         current.sync = Some(sync::panel(&repo, &current, mode)?);
         return Ok(current);
@@ -568,6 +579,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     let mut index = repo.index()?;
     ensure!(!index.has_conflicts(), "Conflits à résoudre sur ordinateur");
     match request.command {
+        Stash {operation,dirty} => return stash::run(&repo,&current,operation,&dirty),
         AddRemote { name, url } => return sync::add(&repo, &name, &url),
         Transfer(transfer) => return sync::run(&repo, &current, transfer),
         Hunk {

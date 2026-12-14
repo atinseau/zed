@@ -38,6 +38,18 @@ pub(super) fn publish(
     resolving: bool,
     update: impl FnOnce(&mut Index) -> Result<()>,
 ) -> Result<()> {
+    publish_with(repo, revision, resolving, update, || Ok(()))
+}
+
+// A stash changes both the worktree and index. Keep the writer lock through
+// the last revision check and the guarded worktree publication.
+pub(super) fn publish_with(
+    repo: &Repository,
+    revision: &str,
+    resolving: bool,
+    update: impl FnOnce(&mut Index) -> Result<()>,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let path = repo.path().join("index");
     let lock = repo.path().join("index.lock");
     let mut output = fs::OpenOptions::new()
@@ -86,6 +98,7 @@ pub(super) fn publish(
             std::iter::empty::<&Path>(),
         )?;
         check(&fresh, revision, resolving)?;
+        before_publish()?;
         fs::rename(&lock, &path)?;
         Ok(())
     })();

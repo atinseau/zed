@@ -190,7 +190,7 @@ thread_local! {
 
 pub(in crate::ios) fn active() -> bool {
     std::env::var("ZED_IOS_RECOVERY_STAGE")
-        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-") || layout_test() || git_tabs_smoke::active() || git_review_smoke::active() || git_graph_smoke::active())
+        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-") || layout_test() || git_tabs_smoke::active() || git_review_smoke::active() || git_graph_smoke::active() || stash_smoke::active())
 }
 
 pub(in crate::ios) fn init_control(control: gpui::Div) -> gpui::Div {
@@ -281,6 +281,11 @@ pub(super) async fn project(
     if mode == "sftp" {
         view.update_in(cx, |w, win, cx| -> Result<()> {
             ensure!(!w.git_supported());
+            if stash_smoke::active() {
+                w.stash_command("git::ViewStash",win,cx);
+                w.stash_command("git::StashAll",win,cx);
+                ensure!(!w.busy && w.git_report.is_none());
+            }
             if git_graph_smoke::active() {
                 w.open_git_history(false,win,cx);
                 w.graph_at("0".repeat(40),win,cx);
@@ -308,6 +313,9 @@ pub(super) async fn project(
         return Ok(());
     }
 
+    if stash_smoke::active() {
+        return stash_smoke::run(view, mode, id, cx).await;
+    }
     if git_graph_smoke::active() {
         return git_graph_smoke::run(view, mode, id, cx).await;
     }

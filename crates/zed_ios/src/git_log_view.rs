@@ -149,7 +149,7 @@ impl Workspace {
         } else {
             self.compact_panel = true;
         }
-        self.focus(window, cx);
+        window.focus(&self.git_focus, cx);
         window.dismiss_virtual_keyboard();
         self.git_report = None;
     }
@@ -214,13 +214,16 @@ impl Workspace {
         let mut panel = panel.child(
             header
                 .pl_1()
-                .child(
-                    button(cx, "log-back", "arrow_left", "", BLUE, |w, _, cx| {
-                        w.git_log_back(cx)
-                    })
-                    .size(px(44.)),
-                )
-                .child(label(title))
+                .when(q.selected.is_some(), |h| {
+                    h.child(
+                        button(cx, "log-back", "arrow_left", "", BLUE, |w, _, cx| {
+                            w.git_log_back(cx)
+                        })
+                        .size(px(44.)),
+                    )
+                    .child(label(title))
+                })
+                .when(q.selected.is_none(), |h| h.child(git_tabs::header(true)))
                 .when(q.selected.is_none(), |h| {
                     h.child(
                         button(
@@ -254,11 +257,20 @@ impl Workspace {
             if let Some(diff) = &detail.patch {
                 return panel
                     .child(
-                        row().pl_3()
+                        row()
+                            .pl_3()
                             .child(
-                                div().flex_1().min_w_0().whitespace_normal()
-                                    .child(format!("{} · {}", short(&item.id), q.file.as_deref().unwrap_or_default()))
-                                    .text_color(rgb(BLUE)).text_size(px(12.)),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(format!(
+                                        "{} · {}",
+                                        short(&item.id),
+                                        q.file.as_deref().unwrap_or_default()
+                                    ))
+                                    .text_color(rgb(BLUE))
+                                    .text_size(px(12.)),
                             )
                             .child(git_documents::open_button(cx, true)),
                     )
@@ -349,7 +361,9 @@ impl Workspace {
                     }));
                 let wrapper = div().child(control);
                 #[cfg(target_env = "sim")]
-                let wrapper = if (self.touch_test || workspace_smoke::git_documents_smoke::active()) && i == 0 {
+                let wrapper = if (self.touch_test || workspace_smoke::git_documents_smoke::active())
+                    && i == 0
+                {
                     workspace_smoke::locate_log(wrapper, true)
                 } else {
                     wrapper
@@ -366,7 +380,36 @@ impl Workspace {
             .as_ref()
             .map(|r| r.branch.as_str())
             .unwrap_or_default();
-        panel = panel.child(note(q.path.as_deref().unwrap_or(branch).to_owned(), BLUE));
+        let filtered = q.path.is_some();
+        let scope = row()
+            .pl_3()
+            .pr_1()
+            .min_h(px(44.))
+            .child(label(q.path.as_deref().unwrap_or(branch).to_owned()).text_color(rgb(BLUE)))
+            .when(
+                filtered
+                    || self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.draft_title.is_none()),
+                |r| {
+                    let control = div().child(
+                        button(
+                            cx,
+                            "log-scope",
+                            "",
+                            if filtered { "Dépôt" } else { "Ce fichier" },
+                            BLUE,
+                            move |w, win, cx| w.open_git_history(!filtered, win, cx),
+                        )
+                        .h(px(44.)),
+                    );
+                    #[cfg(target_env = "sim")]
+                    let control = workspace_smoke::git_tabs_smoke::scope(control);
+                    r.child(control)
+                },
+            );
+        panel = panel.child(scope);
         if !q.filter.is_empty() {
             let query = Query {
                 path: q.path.clone(),
@@ -439,11 +482,12 @@ impl Workspace {
                     }));
             let wrapper = div().child(control);
             #[cfg(target_env = "sim")]
-            let wrapper = if (self.touch_test || workspace_smoke::git_documents_smoke::active()) && i == 0 {
-                workspace_smoke::locate_log(wrapper, false)
-            } else {
-                wrapper
-            };
+            let wrapper =
+                if (self.touch_test || workspace_smoke::git_documents_smoke::active()) && i == 0 {
+                    workspace_smoke::locate_log(wrapper, false)
+                } else {
+                    wrapper
+                };
             list = list.child(wrapper);
         }
         if page.limited {

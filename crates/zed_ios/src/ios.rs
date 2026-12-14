@@ -438,6 +438,7 @@ struct Workspace {
     git_report: Option<source_control::Report>,
     git_error: String,
     git_options: bool,
+    git_tabs: view::git_tabs::Tabs,
     git_selection: crate::git_listing::Selection,
     git_scroll: gpui::ScrollHandle,
     language_items: Vec<language_tools::Item>,
@@ -534,6 +535,7 @@ impl Workspace {
             git_report: None,
             git_error: String::new(),
             git_options: false,
+            git_tabs: Default::default(),
             git_selection: Default::default(),
             git_scroll: Default::default(),
             profiles: Profiles::default(),
@@ -1620,8 +1622,7 @@ impl Workspace {
                             this.history = Default::default();
                             this.snippets.reset_project();
                             this.project = Some(project);
-                            this.git_report = None;
-                            this.git_error.clear();
+                            this.reset_git_panel();
                         }
                         let browsing = matches!(&completion, Some(Completion::BrowseTree(_)));
                         if let Some(Completion::BrowseTree(ref selected)) = completion {
@@ -2489,6 +2490,7 @@ impl Workspace {
                         if committed {
                             this.invalidate_blame(cx);
                         }
+                        this.git_tabs.received(this.git_report.as_ref(), &report);
                         this.git_report = Some(report);
                         if let Some(notice) = notice {
                             this.message(notice, false, cx);
@@ -2695,8 +2697,7 @@ impl Workspace {
         self.repl = repl::State::default();
         self.debug = debug::State::default();
         self.jobs = tasks::Jobs::default();
-        self.git_selection = Default::default();
-        self.git_scroll = Default::default();
+        self.reset_git_panel();
         self.project = Some(session.project);
         self.panel = Panel::Files;
         self.directory = session.directory;
@@ -3084,6 +3085,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("ctrl-g d", view::comparison_view::Diff, Some("Editor")),
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+        KeyBinding::new("cmd-1", view::git_tabs::ActivateChangesTab, Some("DuoGit")),
+        KeyBinding::new("cmd-2", view::git_tabs::ActivateHistoryTab, Some("DuoGit")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
         KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && changes")),
         KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && changes")),

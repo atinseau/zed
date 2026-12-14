@@ -147,7 +147,7 @@ pub(super) fn layout_options(p: Preferences) -> gpui::Div {
 }
 
 impl Workspace {
-    pub(super) fn git_changes_visible(&self) -> bool {
+    pub(in crate::ios) fn git_changes_visible(&self) -> bool {
         self.git_report.as_ref().is_some_and(|report| {
             report.initialized
                 && report.diff.is_none()

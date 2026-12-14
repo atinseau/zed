@@ -193,6 +193,22 @@ impl Workspace {
                     .child(git_documents::open_button(cx, false)),
             );
             let mut controls = row().px_1();
+            if matches!(page.query.base, Base::Staged | Base::Unstaged) {
+                let show_index = page.query.base == Base::Unstaged;
+                if report.files.iter().any(|file| file.path == *path && file.staged == show_index && file.kind != "!") {
+                    let control = div().child(button(cx, "diff-side", "arrow_right_left",
+                        if show_index { "Index" } else { "Hors index" }, BLUE, move |_, window, cx| {
+                            if show_index {
+                                window.dispatch_action(Box::new(git_tabs::ViewStagedChanges), cx);
+                            } else {
+                                window.dispatch_action(Box::new(git_tabs::ViewUnstagedChanges), cx);
+                            }
+                        }).h(px(44.)));
+                    #[cfg(target_env = "sim")]
+                    let control = workspace_smoke::git_tabs_smoke::side(control);
+                    controls = controls.child(control);
+                }
+            }
             for side in report
                 .files
                 .iter()

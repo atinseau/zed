@@ -2140,7 +2140,7 @@ thread_local! {
     static BRANCH_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
 }
 pub(super) fn locate_branch(d: gpui::Div, name: &str) -> gpui::Div {
-    if name == "main" && std::env::var_os("ZED_IOS_SMOKE").is_some() {
+    if (name == "main" && std::env::var_os("ZED_IOS_SMOKE").is_some()) || (name == "base" && git_tabs_smoke::active()) {
         d.on_children_prepainted(|bounds, _, _| {
             if let Some(b) = bounds.first() {
                 BRANCH_POINT.set(Some(b.center()));
@@ -5116,6 +5116,8 @@ async fn blame_buttons(
 pub(super) mod exchange_smoke;
 #[path="selector_smoke.rs"]
 pub(super) mod selector_smoke;
+#[path="git_tabs_smoke.rs"]
+pub(super) mod git_tabs_smoke;
 #[path="git_documents_smoke.rs"]
 pub(super) mod git_documents_smoke;
 #[path="comparison_smoke.rs"]
@@ -7429,6 +7431,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-ds-") {
         return selector_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-gt-") {
+        return git_documents_smoke::project(view, mode, id, false, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-gl-") {
         return git_documents_smoke::project(view, mode, id, false, cx).await;

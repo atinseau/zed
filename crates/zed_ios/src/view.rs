@@ -29,6 +29,8 @@ mod queue_view;
 pub(super) mod thread_search;
 #[path = "toolchain_view.rs"]
 mod toolchain_view;
+#[path = "git_tabs.rs"]
+pub(super) mod git_tabs;
 #[path = "git_panel.rs"]
 pub(super) mod git_panel;
 #[path = "git_documents.rs"]
@@ -559,6 +561,8 @@ impl Workspace {
                     push("Publier la branche", PanelAction::File("push"));
                     push("Ajouter un distant Git", PanelAction::File("add-remote"));
                     push("Historique du dépôt", PanelAction::File("git-log"));
+                    push("Git · Modifications non validées", PanelAction::File("git_panel::ShowUncommittedChanges"));
+                    push("Git · Changements de la branche", PanelAction::File("git_panel::ShowBranchChanges"));
                     push("Ouvrir les fichiers modifiés", PanelAction::File("git::OpenModifiedFiles"));
                     for &(command, label) in comparison_view::ACTIONS {
                         push(label, PanelAction::File(command));
@@ -2536,6 +2540,8 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         match action {
+            PanelAction::File("git_panel::ShowUncommittedChanges") => return self.git_target(git_tabs::Target::Working,window,cx),
+            PanelAction::File("git_panel::ShowBranchChanges") => return self.git_target(git_tabs::Target::Branch,window,cx),
             PanelAction::File("git::Init") => return self.initialize_git(window, cx),
             PanelAction::File("git::OpenModifiedFiles") => return self.open_modified_files(window, cx),
             PanelAction::File(name) if comparison_view::ACTIONS.iter().any(|(id,_)| *id == name) => {
@@ -3842,6 +3848,7 @@ impl Render for Workspace {
                             win.focus(&w.git_focus, cx);
                             win.dismiss_virtual_keyboard();
                         }));
+                    let p = git_tabs::listen(p, cx);
                     if self.git_changes_visible() {
                         git_panel::listen(p, cx).key_context(if self.git_options { "DuoGit" } else { "DuoGit changes" })
                     } else {
@@ -4197,7 +4204,23 @@ impl Render for Workspace {
                 }),
             )
             .when(self.git_supported(), |d| {
-                d.capture_action(cx.listener(|w, _: &git::Commit, window, cx| {
+                d.capture_action(cx.listener(|w, _: &git_tabs::Toggle, window, cx| {
+                    cx.stop_propagation();
+                    w.toggle_git_panel(window,cx)
+                }))
+                .capture_action(cx.listener(|w, _: &git_tabs::ShowBranchChanges, window, cx| {
+                    cx.stop_propagation();
+                    w.git_target(git_tabs::Target::Branch,window,cx)
+                }))
+                .capture_action(cx.listener(|w, _: &git_tabs::ShowUncommittedChanges, window, cx| {
+                    cx.stop_propagation();
+                    w.git_target(git_tabs::Target::Working,window,cx)
+                }))
+                .capture_action(cx.listener(|w, _: &git_tabs::CompareAgainstBase, window, cx| {
+                    cx.stop_propagation();
+                    w.git_target(git_tabs::Target::ChooseBase,window,cx)
+                }))
+                .capture_action(cx.listener(|w, _: &git::Commit, window, cx| {
                     if w.form.is_none()
                         && w.panel == Panel::Git
                         && w.git_report.is_some()
@@ -5118,6 +5141,7 @@ impl PanelAction {
     fn identifier(self) -> String {
         match self {
             Self::Editor(name) => format!("editor::{name}"),
+            Self::File("git::CompareWithBranch") => "git::CompareWithBranch git_panel::CompareAgainstBase".into(),
             Self::File("git::DiffBranch") => "git::DiffBranch git::BranchDiff".into(),
             Self::File("git::DiffHead") => "git::DiffHead git::Add git::ViewUncommittedChanges".into(),
             Self::File("undo") => "editor::Undo".into(),
@@ -5187,7 +5211,7 @@ impl PanelAction {
             Self::File(command) if command.contains("::") => command.into(),
             Self::File(command) if Method::from_command(command).is_some() => command.into(),
             Self::File(command) => format!("workspace::{command}"),
-            Self::Navigate(Panel::Git) => "git_panel::ToggleFocus source control".into(),
+            Self::Navigate(Panel::Git) => "git_panel::ToggleFocus git_panel::Toggle source control".into(),
             Self::Navigate(Panel::Search) => "pane::DeploySearch project_search::Deploy".into(),
             Self::Navigate(Panel::Files) => "project_panel::ToggleFocus".into(),
             Self::Navigate(Panel::Agent) => "agent::ToggleFocus".into(),

@@ -95,8 +95,12 @@ impl Workspace {
         for (command, glyph, caption) in [
             ("git::OpenModifiedFiles", "file_diff", "Ouvrir les fichiers modifiés"),
             ("remotes", "cloud_download", "Distants"),
-            ("git::CompareWithBranch", "git_branch", "Comparer avec une branche…"),
+            ("git_panel::ShowBranchChanges", "git_branch", "Changements de la branche"),
+            ("git_panel::CompareAgainstBase", "arrow_right_left", "Choisir la base…"),
+            ("git_panel::ViewStagedChanges", "square_minus", "Diff de l’index"),
+            ("git_panel::ViewUnstagedChanges", "square_plus", "Diff hors index"),
             ("git::ToggleDiffBase", "diff", base),
+            ("git_panel::Close", "close", "Fermer Git"),
         ] {
             let item = row()
                 .id(command)
@@ -115,6 +119,11 @@ impl Workspace {
                     workspace.git_options = false;
                     match command {
                         "remotes" => workspace.open_remotes(SyncMode::All, false, window, cx),
+                        "git_panel::CompareAgainstBase" => window.dispatch_action(Box::new(git_tabs::CompareAgainstBase),cx),
+                        "git_panel::ShowBranchChanges" => window.dispatch_action(Box::new(git_tabs::ShowBranchChanges),cx),
+                        "git_panel::ViewStagedChanges" => window.dispatch_action(Box::new(git_tabs::ViewStagedChanges),cx),
+                        "git_panel::ViewUnstagedChanges" => window.dispatch_action(Box::new(git_tabs::ViewUnstagedChanges),cx),
+                        "git_panel::Close" => window.dispatch_action(Box::new(git_tabs::Close),cx),
                         "git::OpenModifiedFiles" => workspace.open_modified_files(window, cx),
                         _ => workspace.project_diff(command, window, cx),
                     }
@@ -186,7 +195,11 @@ impl Workspace {
                 .child(label(title))
                 .when(report.diff_target.is_some(), |h| h.child(git_documents::open_button(cx, false)))
         } else {
-            header.child(icon("git_branch", BLUE)).child(label("Git"))
+            if self.git_report.as_ref().is_some_and(|r|!r.history.is_empty()) {
+                header.pl_1().child(git_tabs::header(false))
+            } else {
+                header.child(icon("git_branch", BLUE)).child(label("Git"))
+            }
         };
         let header = header.child(button(
             cx,
@@ -237,7 +250,7 @@ impl Workspace {
             );
             #[cfg(target_env = "sim")]
             let more = workspace_smoke::git_documents_smoke::menu_control(more, true);
-            h.child(button(cx, "git-compare", "diff", "Diff", BLUE,
+            h.child(button(cx, "git-compare", "diff", "", BLUE,
                 |w, window, cx| w.project_diff("git::Diff", window, cx)).h(px(44.)))
                 .child(more)
         });
@@ -373,37 +386,6 @@ impl Workspace {
                     ))
                 }),
         );
-        if !report.history.is_empty() {
-            summary = summary.child(
-                row()
-                    .pl_1()
-                    .gap_1()
-                    .child(
-                        button(
-                            cx,
-                            "log-project",
-                            "git_graph",
-                            "Historique",
-                            BLUE,
-                            |w, window, cx| w.open_git_history(false, window, cx),
-                        )
-                        .h(px(44.)),
-                    )
-                    .when(self.tabs.get(self.active).is_some(), |r| {
-                        r.child(
-                            button(
-                                cx,
-                                "log-current",
-                                "",
-                                "Ce fichier",
-                                BLUE,
-                                |w, window, cx| w.open_git_history(true, window, cx),
-                            )
-                            .h(px(44.)),
-                        )
-                    }),
-            );
-        }
         if self.tabs.iter().any(|tab| tab.dirty) {
             summary = summary.child(note("Git affiche les versions enregistrées.", ORANGE));
         }

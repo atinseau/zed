@@ -37,6 +37,11 @@ pub enum Command {
     Transfer(sync::Transfer),
     History(history::Query),
     Compare(comparison::Query),
+    CompareAt {
+        path: String,
+        staged: bool,
+    },
+    BranchChanges,
     Blame(String),
     BlameCommit(String),
     Init,
@@ -453,8 +458,34 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
         current.sync = Some(sync::panel(&repo, &current, mode)?);
         return Ok(current);
     }
-    if let Compare(query) = request.command {
-        current.comparison = Some(comparison::browse(&repo, &current, query)?);
+    let comparison = match &request.command {
+        Compare(query) => Some((query.clone(), None)),
+        CompareAt { path, staged } => {
+            ensure!(request.revision == current.revision, "Le dépôt a changé. Actualisez Git.");
+            ensure!(
+                current.files.iter().any(|change| {
+                    change.path == *path && change.staged == *staged && change.kind != "!"
+                }),
+                "Fichier absent de cette vue Git"
+            );
+            let base = if *staged { comparison::Base::Staged } else { comparison::Base::Unstaged };
+            Some((comparison::Query { base, ..Default::default() }, Some(path.clone())))
+        }
+        BranchChanges => {
+            if comparison::default_branch(&repo)?.is_none() {
+                current.picker = Some(branches::browse(
+                    &repo,
+                    &current.branch,
+                    branches::Query { compare: true, ..Default::default() },
+                )?);
+                return Ok(current);
+            }
+            Some((comparison::Query { base: comparison::Base::DefaultBranch, ..Default::default() }, None))
+        }
+        _ => None,
+    };
+    if let Some((query, anchor)) = comparison {
+        current.comparison = Some(comparison::browse(&repo, &current, query, anchor)?);
         ensure!(
             serde_json::to_vec(&current)?.len() < LIMIT as usize - 256,
             "Comparaison trop volumineuse"
@@ -654,6 +685,60 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn compare_at_pins_side_and_page_of_a_partially_staged_path() -> Result<()> {
+        let project = Project::new()?;
+        let initial = project.run(Init, &Report::default())?;
+        let path = "zz [x] café.rs";
+        fs::write(project.0.join(path), "original\n")?;
+        let status = project.run(Status, &initial)?;
+        let staged = project.run(Stage(path.into()), &status)?;
+        let base = project.run(Commit("base".into()), &staged)?;
+        for index in 0..comparison::PAGE + 3 {
+            fs::write(project.0.join(format!("{index:03}.txt")), "new\n")?;
+        }
+        fs::write(project.0.join(path), "index\n")?;
+        let status = project.run(Status, &base)?;
+        let staged = project.run(Stage(path.into()), &status)?;
+        fs::write(project.0.join(path), "work\n")?;
+        let status = project.run(Status, &staged)?;
+        let at = |staged| CompareAt { path: path.into(), staged };
+        for (side, page, before, after) in [(true, 0, "original", "index"), (false, 1, "index", "work")] {
+            let comparison = project.run(at(side), &status)?.comparison.context("no diff")?;
+            assert_eq!(comparison.query.page, page);
+            assert_eq!(comparison.query.file.as_deref(), Some(path));
+            let patch = comparison.patch.context("no patch")?;
+            assert!(patch.contains(&format!("-{before}\n")));
+            assert!(patch.contains(&format!("+{after}\n")));
+            assert!(comparison.files.iter().any(|file| file.path == path));
+            let replay = project.run(Compare(comparison.query), &status)?.comparison.context("no page")?;
+            assert_eq!(replay.patch.as_deref(), Some(patch.as_str()));
+        }
+        assert!(project.run(CompareAt { path: "000.txt".into(), staged: true }, &status).is_err());
+        assert!(project.run(CompareAt { path: "../outside".into(), staged: false }, &status).is_err());
+        fs::write(project.0.join(path), "later\n")?;
+        assert!(project.run(at(true), &status).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn branch_changes_without_default_opens_the_base_picker() -> Result<()> {
+        let project = Project::new()?;
+        let initial = project.run(Init, &Report::default())?;
+        fs::write(project.0.join("file"), "first")?;
+        let status = project.run(Status, &initial)?;
+        let staged = project.run(Stage("file".into()), &status)?;
+        let base = project.run(Commit("base".into()), &staged)?;
+        assert!(project.run(BranchChanges, &base)?.comparison.is_some());
+        let repo = Repository::open(&project.0)?;
+        repo.find_branch("main", git2::BranchType::Local)?.rename("feature", false)?;
+        repo.config()?.set_str("init.defaultBranch", "absent")?;
+        let result = project.run(BranchChanges, &base)?;
+        assert!(result.picker.is_some_and(|page| page.query.compare));
+        assert_eq!(result.branch, "feature");
+        Ok(())
+    }
+
     #[test]
     fn switch_preserves_other_staged_work_and_rejects_stale_tip() -> Result<()> {
         let p = Project::new()?;

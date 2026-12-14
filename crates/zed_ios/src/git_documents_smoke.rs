@@ -190,7 +190,7 @@ thread_local! {
 
 pub(in crate::ios) fn active() -> bool {
     std::env::var("ZED_IOS_RECOVERY_STAGE")
-        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-") || layout_test())
+        .is_ok_and(|s| s.starts_with("tree-gp-") || s.starts_with("tree-gi-") || layout_test() || git_tabs_smoke::active())
 }
 
 pub(in crate::ios) fn init_control(control: gpui::Div) -> gpui::Div {
@@ -281,6 +281,11 @@ pub(super) async fn project(
     if mode == "sftp" {
         view.update_in(cx, |w, win, cx| -> Result<()> {
             ensure!(!w.git_supported());
+            if git_tabs_smoke::active() {
+                w.git_target(view::git_tabs::Target::Branch, win, cx);
+                w.git_target(view::git_tabs::Target::Index(true), win, cx);
+                ensure!(!w.busy && w.git_report.is_none());
+            }
             w.command(view::PanelAction::File("git::Init"), win, cx);
             w.command(view::PanelAction::File("git::OpenModifiedFiles"), win, cx);
             ensure!(!w.busy && w.git_report.is_none());
@@ -294,6 +299,9 @@ pub(super) async fn project(
         return Ok(());
     }
 
+    if git_tabs_smoke::active() {
+        return git_tabs_smoke::run(view, mode, id, cx).await;
+    }
     if layout_test() {
         return listing(view, mode, id, cx).await;
     }

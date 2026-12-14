@@ -60,7 +60,7 @@ fn branch_tip(repo: &Repository, name: &str, remote: bool) -> Result<Oid> {
         .context("Référence de branche indirecte")
 }
 
-fn default_branch(repo: &Repository) -> Result<(String, Oid)> {
+pub(super) fn default_branch(repo: &Repository) -> Result<Option<(String, Oid)>> {
     // Match RealGitRepository::default_branch(true), including fork remotes.
     for remote in ["upstream", "origin"] {
         if let Ok(reference) = repo.find_reference(&format!("refs/remotes/{remote}/HEAD"))
@@ -69,16 +69,16 @@ fn default_branch(repo: &Repository) -> Result<(String, Oid)> {
                 .and_then(|r| r.strip_prefix("refs/remotes/"))
             && let Ok(tip) = branch_tip(repo, name, true)
         {
-            return Ok((name.into(), tip));
+            return Ok(Some((name.into(), tip)));
         }
     }
     let configured = repo.config()?.get_string("init.defaultBranch").ok();
     for name in configured.as_deref().into_iter().chain(["main", "master"]) {
         if let Ok(tip) = branch_tip(repo, name, false) {
-            return Ok((name.into(), tip));
+            return Ok(Some((name.into(), tip)));
         }
     }
-    anyhow::bail!("Branche par défaut introuvable. Choisissez une branche dans Comparer.")
+    Ok(None)
 }
 
 fn resolve(
@@ -90,7 +90,8 @@ fn resolve(
         Base::Head => return Ok(("HEAD".into(), head, head)),
         Base::Staged => return Ok(("Index".into(), head, head)),
         Base::Unstaged => return Ok(("Hors index".into(), head, None)),
-        Base::DefaultBranch => default_branch(repo)?,
+        Base::DefaultBranch => default_branch(repo)?
+            .context("Branche par défaut introuvable. Choisissez une branche dans Comparer.")?,
         Base::Branch { name, remote, tip } => {
             let current = branch_tip(repo, name, *remote)?;
             ensure!(
@@ -109,7 +110,12 @@ fn resolve(
     Ok((label, Some(tip), Some(ancestor)))
 }
 
-pub(super) fn browse(repo: &Repository, current: &Report, mut query: Query) -> Result<Comparison> {
+pub(super) fn browse(
+    repo: &Repository,
+    current: &Report,
+    mut query: Query,
+    anchor: Option<String>,
+) -> Result<Comparison> {
     let (label, tip, ancestor) = resolve(repo, current.head, &query.base)?;
     let fingerprint = format!(
         "{}:{label}:{}",
@@ -128,6 +134,10 @@ pub(super) fn browse(repo: &Repository, current: &Report, mut query: Query) -> R
         );
     }
     query.snapshot = Some(fingerprint);
+    let locate = anchor.is_some();
+    if locate {
+        query.file = anchor;
+    }
     let tree = ancestor
         .map(|id| repo.find_commit(id)?.tree())
         .transpose()?;
@@ -173,6 +183,12 @@ pub(super) fn browse(repo: &Repository, current: &Report, mut query: Query) -> R
             if actual.old_file().id() == actual.new_file().id() {
                 continue;
             }
+        }
+        // Keep one page while locating a selected status entry. The raw delta
+        // index counts phantom edits that were filtered above.
+        if locate && patch.is_none() && files.len() == PAGE {
+            files.clear();
+            query.page += 1;
         }
         total += 1;
         if total <= start || files.len() >= PAGE {

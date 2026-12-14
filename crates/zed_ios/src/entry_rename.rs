@@ -313,6 +313,9 @@ impl Workspace {
             return;
         };
         let path = join(&self.directory, &entry.name);
+        self.tree_nav.pending = None;
+        self.tree_nav.caption = None;
+        if menu { self.tree_nav.open=false; }
         self.tree_open_menu = false;
         self.tree_menu = menu && !(self.tree_menu && self.tree_selection.as_ref() == Some(&path));
         self.tree_selection = Some(path);
@@ -393,6 +396,12 @@ impl Workspace {
         }
     }
     pub(super) fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "escape" && (self.tree_nav.open || self.tree_nav.pending.is_some()) {
+            self.tree_nav = Default::default();
+            self.notice.clear();
+            cx.notify();
+            return;
+        }
         if key == "escape" && !self.tree_menu && !self.busy {
             self.entry_history.clear_clipboard();
             self.notice.clear();

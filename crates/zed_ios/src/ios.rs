@@ -499,6 +499,7 @@ struct Workspace {
     tree_selection: Option<String>,
     tree_menu: bool,
     tree_open_menu: bool,
+    tree_nav: view::tree_navigation::State,
     tree_preview: Option<gpui::EntityId>,
     entry_history: entry_rename::History,
     file_scroll: gpui::ScrollHandle,
@@ -605,6 +606,7 @@ impl Workspace {
             tree_selection: None,
             tree_menu: false,
             tree_open_menu: false,
+            tree_nav: Default::default(),
             tree_preview: None,
             entry_history: Default::default(),
             file_scroll: gpui::ScrollHandle::new(),
@@ -1668,6 +1670,7 @@ impl Workspace {
                         }
                     }
                     Ok(Reply::Entries(entries)) => {
+                        this.tree_nav = Default::default();
                         this.tree_selection = None;
                         this.tree_menu = false;
                         if this.project.as_ref() != Some(&project) {
@@ -2643,6 +2646,7 @@ impl Workspace {
         }
         self.menu_open = false;
         self.file_menu_open = false;
+        self.tree_nav = Default::default();
         let same = self.panel == panel;
         if wide {
             self.sidebar = !same || !self.sidebar;

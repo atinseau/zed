@@ -9,6 +9,8 @@ mod notebook_view;
 pub(super) mod download;
 #[path = "entry_open.rs"]
 pub(super) mod entry_open;
+#[path = "tree_navigation.rs"]
+pub(super) mod tree_navigation;
 #[path = "tab_switcher.rs"]
 pub(super) mod tab_switcher;
 #[path = "panes.rs"]
@@ -491,6 +493,9 @@ impl Workspace {
         };
         if filtering {
             push("Fichier", PanelAction::Heading);
+            for (name, title, _) in tree_navigation::commands(self) {
+                push(title, PanelAction::File(name));
+            }
             if matches!(self.project,Some(Project::Server(_))) && self.selected_entry_index().is_some(){
                 push("Télécharger sur l’iPhone…",PanelAction::File(download::COMMAND));
             }
@@ -1129,7 +1134,7 @@ impl Workspace {
                     ));
             }
             Panel::Files => {
-                list = entry_open::bind(list, cx)
+                list = tree_navigation::bind(entry_open::bind(list, cx), self, cx)
                     .when(matches!(self.project, Some(Project::Server(_))),|list|
                         list.on_action(cx.listener(|w, _: &entry_rename::DownloadFromRemote, window, cx| {
                             w.begin_download(window,cx)
@@ -1279,7 +1284,18 @@ impl Workspace {
                         |w, window, cx| w.list_trash(window, cx),
                     ));
                 }
-                if let Some(source) = self.entry_history.clipboard() {
+                if self.tree_nav.open && self.git_supported() {
+                    header = row().h(px(44.)).flex_none().pl_3()
+                        .child(label(if self.tree_nav.pending.is_some() {"Recherche…".to_owned()} else { self.tree_nav.caption.clone().unwrap_or_else(||"Navigation".into()) }))
+                        .child(button(cx,"tree-nav-close","close","",TEXT,|w,_,cx|{
+                            w.tree_nav=Default::default();
+                            w.notice.clear();
+                            cx.notify();
+                        }).size(px(44.)));
+                    list=list.child(row().h(px(44.)).px_3().text_color(rgb(MUTED))
+                        .child(icon("folder", MUTED))
+                        .gap_2().child(label(if self.directory.is_empty() {"Projet".to_owned()}else{self.directory.clone()})));
+                } else if let Some(source) = self.entry_history.clipboard() {
                     let paste = row()
                         .h(px(44.))
                         .bg(rgb(TITLE))
@@ -1313,7 +1329,7 @@ impl Workspace {
                                     cx,
                                     "quick-open",
                                     "file",
-                                    "Ouvrir",
+                                    if wide && self.git_supported() {""} else {"Ouvrir"},
                                     BLUE,
                                     |this, window, cx| {
                                         this.open_finder(&Default::default(), window, cx)
@@ -1326,12 +1342,13 @@ impl Workspace {
                                     cx,
                                     "project-find",
                                     "folder_search",
-                                    "Chercher",
+                                    if wide && self.git_supported() {""} else {"Chercher"},
                                     BLUE,
                                     |this, window, cx| this.open_project_find(window, cx),
                                 )
                                 .h(px(44.)),
                             )
+                            .when(self.git_supported(),|r|r.child(tree_navigation::toggle(cx)))
                             .when(!self.tabs.is_empty(),|r|r.child(button(cx,"open-outline-panel","list_tree",if wide {""} else {"Plan"},BLUE,|w,win,cx| {
                                 w.outline_command(outline_panel::Command::Focus,win,cx)
                             }).h(px(44.)))),
@@ -1613,7 +1630,7 @@ impl Workspace {
         if matches!(
             self.panel,
             Panel::Files | Panel::Projects | Panel::Extensions | Panel::Servers
-        ) {
+        ) && !(self.panel == Panel::Files && self.tree_nav.open) {
             header = header.child(button(
                 cx,
                 "refresh",
@@ -1646,7 +1663,8 @@ impl Workspace {
             ));
         }
         panel.child(header)
-            .when(wide && self.panel == Panel::Files && !self.directory.is_empty(), |panel| {
+            .when(self.panel == Panel::Files && self.tree_nav.open && self.git_supported(),|panel|panel.child(tree_navigation::menu(self,cx)))
+            .when(wide && self.panel == Panel::Files && !self.tree_nav.open && !self.directory.is_empty(), |panel| {
                 panel.child(row().h(px(28.)).flex_none().px_3().text_size(px(13.))
                     .child(label(leaf(&self.directory).to_owned())))
             })
@@ -2645,6 +2663,10 @@ impl Workspace {
         if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
             self.suspend_find();
             self.dismiss(window, cx);
+        }
+        if let PanelAction::File(name) = action {
+            let navigation = tree_navigation::commands(self).find(|(id,_,_)|*id == name);
+            if let Some((_,_,step))=navigation { return self.navigate_tree(step,window,cx); }
         }
         match action {
             PanelAction::File(download::COMMAND) => return self.begin_download(window,cx),

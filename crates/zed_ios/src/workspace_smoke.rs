@@ -7405,6 +7405,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-ch-") {
         return calls_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-tn-") {
+        return tree_navigation_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-dl-") {
         return download_smoke::run(view, mode, id, cx).await;
     }
@@ -9814,6 +9817,8 @@ mod thread_mention_smoke;
 mod calls_smoke;
 #[path = "download_smoke.rs"]
 mod download_smoke;
+#[path = "tree_navigation_smoke.rs"]
+mod tree_navigation_smoke;
 #[path = "bookmarks_smoke.rs"]
 mod bookmarks_smoke;
 #[path = "outline_smoke.rs"]

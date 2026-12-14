@@ -249,6 +249,47 @@ pub(in crate::ios) fn agent_issues(
     Ok(())
 }
 
+impl Request {
+    pub(in crate::ios) fn draft_hashes(&self) -> BTreeMap<String, [u8; 32]> {
+        self.buffers
+            .iter()
+            .map(|(p, s)| (p.clone(), crate::project_search::hash(s)))
+            .collect()
+    }
+}
+
+fn fetch_project(remote: &Remote, request: Request) -> Result<Report> {
+    let Reply::Navigation(report) =
+        storage::paired_request(remote, ssh::PairedRequest::Navigation(request))?
+    else {
+        anyhow::bail!("Connexion Ce Mac non vérifiée")
+    };
+    validate_report(&report)?;
+    Ok(report)
+}
+
+pub(in crate::ios) fn draft_hashes(workspace: &Workspace, cx: &App) -> BTreeMap<String, [u8; 32]> {
+    drafts(workspace, cx)
+        .into_iter()
+        .map(|(p, s)| (p, crate::project_search::hash(&s)))
+        .collect()
+}
+
+pub(in crate::ios) fn file_severities(
+    remote: &Remote,
+    request: Request,
+) -> Result<(BTreeMap<String, DiagnosticSeverity>, bool)> {
+    let report = fetch_project(remote, request)?;
+    let mut files = BTreeMap::<String, DiagnosticSeverity>::new();
+    for hit in report.hits {
+        if let Some(problem) = hit.diagnostic {
+            let severity = files.entry(hit.path).or_insert(problem.severity);
+            *severity = (*severity).min(problem.severity);
+        }
+    }
+    Ok((files, report.partial))
+}
+
 fn validate_report(report: &Report) -> Result<()> {
     ensure!(
         report.server == "project" && report.hits.len() <= 300,
@@ -384,21 +425,9 @@ impl Workspace {
         let generation = self.diagnostic_generation;
         let owner = self.input.entity_id();
         let request = self.diagnostic_request(false, cx);
-        let hashes: BTreeMap<_, _> = request
-            .buffers
-            .iter()
-            .map(|(p, s)| (p.clone(), crate::project_search::hash(s)))
-            .collect();
+        let hashes = request.draft_hashes();
         cx.notify();
-        let job = cx.background_spawn(async move {
-            let Reply::Navigation(report) =
-                storage::paired_request(&remote, ssh::PairedRequest::Navigation(request))?
-            else {
-                anyhow::bail!("Connexion Ce Mac non vérifiée")
-            };
-            validate_report(&report)?;
-            anyhow::Ok(report)
-        });
+        let job = cx.background_spawn(async move { fetch_project(&remote, request) });
         cx.spawn_in(win, async move |view, cx| {
             let result = job.await;
             if let Err(error) = view.update_in(cx, |w, _, cx| {
@@ -408,10 +437,7 @@ impl Workspace {
                 {
                     return;
                 }
-                let current: BTreeMap<_, _> = drafts(w, cx)
-                    .into_iter()
-                    .map(|(p, s)| (p, crate::project_search::hash(&s)))
-                    .collect();
+                let current = draft_hashes(w, cx);
                 let Some(state) = w.symbols.as_mut() else {
                     return;
                 };

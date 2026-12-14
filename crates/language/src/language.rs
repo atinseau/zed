@@ -22,6 +22,7 @@ mod syntax_map;
 mod task_context;
 mod text_diff;
 mod toolchain;
+mod wasm_engine;
 
 #[cfg(test)]
 pub mod buffer_tests;
@@ -124,6 +125,7 @@ pub use syntax_map::{
 };
 pub use text::{AnchorRangeExt, LineEnding};
 pub use tree_sitter::{Node, Parser, QueryCapture, Tree, TreeCursor};
+pub use wasm_engine::{WasmCodegen, wasmtime_config};
 
 pub(crate) fn to_settings_soft_wrap(value: language_core::SoftWrap) -> settings::SoftWrap {
     match value {
@@ -170,7 +172,9 @@ where
 }
 
 static WASM_ENGINE: LazyLock<wasmtime::Engine> = LazyLock::new(|| {
-    wasmtime::Engine::new(&wasmtime::Config::new()).expect("Failed to create Wasmtime engine")
+    wasmtime_config(WasmCodegen::current_platform())
+        .and_then(|config| Ok(wasmtime::Engine::new(&config)?))
+        .expect("Failed to create Wasmtime engine")
 });
 
 /// A shared grammar for plain text, exposed for reuse by downstream crates.

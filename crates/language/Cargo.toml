@@ -80,6 +80,11 @@ watch.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
 
+# The engine of WebAssembly grammars targets Pulley on iOS, where apps cannot
+# create executable memory. Tree-sitter reexports Wasmtime without this feature.
+[target.'cfg(target_os = "ios")'.dependencies]
+wasmtime = { workspace = true, features = ["pulley"] }
+
 [dev-dependencies]
 collections = { workspace = true, features = ["test-support"] }
 ctor.workspace = true
@@ -109,10 +114,12 @@ util = { workspace = true, features = ["test-support"] }
 zlog.workspace = true
 criterion.workspace = true
 theme_settings.workspace = true
+# Tests also run the Pulley configuration of iOS.
+wasmtime = { workspace = true, features = ["pulley"] }
 
 [[bench]]
 name = "highlight_map"
 harness = false
 
 [package.metadata.cargo-shear]
-ignored = ["tracing"]
+ignored = ["tracing", "wasmtime"]

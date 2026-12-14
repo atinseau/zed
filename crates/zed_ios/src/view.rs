@@ -211,7 +211,7 @@ impl Workspace {
             && (file_visible || matches!(self.form, Some(Form::Find)))
             && let Some(tab) = self.tabs.get(self.active)
         {
-            let filename = leaf(&tab.path);
+            let filename = tab.tab_title();
             return if tab.dirty {
                 format!("● {filename}")
             } else {
@@ -280,7 +280,7 @@ impl Workspace {
                 Form::Project => "Nouveau projet".into(),
                 Form::File => "Nouveau fichier".into(),
                 Form::Folder => "Nouveau dossier".into(),
-                Form::Copy => "Enregistrer sous…".into(),
+                Form::Copy | Form::Draft(..) => "Enregistrer sous…".into(),
                 Form::ProjectReplace => "Remplacer par…".into(),
                 Form::ProjectFind(action) if action.replace_enabled => {
                     "Chercher et remplacer".into()
@@ -308,7 +308,7 @@ impl Workspace {
                 Form::Close(..) => self
                     .tabs
                     .get(self.active)
-                    .map(|tab| leaf(&tab.path).to_owned())
+                    .map(|tab| tab.tab_title().to_owned())
                     .unwrap_or_else(|| "Chercher".into()),
             };
         }
@@ -543,6 +543,7 @@ impl Workspace {
             push("Conversations", PanelAction::Heading);
             if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
                 if t.can_read() {
+                    push("Agent · Ouvrir le fil en Markdown", PanelAction::File("thread-markdown"));
                     for &(key, title) in thread_search::COMMANDS {
                         if key.starts_with("agent::ScrollOutput")
                             || key == "agent::ToggleSearch"
@@ -1604,7 +1605,7 @@ impl Workspace {
                                 rgb(MUTED).into()
                             })
                             .child(file_icon(&tab.path))
-                            .child(div().truncate().child(leaf(&tab.path).to_owned()))
+                            .child(div().truncate().child(tab.tab_title().to_owned()))
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.activate(index, window, cx)
                             })),
@@ -2090,6 +2091,9 @@ impl Workspace {
     }
 
     fn git_file_commands(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        if self.tabs.get(self.active).is_some_and(|t| t.draft_title.is_some()) {
+            return Vec::new();
+        }
         let mode = self.tabs.get(self.active).map(|t| &t.blame);
         let mut commands = vec![
             ("file-diff", "git_branch", "Voir les modifications"),
@@ -2138,6 +2142,9 @@ impl Workspace {
                 let Some(tab) = self.tabs.get(self.active) else {
                     return;
                 };
+                if tab.draft_title.is_some() {
+                    return self.message("Enregistrez le Markdown avant d’utiliser Git.", true, cx);
+                }
                 let path = tab.path.clone();
                 if action == "stage-file" && tab.conflicts.is_some() {
                     self.git_report = None;
@@ -2370,7 +2377,7 @@ impl Workspace {
                     .whitespace_normal()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child(tab.path.clone()),
+                    .child(tab.draft_title.clone().unwrap_or_else(||tab.path.clone())),
             );
         }
         let options = if matches!(self.submenu, Menu::Keys | Menu::Predictions) {
@@ -2598,6 +2605,13 @@ impl Workspace {
     }
 
     pub(super) fn copy_destination(&self) -> String {
+        if matches!(self.form, Some(Form::Draft(..))) && let Some(project) = &self.project {
+            let location = match project {
+                Project::Local(_) => "iPhone",
+                Project::Server(_) => "SSH",
+            };
+            return format!("{location} · {} · ./{}", project.name(), self.directory);
+        }
         format!("Dossier · ./{}", self.directory)
     }
 
@@ -3245,10 +3259,11 @@ impl Workspace {
                 "Copier en LF"
             }
             Form::RenameEntry(_) => "Renommer",
+            Form::Draft(..) => "Enregistrer",
             Form::Copy => "Copier",
             _ => "Créer",
         };
-        if matches!(form, Form::Copy) {
+        if matches!(form, Form::Copy | Form::Draft(..)) {
             prompt = prompt.child(
                 row()
                     .gap_2()
@@ -3929,6 +3944,16 @@ impl Render for Workspace {
                             if w.form.is_none() {
                                 cx.stop_propagation();
                                 w.thread_command("thread-archive", window, cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |w, _: &thread_history::OpenActiveThreadAsMarkdown, window, cx| {
+                            if w.form.is_none() {
+                                cx.stop_propagation();
+                                w.open_thread_markdown(window, cx)
                             } else {
                                 cx.propagate()
                             }
@@ -4846,6 +4871,7 @@ impl PanelAction {
             Self::File("thread-filter") => "agents_sidebar::FocusSidebarFilter".into(),
             Self::File("thread-name") => "agent::RenameSelectedThread".into(),
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
+            Self::File("thread-markdown") => "agent::OpenActiveThreadAsMarkdown".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
             Self::File("agent-select-profile") => "agent::ToggleProfileSelector".into(),

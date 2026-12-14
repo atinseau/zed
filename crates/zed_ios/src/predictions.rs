@@ -247,7 +247,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return Vec::new();
         };
-        if tab.editor.read(cx).read_only(cx) || !allowed(&tab.path) {
+        if tab.draft_title.is_some() || tab.editor.read(cx).read_only(cx) || !allowed(&tab.path) {
             return Vec::new();
         }
         let enabled = tab
@@ -284,7 +284,7 @@ impl Workspace {
             return;
         };
         let editor = tab.editor.clone();
-        if !allowed(&tab.path) || editor.read(cx).read_only(cx) {
+        if tab.draft_title.is_some() || !allowed(&tab.path) || editor.read(cx).read_only(cx) {
             self.message("Prédictions exclues pour ce fichier", true, cx);
             return;
         }

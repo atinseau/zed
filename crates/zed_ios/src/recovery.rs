@@ -113,6 +113,10 @@ impl Document {
         {
             return;
         }
+        // A thread can be private. Do not write its draft to recovery.
+        if self.draft_title.is_some() {
+            return;
+        }
         let change = if self.dirty {
             Change::Write(
                 Box::new(self.buffer.read(cx).text_snapshot()),

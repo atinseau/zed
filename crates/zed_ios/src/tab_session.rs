@@ -117,7 +117,12 @@ impl Workspace {
         paths: &[String],
         cx: &App,
     ) -> Option<Layout> {
-        let active = &self.tabs.get(self.active)?.path;
+        let active = self
+            .tabs
+            .get(self.active)
+            .map(|t| &t.path)
+            .filter(|path| paths.contains(path))
+            .or_else(|| paths.first())?;
         let tabs = self
             .tabs
             .iter()
@@ -134,6 +139,9 @@ impl Workspace {
             .collect();
         let pair = self.split.as_ref().and_then(|s| {
             let peer = self.tabs.get(s.other_index(self)?)?;
+            if !paths.contains(&peer.path) || *active != self.tabs[self.active].path {
+                return None;
+            }
             Some(Pair {
                 other: peer.path.clone(),
                 columns: s.columns,
@@ -260,6 +268,9 @@ impl Workspace {
     }
     pub(super) fn note_closed(&mut self, index: usize, cx: &App) {
         let tab = &self.tabs[index];
+        if tab.draft_title.is_some() {
+            return;
+        }
         self.closed.retain(|entry| entry.path != tab.path);
         self.closed.push_front(Closed {
             index,
@@ -327,7 +338,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return items;
         };
-        if self.project.is_some() {
+        if self.project.is_some() && tab.draft_title.is_none() {
             items.push(("pane::RevealInProjectPanel", "folder", "Voir dans Fichiers"));
         }
         if self.alternate_index().is_some() {
@@ -436,8 +447,12 @@ impl Workspace {
                 }
             }
             "pane::RevealInProjectPanel" => {
-                if let (Some(project), Some(t)) = (self.project.clone(), self.tabs.get(self.active))
-                {
+                if let (Some(project), Some(t)) = (
+                    self.project.clone(),
+                    self.tabs
+                        .get(self.active)
+                        .filter(|tab| tab.draft_title.is_none()),
+                ) {
                     self.start(
                         project,
                         parent(&t.path).to_owned(),

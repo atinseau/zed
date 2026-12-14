@@ -262,6 +262,7 @@ fn full_directory(
         "src".into(),
         Operation::NewFolder,
         DocumentParent::Untracked,
+        None,
         window,
         cx,
     );
@@ -274,6 +275,7 @@ fn full_directory(
         "src".into(),
         Operation::NewFile,
         DocumentParent::Untracked,
+        None,
         window,
         cx,
     );
@@ -294,6 +296,7 @@ fn full_directory(
         "last".into(),
         Operation::NewFolder,
         DocumentParent::Untracked,
+        None,
         window,
         cx,
     );
@@ -315,6 +318,7 @@ fn full_directory(
         "rescue".into(),
         Operation::Copy("draft".into()),
         DocumentParent::Untracked,
+        None,
         window,
         cx,
     );
@@ -7357,6 +7361,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-om-") {
+        return thread_markdown_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(stage) = stage.strip_prefix("tree-ph-") {
         return saved_tool_smoke::run(view, stage, id, cx).await;
     }
@@ -9701,6 +9708,8 @@ pub(super) mod profile_smoke;
 mod repl_smoke;
 #[path = "review_smoke.rs"]
 pub(super) mod review_smoke;
+#[path = "thread_markdown_smoke.rs"]
+pub(super) mod thread_markdown_smoke;
 #[path = "saved_tool_smoke.rs"]
 pub(super) mod saved_tool_smoke;
 #[path = "task_smoke.rs"]

@@ -88,6 +88,70 @@ impl Record {
         }
         self.turns.push((prompt, answer));
     }
+    // The last turn may contain both live and pinned copies of the same call.
+    pub fn tools_for_turn<'a>(
+        &'a self,
+        live: &'a [Access],
+        turn: usize,
+    ) -> impl Iterator<Item = &'a Access> {
+        live.iter()
+            .chain(
+                self.saved_tools
+                    .iter()
+                    .filter(move |a| !live.iter().any(|b| b.id == a.id)),
+            )
+            .filter(move |call| call.turn == turn)
+    }
+
+    /// The editor gets source Markdown, independent of the reader's folded
+    /// cards, search highlights and rendered links. Never query a file here.
+    pub fn markdown(&self, live: &[Access], streaming: Option<(&str, &str)>) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (i, (q, a)) in self
+            .turns
+            .iter()
+            .map(|(q, a)| (q.as_str(), a.as_str()))
+            .chain(streaming)
+            .enumerate()
+        {
+            write!(out, "## User\n\n{q}\n\n").unwrap();
+            for call in self.tools_for_turn(live, i) {
+                let status = if call.shared.is_some() {
+                    "Completed"
+                } else {
+                    "Rejected"
+                };
+                let mut label = String::new();
+                for ch in call.title.chars() {
+                    if ch.is_ascii_punctuation() {
+                        label.push('\\');
+                    }
+                    label.push(if ch.is_control() { ' ' } else { ch });
+                }
+                write!(out, "**Tool Call: {label}**\nStatus: {status}\n\n").unwrap();
+                if let Some(content) = &call.shared {
+                    // Results on iOS are raw file/grep output, not ACP Markdown.
+                    let longest = content
+                        .split(|c| c != '`')
+                        .map(str::len)
+                        .max()
+                        .unwrap_or_default();
+                    let fence = "`".repeat(3.max(longest + 1));
+                    write!(out, "{fence}text\n{content}").unwrap();
+                    if !content.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    writeln!(out, "{fence}\n").unwrap();
+                }
+            }
+            if i < self.turns.len() || !a.is_empty() {
+                write!(out, "## Assistant\n\n{a}\n\n").unwrap();
+            }
+        }
+        out
+    }
+
     pub fn export_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(
             &serde_json::json!({"title":self.title,"file":self.path,"turns":self.turns}),
@@ -584,4 +648,41 @@ mod tests {
         assert!(Store::open(&path, key).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn thread_markdown_keeps_sources_and_separates_tool_outputs() {
+    let mut r = Record::default();
+    r.push(
+        "secret/file.rs",
+        "Écris **ici**".into(),
+        "[lien](https://example.org)".into(),
+    );
+    let plain = "## User\n\nÉcris **ici**\n\n## Assistant\n\n[lien](https://example.org)\n\n";
+    assert_eq!(r.markdown(&[], None), plain);
+    let access = Access {
+        id: Uuid::new_v4(),
+        turn: 0,
+        slot: 0,
+        title: "a*b".into(),
+        tool: "read_file".into(),
+        shared: Some("x\n```\n## code".into()),
+        open: false,
+    };
+    r.saved_tools.push(access.clone());
+    let rejected = Access {
+        id: Uuid::new_v4(),
+        slot: 1,
+        title: "refus".into(),
+        shared: None,
+        ..access.clone()
+    };
+    let md = r.markdown(&[access, rejected], Some(("ensuite", "rép")));
+    assert_eq!(md.matches("## User").count(), 2);
+    assert_eq!(md.matches("## code").count(), 1);
+    assert!(md.contains("**Tool Call: a\\*b**\nStatus: Completed\n\n````text\nx\n```\n## code\n````\n\n**Tool Call: refus**\nStatus: Rejected\n\n## Assistant"));
+    assert!(md.ends_with("## User\n\nensuite\n\n## Assistant\n\nrép\n\n"));
+    assert!(!md.contains("secret/file.rs"));
+    assert!(r.markdown(&[], None).contains("## code"));
+    assert!(!r.export_json().unwrap().contains("## code"));
 }

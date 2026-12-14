@@ -101,15 +101,8 @@ impl agent::Thread {
             .enumerate()
             .flat_map(|(turn, (q, a))| {
                 let tools = self
-                    .activity
-                    .iter()
-                    .chain(
-                        self.record
-                            .saved_tools
-                            .iter()
-                            .filter(|a| !self.activity.iter().any(|b| b.id == a.id)),
-                    )
-                    .filter(move |call| call.turn == turn)
+                    .record
+                    .tools_for_turn(&self.activity, turn)
                     .map(|call| {
                         (
                             Role::Tool {

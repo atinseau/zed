@@ -27,6 +27,17 @@ impl Document {
 
 impl Workspace {
     pub(super) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| t.draft_title.is_some()) {
+            if !self.busy && self.form.is_none() {
+                self.activate(i, window, cx);
+                self.present(
+                    Form::Draft(self.tabs[i].editor.clone(), AfterDraft::SaveAll),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         if self
             .tabs
             .iter()
@@ -66,6 +77,10 @@ impl Workspace {
         let mut writes = Vec::new();
         let mut versions = Vec::new();
         for tab in &self.tabs {
+            ensure!(
+                tab.draft_title.is_none(),
+                "Donnez un nom au document Markdown"
+            );
             if !tab.buffer.read(cx).is_dirty() {
                 continue;
             }

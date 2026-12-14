@@ -560,7 +560,7 @@ impl Workspace {
                         .bg(rgb(if current { SELECT } else { TITLE }))
                         .child(if first { "1" } else { "2" })
                         .child(file_icon(&tab.path))
-                        .child(label(leaf(&tab.path).to_owned()))
+                        .child(label(tab.tab_title().to_owned()))
                         .when(tab.dirty, |d| d.child("●"))
                         .when(current, |d| {
                             d.child(button(

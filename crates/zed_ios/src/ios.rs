@@ -36,6 +36,9 @@ use zed_actions::debugger;
 pub(crate) mod tasks;
 #[path = "thread_history.rs"]
 mod thread_history;
+#[path = "thread_markdown.rs"]
+mod thread_markdown;
+use thread_markdown::AfterDraft;
 #[path = "toolchains.rs"]
 pub(crate) mod toolchains;
 use anyhow::{Context as _, Result, ensure};
@@ -123,6 +126,7 @@ enum Completion {
     Navigate(Box<navigation::Move>),
     Jump(finder::Position),
     Save(PendingSave),
+    SaveDraft(Entity<Editor>, language::TextBufferSnapshot, AfterDraft),
     Reveal(project_find::Destination),
 }
 struct PendingSave {
@@ -158,6 +162,7 @@ impl LineEndings {
 }
 
 struct Document {
+    draft_title: Option<String>,
     notebook: Option<notebook::State>,
     conflicts: Option<view::conflicts::Review>,
     predictions: Option<predictions::Handle>,
@@ -276,6 +281,7 @@ enum Form {
     Trust(Remote, String),
     Close(Entity<Editor>, String, tab_session::Batch),
     Copy,
+    Draft(Entity<Editor>, AfterDraft),
 }
 
 #[path = "workspace_settings.rs"]
@@ -620,7 +626,14 @@ impl Workspace {
         ) {
             self.dismiss(window, cx);
         }
+        let form = match form {
+            Form::Copy if self.tabs.get(self.active).is_some_and(|t| t.draft_title.is_some()) => {
+                Form::Draft(self.tabs[self.active].editor.clone(), AfterDraft::Stay)
+            }
+            other => other,
+        };
         let prefill = match &form {
+            Form::Draft(..) => Some("conversation.md"),
             Form::RenameEntry(source) => Some(leaf(&source.path)),
             Form::CloneName(url) => Some(clone_project::suggestion(url)),
             Form::RemoteName => Some("origin"),
@@ -691,7 +704,7 @@ impl Workspace {
             Form::Ex => "Commande Vim",
             Form::ModalFind => "Motif de recherche",
             Form::Project => "Nom du projet",
-            Form::File | Form::Copy => "Nom du fichier, par ex. main.rs",
+            Form::File | Form::Copy | Form::Draft(..) => "Nom du fichier, par ex. main.rs",
             Form::Folder => "Nom du dossier",
             Form::Trust(..) | Form::Close(..) => "",
         };
@@ -925,7 +938,7 @@ impl Workspace {
         };
         let input = self.input.read(cx).text(cx);
         ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
-        if matches!(form, Form::Project | Form::File | Form::Folder | Form::Copy) {
+        if matches!(form, Form::Project | Form::File | Form::Folder | Form::Copy | Form::Draft(..)) {
             // Trimming would silently turn a pasted tab into a different name.
             ensure!(
                 !input.chars().any(char::is_control),
@@ -1143,13 +1156,13 @@ impl Workspace {
                 })
                 .detach();
             }
-            Form::File | Form::Folder | Form::Copy => {
+            Form::File | Form::Folder | Form::Copy | Form::Draft(..) => {
                 ensure!(
                     storage::valid(&text) && text != ".DS_Store",
                     "Nom non valide ou réservé"
                 );
                 ensure!(
-                    matches!(form, Form::Copy) || self.entries.len() < storage::MAX_ENTRIES,
+                    matches!(form, Form::Copy | Form::Draft(..)) || self.entries.len() < storage::MAX_ENTRIES,
                     "Limite de {} entrées atteinte dans ce dossier",
                     storage::MAX_ENTRIES
                 );
@@ -1162,6 +1175,9 @@ impl Workspace {
                     !matches!(form, Form::Copy) || !self.html_format_pending(),
                     "Formatage en cours. Réessayez ensuite."
                 );
+                if let Form::Draft(owner, after) = form {
+                    return self.save_draft(owner, after, path, window, cx);
+                }
                 let operation = if matches!(form, Form::Folder) {
                     Operation::NewFolder
                 } else if matches!(form, Form::Copy) {
@@ -1614,7 +1630,7 @@ impl Workspace {
                             Some(Err(error)) => Some(error),
                             None => None,
                         };
-                        this.created(path, operation, parent, window, cx);
+                        this.created(path, operation, parent, completion, window, cx);
                         if let Some(error) = warning {
                             this.message(
                                 format!("Copie enregistrée · Liste inaccessible · {error:#}"),
@@ -1652,6 +1668,7 @@ impl Workspace {
         path: String,
         operation: Operation,
         parent: DocumentParent,
+        completion: Option<Completion>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1679,7 +1696,27 @@ impl Workspace {
             } else {
                 String::new()
             };
-            self.open_file(path, PreparedText::new(text, parent), window, cx);
+            if let Some(Completion::SaveDraft(editor, snapshot, after)) = completion
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.editor == editor && t.draft_title.is_some())
+            {
+                tab.path = path.clone();
+                tab.draft_title = None;
+                tab.parent = parent;
+                self.forget_closed(&path);
+                self.skipped.retain(|p| p != &path);
+                self.finder.remember(&path);
+                let close = match &after {
+                    AfterDraft::Close(batch) => Some(batch.clone()),
+                    _ => None,
+                };
+                self.saved(PendingSave { editor, snapshot, close }, text, window, cx);
+                self.remember(cx);
+                if matches!(after, AfterDraft::SaveAll) && !self.error {
+                    self.save_all(window, cx);
+                }
+            } else {
+                self.open_file(path, PreparedText::new(text, parent), window, cx);
+            }
         }
         if new_entry && full {
             self.message(
@@ -1697,18 +1734,21 @@ impl Workspace {
         let mut paths: Vec<_> = self
             .tabs
             .iter()
+            .filter(|t| t.draft_title.is_none())
             .map(|tab| &tab.path)
             .chain(&self.skipped)
             .take(MAX_RESTORED_TABS)
             .cloned()
             .collect();
         if self.active >= MAX_RESTORED_TABS
-            && let Some(active) = self.tabs.get(self.active)
+            && let Some(active) = self.tabs.get(self.active).filter(|t| t.draft_title.is_none())
+            && !paths.contains(&active.path)
             && let Some(last) = paths.last_mut()
         {
             *last = active.path.clone();
         }
         if let Some(peer) = self.split.as_ref().and_then(|s| s.other_index(self))
+            && self.tabs[peer].draft_title.is_none()
             && !paths.contains(&self.tabs[peer].path)
             && let Some(slot) = paths
                 .iter_mut()
@@ -1733,6 +1773,8 @@ impl Workspace {
                 local.name.clone(),
                 self.tabs
                     .get(self.active)
+                    .filter(|t| t.draft_title.is_none())
+                    .or_else(|| self.tabs.iter().find(|t| t.draft_title.is_none()))
                     .map(|tab| tab.path.clone())
                     .unwrap_or_default(),
             ));
@@ -1759,7 +1801,9 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         self.active = index;
-        self.finder.remember(&self.tabs[index].path);
+        if self.tabs[index].draft_title.is_none() {
+            self.finder.remember(&self.tabs[index].path);
+        }
         self.tab_scroll.scroll_to_item(index);
         self.compact_panel = false;
         self.focus(window, cx);
@@ -1783,7 +1827,7 @@ impl Workspace {
             self.present(
                 Form::Close(
                     self.tabs[index].editor.clone(),
-                    self.tabs[index].path.clone(),
+                    self.tabs[index].draft_title.clone().unwrap_or_else(||self.tabs[index].path.clone()),
                     Default::default(),
                 ),
                 window,
@@ -2015,7 +2059,7 @@ impl Workspace {
                 }
                 let family = semantic::server_name(&tab.path);
                 let buffer = tab.buffer.read(cx);
-                tab.dirty = buffer.is_dirty();
+                tab.dirty = tab.draft_title.is_some() || buffer.is_dirty();
                 let auto = buffer.len() <= 64 * 1024;
                 tab.checkpoint(matches!(this.project, Some(Project::Server(_))), cx);
                 this.remap_blame(editor, window, cx);
@@ -2053,6 +2097,7 @@ impl Workspace {
             },
         );
         Document {
+            draft_title: None,
             notebook: notebook::State::open(&path, &editor, cx).ok(),
             pinned: false,
             conflicts: None,
@@ -2131,6 +2176,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab) = self.tabs.get(self.active).filter(|t| t.draft_title.is_some()) {
+            let after = close.map_or(AfterDraft::Stay, AfterDraft::Close);
+            self.present(Form::Draft(tab.editor.clone(), after), window, cx);
+            return;
+        }
         if self
             .tabs
             .get(self.active)

@@ -386,6 +386,10 @@ impl Workspace {
                 .iter()
                 .find(|t| t.editor.entity_id() == *target)
                 .context("Fichier joint fermé")?;
+            ensure!(
+                tab.draft_title.is_none(),
+                "Enregistrez le Markdown avant de le partager avec l’agent"
+            );
             let editor = tab.editor.read(cx);
             ensure!(
                 !edit || !editor.read_only(cx),

@@ -313,6 +313,16 @@ impl Workspace {
                     .h(px(44.)),
                 );
             }
+            let markdown = div().child(command(
+                cx,
+                "thread-markdown",
+                "file_markdown",
+                "Ouvrir en Markdown",
+                BLUE,
+            ));
+            #[cfg(target_env = "sim")]
+            let markdown = workspace_smoke::thread_markdown_smoke::locate(markdown);
+            list = list.child(markdown);
             list = list.child(command(cx, "thread-copy", "copy", "Copier en JSON", TEXT));
             if !thread.private {
                 list = list.child(command(

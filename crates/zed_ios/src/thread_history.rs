@@ -10,6 +10,7 @@ actions!(
         RenameSelectedThread,
         ArchiveSelectedThread,
         RemoveSelectedThread,
+        OpenActiveThreadAsMarkdown,
         CopyThreadToClipboard
     ]
 );
@@ -330,6 +331,9 @@ impl Workspace {
     ) {
         if self.form.is_some() {
             return;
+        }
+        if command == "thread-markdown" {
+            return self.open_thread_markdown(window, cx);
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             self.message("Ouvrez un fichier pour utiliser l’agent.", true, cx);

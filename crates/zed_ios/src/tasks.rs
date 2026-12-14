@@ -124,7 +124,7 @@ fn context(tab: Option<&Document>, root: &Path, cx: &App) -> TaskContext {
     };
     let vars = &mut context.task_variables;
     vars.insert(Var::WorktreeRoot, root.display().to_string());
-    if let Some(tab) = tab {
+    if let Some(tab) = tab.filter(|t| t.draft_title.is_none()) {
         let path = root.join(&tab.path);
         vars.insert(Var::File, path.display().to_string());
         vars.insert(Var::RelativeFile, tab.path.clone());

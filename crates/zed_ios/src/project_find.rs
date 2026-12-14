@@ -165,11 +165,13 @@ impl Workspace {
         state.sources = self
             .tabs
             .iter()
+            .filter(|tab| tab.draft_title.is_none())
             .map(|tab| (tab.path.clone(), tab.editor.entity_id()))
             .collect();
         let buffers = self
             .tabs
             .iter()
+            .filter(|tab| tab.draft_title.is_none())
             .map(|tab| (tab.path.clone(), tab.editor.read(cx).text(cx)))
             .collect();
         let cancelled = Arc::new(AtomicBool::new(false));

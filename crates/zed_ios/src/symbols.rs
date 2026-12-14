@@ -151,6 +151,7 @@ impl Workspace {
             plan.buffers = self
                 .tabs
                 .iter()
+                .filter(|t| t.draft_title.is_none())
                 .map(|t| (t.path.clone(), t.editor.read(cx).text(cx)))
                 .collect();
             let load = cx.background_spawn(async move {

@@ -95,6 +95,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        if tab.draft_title.is_some() {
+            return;
+        }
         let place = Place::capture(tab, cx);
         self.history.forward.clear();
         if self.history.back.front().is_some_and(|last| {

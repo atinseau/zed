@@ -294,9 +294,6 @@ async fn build_remote_server_from_source(
     binary_exists_on_server: bool,
     cx: &mut AsyncApp,
 ) -> Result<Option<std::path::PathBuf>> {
-    use std::env::VarError;
-    use util::command::{Command, Stdio, new_command};
-
     if let Ok(path) = std::env::var("ZED_COPY_REMOTE_SERVER") {
         let path = std::path::PathBuf::from(path);
         if path.exists() {
@@ -322,6 +319,57 @@ async fn build_remote_server_from_source(
         }
         log::warn!("ZED_BUILD_REMOTE_SERVER is disabled, but no server binary exists on the server")
     }
+
+    // An iOS app cannot run Cargo, so `script/bundle-ios` puts the remote server in
+    // development builds of the app instead.
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (delegate, cx);
+        bundled_remote_server(platform).map(Some)
+    }
+    #[cfg(not(target_os = "ios"))]
+    build_remote_server_with_cargo(platform, delegate, &build_remote_server, cx)
+        .await
+        .map(Some)
+}
+
+/// The remote server for `platform` that `script/bundle-ios` puts in the `remote_server`
+/// directory of development builds of the app, with the name of the release assets.
+#[cfg(all(
+    target_os = "ios",
+    any(debug_assertions, feature = "build-remote-server-binary")
+))]
+fn bundled_remote_server(platform: &crate::RemotePlatform) -> Result<std::path::PathBuf> {
+    let name = format!(
+        "zed-remote-server-{}-{}.gz",
+        platform.os.as_str(),
+        platform.arch.as_str()
+    );
+    let path = std::env::current_exe()
+        .context("locating the app bundle")?
+        .with_file_name("remote_server")
+        .join(&name);
+    anyhow::ensure!(
+        path.exists(),
+        "This build of Zed has no remote server for {} {}: script/bundle-ios did not bundle {name}",
+        platform.os.display_name(),
+        platform.arch,
+    );
+    Ok(path)
+}
+
+#[cfg(all(
+    not(target_os = "ios"),
+    any(debug_assertions, feature = "build-remote-server-binary")
+))]
+async fn build_remote_server_with_cargo(
+    platform: &crate::RemotePlatform,
+    delegate: &dyn crate::RemoteClientDelegate,
+    build_remote_server: &str,
+    cx: &mut AsyncApp,
+) -> Result<std::path::PathBuf> {
+    use std::env::VarError;
+    use util::command::{Command, Stdio, new_command};
 
     async fn run_cmd(command: &mut Command) -> Result<()> {
         let output = command
@@ -558,10 +606,13 @@ async fn build_remote_server_from_source(
         bin_path
     };
 
-    Ok(Some(path))
+    Ok(path)
 }
 
-#[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
+#[cfg(all(
+    not(target_os = "ios"),
+    any(debug_assertions, feature = "build-remote-server-binary")
+))]
 async fn which(
     binary_name: impl AsRef<str>,
     cx: &mut AsyncApp,

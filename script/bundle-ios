@@ -22,6 +22,10 @@ ZED_IOS_SIGNING_IDENTITY (a name or SHA-1 hash listed by
 \"security find-identity -v -p codesigning\") and ZED_IOS_PROVISIONING_PROFILE
 (the path of a .mobileprovision file). Without them, device bundles are signed
 ad hoc and cannot be installed on a device.
+
+Dev bundles contain the remote server for SSH hosts, built for each Rust target
+of ZED_IOS_REMOTE_SERVER_TARGETS (default: aarch64-apple-darwin), as an iOS app
+cannot build it when it connects to a host.
   "
 }
 
@@ -68,11 +72,13 @@ case "$target_kind" in
 esac
 
 zed_features=()
+remote_server_targets=()
 case "$profile" in
     dev)
         target_dir="debug"
         # The app cannot read the assets from the checkout, so dev builds embed them too.
         zed_features=(--features util/debug-embed)
+        read -r -a remote_server_targets <<< "${ZED_IOS_REMOTE_SERVER_TARGETS:-aarch64-apple-darwin}"
         ;;
     release-fast | release)
         target_dir="$profile"
@@ -136,6 +142,26 @@ rustup target add "$target_triple"
 echo "Compiling zed"
 cargo build --profile "$profile" "${zed_features[@]}" --package zed --bin zed --target "$target_triple"
 
+# Desktop dev builds of Zed build the remote server for the host when they connect to it,
+# which an iOS app cannot do. They find it in the bundle instead, under the name of the release assets.
+remote_server_assets=()
+for remote_server_target in "${remote_server_targets[@]}"; do
+    case "$remote_server_target" in
+        aarch64-*) remote_server_arch="aarch64" ;;
+        x86_64-*) remote_server_arch="x86_64" ;;
+        *) echo "Unsupported remote server target $remote_server_target." >&2; exit 1 ;;
+    esac
+    case "$remote_server_target" in
+        *-apple-darwin) remote_server_os="macos" ;;
+        *-linux-*) remote_server_os="linux" ;;
+        *) echo "Unsupported remote server target $remote_server_target." >&2; exit 1 ;;
+    esac
+    echo "Compiling remote_server for $remote_server_target"
+    rustup target add "$remote_server_target"
+    cargo build --profile "$profile" --package remote_server --features debug-embed --target "$remote_server_target"
+    remote_server_assets+=("${remote_server_target}:zed-remote-server-${remote_server_os}-${remote_server_arch}.gz")
+done
+
 binary="target/${target_triple}/${target_dir}/zed"
 bundle_dir="target/${target_triple}/${target_dir}/bundle/ios"
 app_path="${bundle_dir}/Zed.app"
@@ -190,6 +216,13 @@ if [[ "$profile" == "release" ]]; then
     dsymutil "${app_path}/zed" -o "${app_path}.dSYM"
     strip -x "${app_path}/zed"
 fi
+
+for remote_server_asset in "${remote_server_assets[@]}"; do
+    mkdir -p "${app_path}/remote_server"
+    echo "Adding remote_server/${remote_server_asset#*:}"
+    gzip -c "target/${remote_server_asset%%:*}/${target_dir}/remote-server" \
+        > "${app_path}/remote_server/${remote_server_asset#*:}"
+done
 
 # Expands the variables of crates/zed/resources/ios/zed.entitlements with the values of a provisioning profile.
 resolve_entitlements() {

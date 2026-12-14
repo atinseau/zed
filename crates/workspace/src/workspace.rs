@@ -60,12 +60,12 @@ use futures::{
 };
 use gpui::{
     Action, AnyEntity, AnyView, AnyWeakView, App, AppContext, AsyncApp, AsyncWindowContext, Axis,
-    Bounds, ClipboardItem, Context, Corners, CursorStyle, Decorations, DragMoveEvent, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, Hsla, KeyContext,
-    Keystroke, ManagedView, MouseButton, PathPromptOptions, Point, PromptLevel, Render, ResizeEdge,
-    Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling, WeakEntity,
-    WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point, relative, size,
-    transparent_black,
+    Bounds, ClipboardItem, Context, Corners, CursorStyle, Decorations, DragMoveEvent, Edges,
+    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, Hsla,
+    KeyContext, Keystroke, ManagedView, MouseButton, PathPromptOptions, Point, PromptLevel, Render,
+    ResizeEdge, Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling,
+    WeakEntity, WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point,
+    relative, size, transparent_black,
 };
 pub use history_manager::*;
 use invalid_item_view::InvalidItemView;
@@ -12813,6 +12813,25 @@ pub fn client_side_decorations(
     )
 }
 
+/// Keeps the window content out of the areas that the system reserves, such as the
+/// status bar, the camera housing and the home indicator on iOS. The reserved areas
+/// show the title bar background. Desktop windows have no safe area insets.
+fn inset_by_safe_area(content: impl IntoElement, window: &Window, cx: &App) -> AnyElement {
+    let safe_area = window.insets().safe_area;
+    if safe_area == Edges::default() {
+        return content.into_any_element();
+    }
+    div()
+        .size_full()
+        .bg(cx.theme().colors().title_bar_background)
+        .pt(safe_area.top)
+        .pr(safe_area.right)
+        .pb(safe_area.bottom)
+        .pl(safe_area.left)
+        .child(content)
+        .into_any_element()
+}
+
 pub(crate) fn client_side_decorations_with_rounded_corners(
     element: impl IntoElement,
     rounded_corners: Corners<bool>,
@@ -12927,7 +12946,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                     cx.stop_propagation();
                 })
                 .size_full()
-                .child(element),
+                .child(inset_by_safe_area(element, window, cx)),
         )
         .map(|div| match decorations {
             Decorations::Server => div,

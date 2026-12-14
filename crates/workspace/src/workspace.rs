@@ -13088,6 +13088,32 @@ impl RailLeadingItem {
     }
 }
 
+/// Goes back from what a window shows when the user makes the platform's back gesture,
+/// such as the swipe from the leading edge of the screen on iOS. Windows only claim the
+/// gesture while `can_go_back` holds, so the platform keeps it otherwise.
+#[derive(Clone)]
+pub struct BackNavigation {
+    can_go_back: Rc<dyn Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> bool>,
+    go_back: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl Global for BackNavigation {}
+
+impl BackNavigation {
+    /// `can_go_back` is given the workspace of the window, which windows other than
+    /// workspaces don't have.
+    pub fn set_global(
+        can_go_back: impl Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> bool + 'static,
+        go_back: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut App,
+    ) {
+        cx.set_global(Self {
+            can_go_back: Rc::new(can_go_back),
+            go_back: Rc::new(go_back),
+        });
+    }
+}
+
 /// The edge of a window where the system reserves a strip wide enough for a column or a row
 /// of buttons, the rail. The workspace shows the panel buttons there instead of in the
 /// status bar.
@@ -13237,6 +13263,11 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
             workspace.map(|workspace| workspace.read(cx).rail_panel_buttons(side.axis()));
         render_rail(side, leading_item, panel_buttons, window)
     });
+    let go_back = cx
+        .try_global::<BackNavigation>()
+        .cloned()
+        .filter(|navigation| (navigation.can_go_back)(workspace, window, cx))
+        .map(|navigation| navigation.go_back);
     let decorations = window.window_decorations();
     let is_resizable = window.is_resizable();
     let tiling = match decorations {
@@ -13270,6 +13301,13 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
 
     div()
         .id("window-backdrop")
+        .when_some(go_back, |div, go_back| {
+            div.on_back_gesture(move |event, window, cx| {
+                if event.phase == gpui::BackGesturePhase::Committed {
+                    go_back(window, cx);
+                }
+            })
+        })
         .bg(transparent_black())
         .map(|div| match decorations {
             Decorations::Server => div,
@@ -15430,6 +15468,76 @@ mod tests {
         assert!(!workspace.read_with(cx, |workspace, _| workspace.removing));
         let remaining_windows = cx.update(|_window, cx| cx.windows().len());
         assert_eq!(remaining_windows, 1);
+    }
+
+    #[gpui::test]
+    async fn test_back_gesture_goes_back_while_back_navigation_can(cx: &mut TestAppContext) {
+        use gpui::{BackGestureEvent, BackGesturePhase, InputEvent as _, point};
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        let can_go_back = Rc::new(Cell::new(false));
+        let times_gone_back = Rc::new(Cell::new(0));
+        cx.update(|_, cx| {
+            BackNavigation::set_global(
+                {
+                    let can_go_back = can_go_back.clone();
+                    move |workspace, _, _| {
+                        assert!(workspace.is_some(), "a workspace window has a workspace");
+                        can_go_back.get()
+                    }
+                },
+                {
+                    let times_gone_back = times_gone_back.clone();
+                    move |_, _| times_gone_back.set(times_gone_back.get() + 1)
+                },
+                cx,
+            )
+        });
+
+        // Returns whether an element claimed the gesture.
+        let back_gesture = |cx: &mut VisualTestContext, phase: BackGesturePhase| {
+            cx.update(|window, cx| {
+                let event = BackGestureEvent {
+                    phase,
+                    start_position: point(px(4.), px(300.)),
+                    progress: 1.,
+                };
+                window
+                    .dispatch_event(event.to_platform_input(), cx)
+                    .default_prevented
+            })
+        };
+
+        // With nothing to go back to, the platform keeps the gesture.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!back_gesture(cx, BackGesturePhase::Started));
+        back_gesture(cx, BackGesturePhase::Committed);
+        assert_eq!(times_gone_back.get(), 0);
+
+        can_go_back.set(true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(back_gesture(cx, BackGesturePhase::Started));
+        back_gesture(cx, BackGesturePhase::Progressed);
+        assert_eq!(
+            times_gone_back.get(),
+            0,
+            "only a committed gesture goes back"
+        );
+        back_gesture(cx, BackGesturePhase::Committed);
+        assert_eq!(times_gone_back.get(), 1);
+
+        back_gesture(cx, BackGesturePhase::Started);
+        back_gesture(cx, BackGesturePhase::Cancelled);
+        assert_eq!(
+            times_gone_back.get(),
+            1,
+            "a cancelled gesture does not go back"
+        );
     }
 
     #[gpui::test]

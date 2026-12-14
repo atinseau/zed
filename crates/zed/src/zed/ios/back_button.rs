@@ -1,8 +1,9 @@
-//! A native back button at the head of the rail of iOS windows.
+//! A native back button at the head of the rail of iOS windows, and the back gesture.
 //!
 //! iOS apps have no window controls or menu bar, so without a button a window that Zed
 //! opens over the workspace, such as the settings, could not be left. The button closes
-//! what the window shows over its content, or goes back in the active pane.
+//! what the window shows over its content, or goes back in the active pane. The swipe from
+//! the leading edge of the screen does the same.
 
 use std::{cell::Cell, ptr::NonNull};
 
@@ -20,7 +21,7 @@ use objc2_ui_kit::{
     UIImage, UIImageSymbolConfiguration, UIImageSymbolWeight,
 };
 use theme::ActiveTheme as _;
-use workspace::{MultiWorkspace, RailLeadingItem, Workspace, dock::DockPosition};
+use workspace::{BackNavigation, MultiWorkspace, RailLeadingItem, Workspace, dock::DockPosition};
 
 /// The size of the touch target, as recommended by Apple's Human Interface Guidelines.
 const BUTTON_SIZE: f32 = 48.;
@@ -38,6 +39,16 @@ pub(crate) fn init(cx: &mut App) {
         _closed_windows: closed_windows,
     });
     RailLeadingItem::set_global(render_back_button, cx);
+    BackNavigation::set_global(
+        |workspace, window, cx| BackAction::for_window(workspace, window, cx).enabled(),
+        go_back,
+        cx,
+    );
+}
+
+fn go_back(window: &mut Window, cx: &mut App) {
+    let workspace = workspace_in(window, cx);
+    BackAction::for_window(workspace.as_ref(), window, cx).perform(window, cx);
 }
 
 struct BackButtons {
@@ -210,10 +221,7 @@ impl BackButton {
         let presses = cx.spawn(async move |cx| {
             while presses_rx.next().await.is_some() {
                 window_handle
-                    .update(cx, |_, window, cx| {
-                        let workspace = workspace_in(window, cx);
-                        BackAction::for_window(workspace.as_ref(), window, cx).perform(window, cx)
-                    })
+                    .update(cx, |_, window, cx| go_back(window, cx))
                     .ok();
             }
         });

@@ -415,7 +415,7 @@ impl Workspace {
     }
     pub(super) fn can_rename_entry(&self) -> Result<()> {
         ensure!(
-            !self.busy && !self.html_format_pending(),
+            !self.busy && !self.local_format_pending(),
             "Opération en cours"
         );
         ensure!(
@@ -746,7 +746,7 @@ impl Workspace {
         };
         let remote = matches!(self.project, Some(Project::Server(_)));
         let paired = matches!(&self.project,Some(Project::Server(r)) if r.is_paired());
-        self.invalidate_html();
+        self.invalidate_language_items();
         self.invalidate_blame(cx);
         self.git_report = None;
         self.git_error.clear();
@@ -834,8 +834,8 @@ impl Workspace {
             if source.folder || name == leaf(&source.path) {
                 continue;
             }
-            let language = if html::matches(&t.path) {
-                self.market.html.as_ref().map(|s| s.language.clone())
+            let language = if language_tools::matches(&t.path) {
+                self.market.support(&t.path).map(|s| s.language.clone())
             } else {
                 languages::load(&t.path, cx).unwrap_or_else(|e| {
                     warning = Some(e);

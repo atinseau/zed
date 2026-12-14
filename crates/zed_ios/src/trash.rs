@@ -105,7 +105,7 @@ impl Workspace {
             TrashRequest::Put(i) => (i, false),
             TrashRequest::Restore(i) => (i, true),
         };
-        self.invalidate_html();
+        self.invalidate_language_items();
         self.invalidate_blame(cx);
         self.git_report = None;
         self.git_error.clear();

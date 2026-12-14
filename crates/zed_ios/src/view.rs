@@ -1691,7 +1691,7 @@ impl Workspace {
                 TEXT,
                 |workspace, window, cx| workspace.edit("redo", window, cx),
             ));
-        let is_html = html::matches(&active.path) && self.market.html.is_some();
+        let is_html = languages::is_html(&active.path) && self.market.html.is_some();
         let keys = if modal.is_some_and(|mode| !matches!(mode, "INSERT" | "REPLACE")) {
             ["h", "j", "k", "l", "w", "v", "d", "y", "p"]
         } else if active.editor.read(cx).in_snippet() {
@@ -1732,7 +1732,7 @@ impl Workspace {
         if let Some(nb) = active.notebook.as_ref().filter(|n| !n.raw) {
             return self.notebook_view(content, nb, available, window, cx);
         }
-        if let Some(progress) = self.html_progress() {
+        if let Some(progress) = self.language_progress() {
             content = content.child(
                 div()
                     .flex_none()
@@ -1742,20 +1742,20 @@ impl Workspace {
                     .child(progress),
             );
         }
-        if self.form.is_none() && is_html && !self.html_items.is_empty() {
+        if self.form.is_none() && self.local_tools_active() && !self.language_items.is_empty() {
             let first =
-                window.use_keyed_state(("html-page", self.html_generation as usize), cx, |_, _| {
+                window.use_keyed_state(("html-page", self.language_generation as usize), cx, |_, _| {
                     0usize
                 });
             let longest = self
-                .html_items
+                .language_items
                 .iter()
                 .map(|item| item.label.chars().count())
                 .max()
                 .unwrap_or_default();
             let page = suggestion_page(
                 f32::from(available),
-                self.html_items.len(),
+                self.language_items.len(),
                 *first.read(cx),
                 (longest as f32 * 9. + 24.).max(80.),
             );
@@ -1778,9 +1778,12 @@ impl Workspace {
                 ));
             }
             for index in page.clone() {
-                let item = self.html_items[index].clone();
+                let item = self.language_items[index].clone();
+                let choice = row();
+                #[cfg(target_env = "sim")]
+                let choice = if index == 0 {smoke::market_update_smoke::locate(choice,"toml-problem")}else{choice};
                 results = results.child(
-                    row()
+                    choice
                         .id(("html-choice", index))
                         .px_2()
                         .flex_1()
@@ -1790,11 +1793,11 @@ impl Workspace {
                         .border_color(rgb(LINE))
                         .child(label(item.label.clone()))
                         .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.apply_html(&item, window, cx)
+                            workspace.apply_language_item(&item, window, cx)
                         })),
                 );
             }
-            if page.end < self.html_items.len() {
+            if page.end < self.language_items.len() {
                 let next = page.end;
                 results = results.child(button(
                     cx,
@@ -1824,7 +1827,7 @@ impl Workspace {
                         "",
                         TEXT,
                         |workspace, _, cx| {
-                            workspace.html_items.clear();
+                            workspace.language_items.clear();
                             cx.notify();
                         },
                     )),
@@ -1940,12 +1943,10 @@ impl Workspace {
             )
     }
 
-    pub(super) fn html_active(&self) -> bool {
-        self.market.html.is_some()
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| html::matches(&tab.path))
+    pub(super) fn local_tools_active(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| self.market.support(&tab.path).is_some())
     }
 
     fn file_commands(
@@ -1989,6 +1990,24 @@ impl Workspace {
             commands.push(("repl", "terminal", "Jupyter…"));
             commands.push(("toolchain", "terminal", "Environnement Python…"));
         }
+        if self.local_tools_active() {
+            if self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| languages::is_html(&tab.path))
+            {
+                commands.push(("complete", "code", "Compléter"));
+            }
+            commands.push(("check", "check", "Vérifier"));
+            if self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| self.market.support(&tab.path))
+                .is_some_and(|support| support.formatter)
+            {
+                commands.push(("format", "text_wrap", "Formater"));
+            }
+        }
         commands.push(("debug", "debug", "Déboguer…"));
         commands.push(("tasks", "play_outlined", "Tâches du projet…"));
         let predictions = self.prediction_options(cx);
@@ -2004,18 +2023,6 @@ impl Workspace {
             commands.extend(self.modal_options());
             commands.extend(self.pane_options());
             commands.extend(self.tab_options());
-        }
-        if self.html_active() {
-            commands.push(("complete", "code", "Compléter"));
-            commands.push(("check", "check", "Vérifier"));
-            if self
-                .market
-                .html
-                .as_ref()
-                .is_some_and(|support| support.formatter)
-            {
-                commands.push(("format", "text_wrap", "Formater"));
-            }
         }
         if let Some(server) = self.navigation_server() {
             if let Some(tab) = self.tabs.get(self.active) {
@@ -2128,7 +2135,11 @@ impl Workspace {
     }
 
     fn git_file_commands(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        if self.tabs.get(self.active).is_some_and(|t| t.draft_title.is_some()) {
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.draft_title.is_some())
+        {
             return Vec::new();
         }
         let mode = self.tabs.get(self.active).map(|t| &t.blame);
@@ -2378,7 +2389,7 @@ impl Workspace {
             "folder" => self.present(Form::Folder, window, cx),
             "copy-as" => self.present(Form::Copy, window, cx),
             "undo" | "redo" => self.edit(command, window, cx),
-            _ => self.html_command(command, window, cx),
+            _ => self.local_language_command(command, window, cx),
         }
         cx.notify();
     }
@@ -2447,15 +2458,22 @@ impl Workspace {
             self.file_commands(show_keys, true, cx)
         };
         for (command, glyph, caption) in options {
+            let control = row();
+            #[cfg(target_env = "sim")]
+            let control = match command {
+                "format" => smoke::market_update_smoke::locate(control, "toml-format"),
+                "check" => smoke::market_update_smoke::locate(control, "toml-check"),
+                _ => control,
+            };
             menu = menu.child(
-                row()
+                control
                     .id(command)
                     .flex_none()
                     .px_3()
                     .gap_3()
                     .h(px(44.))
                     .rounded_md()
-                    .when(command == "copy-as" && self.html_active(), |element| {
+                    .when(command == "copy-as" && self.local_tools_active(), |element| {
                         element.border_t_1().border_color(rgb(SELECT))
                     })
                     .hover(|element| element.bg(rgb(SELECT)))
@@ -4365,7 +4383,7 @@ impl Render for Workspace {
                 }),
             )
             .when(
-                self.navigation_server().is_some() || self.html_active(),
+                self.navigation_server().is_some() || self.local_tools_active(),
                 |root| {
                     root.capture_action(cx.listener(
                         |w, _: &editor::actions::Format, window, cx| {
@@ -5284,14 +5302,18 @@ impl Workspace {
                             }),
                     );
                 }
-                if id == "html" {
+                if id == "html" || id == "toml" {
                     list = list.child(
                         div()
                             .px_3()
                             .py_2()
                             .text_color(rgb(GREEN))
                             .text_size(px(12.))
-                            .child("HTML actif · WebAssembly · Service local"),
+                            .child(if id == "toml" {
+                                "TOML actif · WebAssembly · Taplo local"
+                            } else {
+                                "HTML actif · WebAssembly · Service local"
+                            }),
                     );
                 }
                 if !extension.snippets.is_empty() {
@@ -5429,7 +5451,7 @@ impl Workspace {
         let count = items.len();
         for (index, item) in items.into_iter().take(market.shown).enumerate() {
             let compatible = market::supported(item);
-            let detail = if compatible && item.id.as_ref() == "html" {
+            let detail = if compatible && matches!(item.id.as_ref(), "html" | "toml") {
                 "Langage · WebAssembly".to_owned()
             } else if compatible && market::has_snippets(item) {
                 format!(
@@ -5469,6 +5491,10 @@ impl Workspace {
                 } else {
                     title
                 };
+            #[cfg(target_env = "sim")]
+            let title = if item.id.as_ref() == "toml" && compatible && !market.pending {
+                smoke::market_update_smoke::locate(title,"toml-install")
+            } else { title };
             list = list.child(catalogue_row(title, detail));
         }
         if count > market.shown {

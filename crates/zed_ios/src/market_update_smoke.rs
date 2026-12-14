@@ -14,7 +14,7 @@ pub(in crate::ios) fn locate(row: gpui::Div, key: &'static str) -> gpui::Div {
         if TARGET.get() == key {
             let item = if key == "menu" {
                 b.get(2)
-            } else if matches!(key, "previous" | "filter") {
+            } else if matches!(key, "previous" | "filter" | "toml-install") {
                 b.last()
             } else {
                 b.first()
@@ -23,17 +23,17 @@ pub(in crate::ios) fn locate(row: gpui::Div, key: &'static str) -> gpui::Div {
         }
     })
 }
-async fn pause(cx: &mut Cx, ms: u64) {
+pub(super) async fn pause(cx: &mut Cx, ms: u64) {
     cx.background_executor()
         .timer(std::time::Duration::from_millis(ms))
         .await;
 }
-async fn shot(cx: &mut Cx, name: &str) {
+pub(super) async fn shot(cx: &mut Cx, name: &str) {
     pause(cx, 370).await;
     eprintln!("ZED_EXTENSION_SHOT {name}");
     pause(cx, 1800).await;
 }
-async fn tap(view: &View, key: &'static str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn tap(view: &View, key: &'static str, cx: &mut Cx) -> Result<()> {
     TARGET.set(key);
     POINT.set(None);
     view.update(cx, |_, cx| cx.notify())?;

@@ -91,7 +91,7 @@ impl Workspace {
         let t = &tab.thread;
         ensure!(
             self.form.is_none()
-                && !self.html_format_pending()
+                && !self.local_format_pending()
                 && t.record.id == id
                 && t.deferred()
                 && !t.record.archived

@@ -351,7 +351,7 @@ impl Search {
     pub async fn render(
         &self,
         mut report: Report,
-        html: Option<Arc<language::Language>>,
+        languages: crate::languages::Extensions,
         cancelled: Arc<AtomicBool>,
         cx: &mut gpui::AsyncApp,
     ) -> Result<(String, Vec<Link>)> {
@@ -383,14 +383,10 @@ impl Search {
                 page.more = true;
                 break;
             }
-            let html = html.clone();
+            let languages = languages.clone();
             let (path, rope, lang) = executor
                 .spawn(async move {
-                    let lang = if crate::languages::is_html(&path) {
-                        html
-                    } else {
-                        crate::languages::prepare(&path).ok().flatten()
-                    };
+                    let lang = languages.prepare(&path).ok().flatten();
                     (path, language::Rope::from(text.as_str()), lang)
                 })
                 .await;

@@ -252,8 +252,8 @@ impl Workspace {
             return;
         }
         if matches!(method, Method::Formatting | Method::RangeFormatting) {
-            if method == Method::Formatting && self.html_active() {
-                self.html_command("format", window, cx);
+            if method == Method::Formatting && self.local_tools_active() {
+                self.local_language_command("format", window, cx);
             } else {
                 self.format_documents(method, formatting::After::Manual, window, cx);
             }

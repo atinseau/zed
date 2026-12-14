@@ -278,8 +278,14 @@ impl Workspace {
         if self.busy || self.form.is_some() {
             return;
         }
-        if !words && self.html_active() {
-            self.html_command("complete", window, cx);
+        if !words
+            && self.local_tools_active()
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| languages::is_html(&tab.path))
+        {
+            self.local_language_command("complete", window, cx);
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else {

@@ -455,9 +455,9 @@ fn line_endings(
             ensure!(document.base == "x" && document.contents(false, cx)? == raw);
             let mut boundary = "a".repeat(storage::MAX as usize - 2);
             boundary.push('\n');
-            ensure!(document.fits_formatted_html(&boundary));
+            ensure!(document.fits_formatted_text(&boundary));
             boundary.push('a');
-            ensure!(document.fits_formatted_html(&boundary) == !raw.contains("\r\n"));
+            ensure!(document.fits_formatted_text(&boundary) == !raw.contains("\r\n"));
         }
     }
     Ok(())
@@ -1846,6 +1846,7 @@ async fn save_and_close_on_disk(
             ensure!(
                 workspace.syntax_languages().count()
                     == 2 + usize::from(workspace.market.html.is_some())
+                        + usize::from(workspace.market.toml.is_some())
             );
             ensure!(workspace.settings.open_tabs == paths && workspace.session_paths() == paths);
             let syntax = cx.theme().syntax();

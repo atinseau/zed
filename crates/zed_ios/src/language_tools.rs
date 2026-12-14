@@ -14,31 +14,50 @@ pub(super) struct Support {
 }
 
 pub(super) fn matches(path: &str) -> bool {
-    languages::is_html(path)
+    languages::is_html(path) || languages::is_toml(path)
 }
 
-pub(super) fn load(files: &BTreeMap<String, Vec<u8>>) -> Result<Support> {
-    let formatter = html_wasm::start(files.get("extension.wasm").context("Module HTML absent")?)?;
+pub(super) fn load(id: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Support> {
+    let component = files
+        .get("extension.wasm")
+        .context("Module WebAssembly absent")?;
+    let (formatter, grammar) = match id {
+        "html" => (
+            extension_wasm::start(component)?,
+            tree_sitter_html::LANGUAGE,
+        ),
+        "toml" => {
+            extension_wasm::start_toml(component)?;
+            (true, tree_sitter_toml_ng::LANGUAGE)
+        }
+        _ => anyhow::bail!("Langage non reconnu"),
+    };
     let source = |name: &str| -> Result<String> {
         let data = files
-            .get(&format!("languages/html/{name}"))
-            .context("Configuration HTML absente")?;
+            .get(&format!("languages/{id}/{name}"))
+            .context("Configuration de langage absente")?;
         Ok(std::str::from_utf8(data)?.to_owned())
     };
     let config = toml::from_str(&source("config.toml")?)?;
     // The iOS editor uses the statically linked Tree-sitter parser. It reads
     // queries from the same package as the interpreted extension.
-    let language = Language::new(config, Some(tree_sitter_html::LANGUAGE.into())).with_queries(
-        LanguageQueries {
-            highlights: Some(source("highlights.scm")?.into()),
-            brackets: Some(source("brackets.scm")?.into()),
-            indents: Some(source("indents.scm")?.into()),
-            outline: Some(source("outline.scm")?.into()),
-            overrides: Some(source("overrides.scm")?.into()),
-            injections: Some(source("injections.scm")?.into()),
-            ..Default::default()
-        },
-    )?;
+    let language = Language::new(config, Some(grammar.into())).with_queries(LanguageQueries {
+        highlights: Some(source("highlights.scm")?.into()),
+        brackets: Some(source("brackets.scm")?.into()),
+        indents: Some(source("indents.scm")?.into()),
+        outline: Some(source("outline.scm")?.into()),
+        overrides: Some(source("overrides.scm")?.into()),
+        injections: Some(source("injections.scm")?.into()),
+        text_objects: (id == "toml")
+            .then(|| source("textobjects.scm"))
+            .transpose()?
+            .map(Into::into),
+        redactions: (id == "toml")
+            .then(|| source("redactions.scm"))
+            .transpose()?
+            .map(Into::into),
+        ..Default::default()
+    })?;
     Ok(Support {
         language: Arc::new(language),
         formatter,
@@ -93,7 +112,7 @@ pub(super) fn request(operation: &str, text: &str, cursor: usize) -> Result<Resp
 }
 
 impl Document {
-    pub(super) fn fits_formatted_html(&self, text: &str) -> bool {
+    pub(super) fn fits_formatted_text(&self, text: &str) -> bool {
         let extra = if matches!(self.line_endings, LineEndings::CrLf) {
             text.matches('\n').count()
         } else {
@@ -140,7 +159,7 @@ impl Origin {
         };
         let editor = tab.editor.read(cx);
         let snapshot = editor.buffer().read(cx).read(cx);
-        self.generation == workspace.html_generation
+        self.generation == workspace.language_generation
             && self.editor == tab.editor.entity_id()
             && self.revision == snapshot.edit_count()
             && self
@@ -149,7 +168,7 @@ impl Origin {
     }
 }
 
-fn edit_html(
+fn edit_language_text(
     editor: &mut Editor,
     range: std::ops::Range<usize>,
     replacement: &str,
@@ -167,7 +186,7 @@ fn edit_html(
         let utf16 = editor::MultiBufferOffsetUtf16::default() + index;
         ensure!(
             snapshot.clip_offset_utf16(utf16, editor::Bias::Left) == utf16,
-            "Position HTML invalide"
+            "Position invalide"
         );
         Ok(snapshot.offset_utf16_to_offset(utf16))
     };
@@ -189,6 +208,7 @@ fn edit_html(
 }
 
 struct Request {
+    toml: bool,
     operation: &'static str,
     origin: Origin,
     snapshot: editor::MultiBufferSnapshot,
@@ -204,22 +224,27 @@ pub(super) struct Service {
 }
 
 impl Workspace {
-    pub(super) fn invalidate_html(&mut self) {
-        self.html_items.clear();
-        self.html_generation += 1;
+    pub(super) fn invalidate_language_items(&mut self) {
+        self.language_items.clear();
+        self.language_generation += 1;
     }
 
-    pub(super) fn sync_html(&mut self, cx: &mut Context<Self>) {
-        self.invalidate_html();
-        let language = self
-            .market
-            .html
-            .as_ref()
-            .map(|support| support.language.clone());
-        if let Err(error) = self.snippets.load(&snippets::scope(language.as_deref())) {
-            self.message(format!("Extraits · {error:#}"), true, cx);
+    pub(super) fn sync_extension_languages(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_language_items();
+        for path in ["file.html", "file.toml"] {
+            if let Some(support) = self.market.support(path)
+                && let Err(error) = self
+                    .snippets
+                    .load(&snippets::scope(Some(&support.language)))
+            {
+                self.message(format!("Extraits · {error:#}"), true, cx);
+            }
         }
         for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
+            let language = self.market.support(&tab.path).map(|s| s.language.clone());
+            if language.as_ref().map(|l| l.id()) == tab.language.as_ref().map(|l| l.id()) {
+                continue;
+            }
             tab.buffer.update(cx, |buffer, cx| {
                 buffer.set_language_async(language.clone(), cx)
             });
@@ -227,28 +252,38 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn manual_html_command(&self) -> Option<&'static str> {
+    fn manual_language_command(&self) -> Option<&'static str> {
         self.market
             .service
             .manual
             .and_then(|(generation, command)| {
-                (generation == self.html_generation).then_some(command)
+                (generation == self.language_generation).then_some(command)
             })
     }
 
-    pub(super) fn html_format_pending(&self) -> bool {
-        self.manual_html_command() == Some("format")
+    pub(super) fn local_format_pending(&self) -> bool {
+        self.manual_language_command() == Some("format")
     }
 
-    pub(super) fn html_progress(&self) -> Option<&'static str> {
-        match self.manual_html_command()? {
+    pub(super) fn language_progress(&self) -> Option<&'static str> {
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| languages::is_toml(&tab.path))
+        {
+            return Some(match self.manual_language_command()? {
+                "format" => "Formatage TOML en cours… Enregistrez ensuite.",
+                _ => "Vérification TOML en cours…",
+            });
+        }
+        match self.manual_language_command()? {
             "format" => Some("Formatage HTML en cours… Enregistrez ensuite."),
             "check" => Some("Vérification HTML en cours…"),
             _ => Some("Recherche de suggestions HTML…"),
         }
     }
 
-    pub(super) fn html_command(
+    pub(super) fn local_language_command(
         &mut self,
         operation: &'static str,
         window: &mut Window,
@@ -257,14 +292,25 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if !matches(&tab.path) || self.market.html.is_none() {
+        let toml = languages::is_toml(&tab.path);
+        if self.market.support(&tab.path).is_none()
+            || toml && !matches!(operation, "check" | "format")
+        {
             return;
         }
         let editor = tab.editor.clone();
         let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
         if snapshot.len().0 > 512 * 1024 {
             if operation != "auto" {
-                self.message("Outils HTML limités à 512 Kio", true, cx);
+                self.message(
+                    if toml {
+                        "Outils TOML limités à 512 Kio"
+                    } else {
+                        "Outils HTML limités à 512 Kio"
+                    },
+                    true,
+                    cx,
+                );
                 cx.notify();
             }
             return;
@@ -286,29 +332,30 @@ impl Workspace {
                 return;
             }
         }
-        self.html_generation += 1;
+        self.language_generation += 1;
         let origin = Origin {
             editor: editor.entity_id(),
-            generation: self.html_generation,
+            generation: self.language_generation,
             revision: snapshot.edit_count(),
             selection,
         };
         self.market.service.selection = selection.map(|_| {
             cx.subscribe(&editor, move |workspace, _, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::SelectionsChanged { .. })
-                    && workspace.html_generation == origin.generation
+                    && workspace.language_generation == origin.generation
                     && !origin.current(workspace, cx)
                 {
-                    workspace.invalidate_html();
+                    workspace.invalidate_language_items();
                     cx.notify();
                 }
             })
         });
-        self.html_items.clear();
+        self.language_items.clear();
         self.market.service.manual =
             (operation != "auto").then_some((origin.generation, operation));
         cx.notify();
         self.market.service.queued = Some(Request {
+            toml,
             operation,
             origin,
             snapshot,
@@ -321,22 +368,23 @@ impl Workspace {
                     .await;
                 if let Err(error) = view.update_in(cx, |workspace, window, cx| {
                     workspace.market.service.debounce = None;
-                    workspace.run_html(window, cx);
+                    workspace.run_language_request(window, cx);
                 }) {
-                    eprintln!("HTML: {error}");
+                    eprintln!("Outils de langage · {error}");
                 }
             }));
         } else {
-            self.run_html(window, cx);
+            self.run_language_request(window, cx);
         }
     }
 
-    fn run_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_language_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let service = &mut self.market.service;
         if service.running || service.debounce.is_some() {
             return;
         }
         let Some(Request {
+            toml,
             operation,
             origin,
             snapshot,
@@ -351,23 +399,44 @@ impl Workspace {
         let job = cx.background_spawn(async move {
             let text = snapshot.text();
             let cursor = origin.selection.map_or(0, |selection| selection.head);
-            let reply = request(operation, &text, cursor);
+            let reply = if toml {
+                crate::toml_tools::request(&text, operation == "format").map(|out| Response {
+                    formatted: out.formatted,
+                    items: out
+                        .problems
+                        .into_iter()
+                        .map(|p| Item {
+                            origin: None,
+                            label: p.label,
+                            #[cfg(target_env = "sim")]
+                            code: None,
+                            start: p.start,
+                            end: p.end,
+                            insert: None,
+                            caret: None,
+                        })
+                        .collect(),
+                    error: None,
+                })
+            } else {
+                request(operation, &text, cursor)
+            };
             (text, reply)
         });
         cx.spawn_in(window, async move |view, cx| {
             let (source, result) = job.await;
             if let Err(error) = view.update_in(cx, |workspace, window, cx| {
                 workspace.market.service.running = false;
-                workspace.publish_html(operation, origin, source, result, window, cx);
-                workspace.run_html(window, cx);
+                workspace.publish_language_result(operation, origin, source, result, window, cx);
+                workspace.run_language_request(window, cx);
             }) {
-                eprintln!("HTML: {error}");
+                eprintln!("Outils de langage · {error}");
             }
         })
         .detach();
     }
 
-    fn publish_html(
+    fn publish_language_result(
         &mut self,
         operation: &str,
         origin: Origin,
@@ -384,20 +453,29 @@ impl Workspace {
         };
         let editor = tab.editor.clone();
         self.market.service.manual = None;
+        let toml = languages::is_toml(&tab.path);
         match result {
             Ok(mut reply) => {
                 if let Some(formatted) = reply.formatted {
-                    if !tab.fits_formatted_html(&formatted) {
+                    if !tab.fits_formatted_text(&formatted) {
                         self.message(
-                            "Résultat HTML impossible à enregistrer (2 Mio maximum)",
+                            "Résultat impossible à enregistrer (2 Mio maximum)",
                             true,
                             cx,
                         );
                     } else if formatted == source {
-                        self.message("Document HTML déjà formaté", false, cx);
+                        self.message(
+                            if toml {
+                                "Document TOML déjà formaté"
+                            } else {
+                                "Document HTML déjà formaté"
+                            },
+                            false,
+                            cx,
+                        );
                     } else {
                         if let Err(error) = editor.update(cx, |editor, cx| {
-                            edit_html(
+                            edit_language_text(
                                 editor,
                                 0..source.encode_utf16().count(),
                                 &formatted,
@@ -412,7 +490,11 @@ impl Workspace {
                 } else if reply.items.is_empty() && operation != "auto" {
                     self.message(
                         if operation == "check" {
-                            "Aucun problème HTML détecté"
+                            if toml {
+                                "Aucun problème TOML détecté"
+                            } else {
+                                "Aucun problème HTML détecté"
+                            }
                         } else {
                             "Aucune suggestion"
                         },
@@ -423,7 +505,7 @@ impl Workspace {
                     for item in &mut reply.items {
                         item.origin = Some(origin);
                     }
-                    self.html_items = reply.items;
+                    self.language_items = reply.items;
                 }
             }
             Err(error) => {
@@ -434,11 +516,11 @@ impl Workspace {
         }
         cx.notify();
     }
-    pub(super) fn apply_html(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_language_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if !item.origin.is_some_and(|origin| origin.current(self, cx)) || self.html_items.is_empty()
+        if !item.origin.is_some_and(|origin| origin.current(self, cx)) || self.language_items.is_empty()
         {
             return;
         }
@@ -446,7 +528,7 @@ impl Workspace {
         let result = tab.editor.update(cx, |editor, cx| {
             if let Some(text) = &item.insert {
                 let caret = item.caret.unwrap_or_else(|| text.encode_utf16().count());
-                edit_html(editor, item.start..item.end, text, Some(caret), window, cx)
+                edit_language_text(editor, item.start..item.end, text, Some(caret), window, cx)
             } else {
                 editor.set_selected_text_range(item.start..item.end, window, cx);
                 let range = editor.selections.newest_anchor().range();
@@ -458,7 +540,7 @@ impl Workspace {
         if let Err(error) = result {
             self.message(error.to_string(), true, cx);
         }
-        self.invalidate_html();
+        self.invalidate_language_items();
         cx.notify();
     }
 }
@@ -481,15 +563,15 @@ pub(super) fn check_selection(
     let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
     let origin = Origin {
         editor: editor.entity_id(),
-        generation: workspace.html_generation,
+        generation: workspace.language_generation,
         revision: snapshot.edit_count(),
         selection: Some(Selection::read(editor.read(cx), &snapshot)),
     };
     workspace.market.service.running = true;
     for _ in 0..50 {
-        workspace.html_command("complete", window, cx);
+        workspace.local_language_command("complete", window, cx);
     }
-    workspace.html_command("check", window, cx);
+    workspace.local_language_command("check", window, cx);
     let queued = workspace
         .market
         .service
@@ -500,7 +582,7 @@ pub(super) fn check_selection(
     ensure!(!origin.current(workspace, cx));
     workspace.market.service.running = false;
     let origin = Origin {
-        generation: workspace.html_generation,
+        generation: workspace.language_generation,
         ..origin
     };
     let mut item = request("complete", "<section>", 9)?
@@ -509,15 +591,15 @@ pub(super) fn check_selection(
         .next()
         .context("closing tag")?;
     item.origin = Some(origin);
-    workspace.html_items = vec![item.clone()];
+    workspace.language_items = vec![item.clone()];
     ensure!(origin.current(workspace, cx));
     for range in [2..2, 1..8] {
         editor.update(cx, |editor, cx| {
             editor.set_selected_text_range(range, window, cx)
         });
         ensure!(!origin.current(workspace, cx));
-        workspace.html_items.clear();
-        workspace.publish_html(
+        workspace.language_items.clear();
+        workspace.publish_language_result(
             "complete",
             origin,
             "<section>".into(),
@@ -525,8 +607,8 @@ pub(super) fn check_selection(
             window,
             cx,
         );
-        ensure!(workspace.html_items.is_empty());
-        workspace.html_items.push(item.clone());
+        ensure!(workspace.language_items.is_empty());
+        workspace.language_items.push(item.clone());
         ensure!(
             Origin {
                 selection: None,
@@ -534,7 +616,7 @@ pub(super) fn check_selection(
             }
             .current(workspace, cx)
         );
-        workspace.apply_html(&item, window, cx);
+        workspace.apply_language_item(&item, window, cx);
         ensure!(editor.read(cx).text(cx) == "<section>");
     }
     Ok(())
@@ -549,7 +631,7 @@ pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
     let editor = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
     editor.update(cx, |editor, cx| {
         let range = 0..source.encode_utf16().count();
-        edit_html(editor, range.clone(), &formatted, None, window, cx)?;
+        edit_language_text(editor, range.clone(), &formatted, None, window, cx)?;
         ensure!(editor.text(cx) == formatted);
         editor.undo(&Undo, window, cx);
         ensure!(editor.text(cx) == source);
@@ -557,7 +639,7 @@ pub(super) fn check_edits(window: &mut Window, cx: &mut App) -> Result<()> {
         ensure!(editor.text(cx) == formatted);
         editor.replace_and_mark_text_in_range(Some(1..2), "あ", Some(1..1), window, cx);
         let marked = editor.text(cx);
-        ensure!(edit_html(editor, range, &formatted, None, window, cx).is_err());
+        ensure!(edit_language_text(editor, range, &formatted, None, window, cx).is_err());
         ensure!(editor.text(cx) == marked);
         Ok(())
     })
@@ -575,20 +657,20 @@ impl Workspace {
         let revision = tab.editor.read(cx).buffer().read(cx).read(cx).edit_count();
         let origin = Origin {
             editor: tab.editor.entity_id(),
-            generation: self.html_generation,
+            generation: self.language_generation,
             revision,
             selection: None,
         };
         let response = request("check", &source, 0)?;
-        self.publish_html("check", origin, source, Ok(response), window, cx);
+        self.publish_language_result("check", origin, source, Ok(response), window, cx);
         let item = self
-            .html_items
+            .language_items
             .first()
             .context("missing diagnostic")?
             .clone();
         ensure!(item.start == 2);
-        self.apply_html(&item, window, cx);
-        ensure!(self.html_items.is_empty());
+        self.apply_language_item(&item, window, cx);
+        ensure!(self.language_items.is_empty());
         Ok(())
     }
 
@@ -626,11 +708,11 @@ impl Workspace {
                     ensure!(workspace.tabs.len() == 10);
                     ensure!(workspace.tabs.iter().all(|tab| tab.language.is_none()));
                     workspace.check_market_failures(cx)?;
-                    let generation = workspace.html_generation;
+                    let generation = workspace.language_generation;
                     workspace.activate_package(package, cx);
                     ensure!(workspace.syntax_languages().count() == 1);
                     ensure!(
-                        workspace.html_generation != generation && workspace.html_items.is_empty()
+                        workspace.language_generation != generation && workspace.language_items.is_empty()
                     );
                     for tab in &workspace.tabs {
                         let buffer = tab.buffer.read(cx);
@@ -652,12 +734,12 @@ impl Workspace {
                     });
                     workspace.fixture_command("complete", window, cx)?;
                     let item = workspace
-                        .html_items
+                        .language_items
                         .iter()
                         .find(|item| item.label == "div")
                         .context("missing div")?
                         .clone();
-                    workspace.apply_html(&item, window, cx);
+                    workspace.apply_language_item(&item, window, cx);
                     ensure!(editor.read(cx).text(cx) == "🦀<div");
                     editor.update(cx, |editor, cx| {
                         ensure!(
@@ -746,7 +828,7 @@ impl Workspace {
         self.fixture_command("complete", window, cx)?;
         self.close(self.tabs.len() - 1, window, cx);
         let item = self
-            .html_items
+            .language_items
             .iter()
             .find(|item| item.label == "src")
             .context("missing src")?
@@ -756,13 +838,13 @@ impl Workspace {
             editor.update(cx, |editor, cx| {
                 editor.set_selected_text_range(range, window, cx)
             });
-            self.apply_html(&item, window, cx);
+            self.apply_language_item(&item, window, cx);
             ensure!(editor.read(cx).text(cx) == "<div>\n  <img sr>\n  <di");
         }
         editor.update(cx, |editor, cx| {
             editor.set_selected_text_range(15..15, window, cx)
         });
-        self.apply_html(&item, window, cx);
+        self.apply_language_item(&item, window, cx);
         ensure!(editor.read(cx).text(cx) == "<div>\n  <img src=\"\">\n  <di");
         ensure!(
             editor
@@ -781,7 +863,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.market.service.running = true;
-        self.html_command(operation, window, cx);
+        self.local_language_command(operation, window, cx);
         self.activate(self.active, window, cx);
         if let Some(index) = self
             .tabs
@@ -790,8 +872,8 @@ impl Workspace {
         {
             self.close(index, window, cx);
         }
-        ensure!(self.html_progress().is_some());
-        ensure!(self.html_format_pending() == (operation == "format"));
+        ensure!(self.language_progress().is_some());
+        ensure!(self.local_format_pending() == (operation == "format"));
         if operation == "format" {
             self.save(window, cx);
             ensure!(!self.busy && self.error && self.notice.contains("Formatage"));
@@ -811,8 +893,8 @@ impl Workspace {
         let text = job.snapshot.text();
         let cursor = job.origin.selection.map_or(0, |selection| selection.head);
         let response = request(job.operation, &text, cursor)?;
-        self.publish_html(job.operation, job.origin, text, Ok(response), window, cx);
-        ensure!(self.html_progress().is_none());
+        self.publish_language_result(job.operation, job.origin, text, Ok(response), window, cx);
+        ensure!(self.language_progress().is_none());
         Ok(())
     }
 }

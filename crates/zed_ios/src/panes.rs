@@ -192,7 +192,7 @@ impl Workspace {
         };
         if let Some(mirror) = split.mirror.clone() {
             self.record_location(cx);
-            self.invalidate_html();
+            self.invalidate_language_items();
             exchange(&self.tabs[index].editor, &mirror, window, cx);
             let split = self.split.as_mut().unwrap();
             split.second = !split.second;

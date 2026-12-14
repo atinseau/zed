@@ -79,10 +79,10 @@ mod entry_rename;
 mod ex;
 #[path = "finder.rs"]
 mod finder;
-#[path = "html.rs"]
-mod html;
-#[path = "html_wasm.rs"]
-mod html_wasm;
+#[path = "language_tools.rs"]
+mod language_tools;
+#[path = "extension_wasm.rs"]
+mod extension_wasm;
 #[path = "market.rs"]
 mod market;
 #[path = "modal_find.rs"]
@@ -427,8 +427,8 @@ struct Workspace {
     jobs: tasks::Jobs,
     git_report: Option<source_control::Report>,
     git_error: String,
-    html_items: Vec<html::Item>,
-    html_generation: u64,
+    language_items: Vec<language_tools::Item>,
+    language_generation: u64,
     menu_open: bool,
     file_menu_open: bool,
     submenu: view::panes::Menu,
@@ -522,8 +522,8 @@ impl Workspace {
             profiles: Profiles::default(),
             recents: Default::default(),
             market: market::Market::default(),
-            html_items: vec![],
-            html_generation: 0,
+            language_items: vec![],
+            language_generation: 0,
             menu_open: false,
             file_menu_open: false,
             submenu: Default::default(),
@@ -1216,7 +1216,7 @@ impl Workspace {
                     "Fichier déjà ouvert"
                 );
                 ensure!(
-                    !matches!(form, Form::Copy) || !self.html_format_pending(),
+                    !matches!(form, Form::Copy) || !self.local_format_pending(),
                     "Formatage en cours. Réessayez ensuite."
                 );
                 if let Form::Draft(owner, after) = form {
@@ -1577,7 +1577,7 @@ impl Workspace {
                                 this.message(error.to_string(), true, cx);
                                 return;
                             }
-                            this.invalidate_html();
+                            this.invalidate_language_items();
                             this.split = None;
                             this.closed.clear();
                             this.alternate = None;
@@ -1847,7 +1847,7 @@ impl Workspace {
                     .editor
                     .update(cx, |e, cx| e.refresh_paired_hints(false, window, cx));
             }
-            self.invalidate_html();
+            self.invalidate_language_items();
         }
         self.menu_open = false;
         self.file_menu_open = false;
@@ -1895,7 +1895,7 @@ impl Workspace {
             return;
         }
         if index == self.active {
-            self.invalidate_html();
+            self.invalidate_language_items();
         }
         let other = self.split.as_ref().and_then(|s| s.other_index(self));
         if index == self.active || other == Some(index) {
@@ -1993,10 +1993,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Document {
-        let language = if html::matches(&path) {
+        let language = if language_tools::matches(&path) {
             self.market
-                .html
-                .as_ref()
+                .support(&path)
                 .map(|support| support.language.clone())
         } else {
             // Staged tabs share one theme update just before they become visible.
@@ -2126,7 +2125,7 @@ impl Workspace {
                     .tabs
                     .get(this.active)
                     .filter(|tab| tab.editor == *editor);
-                let is_html = active.is_some_and(|tab| html::matches(&tab.path));
+                let uses_extension = active.is_some_and(|tab| language_tools::matches(&tab.path));
                 if let Some(server) = family {
                     diagnostics::invalidate(this, server, cx);
                     for (i, doc) in this.tabs.iter().enumerate() {
@@ -2146,10 +2145,10 @@ impl Workspace {
                 if active.is_some() {
                     this.refresh_find(window, cx);
                 }
-                if is_html {
-                    this.invalidate_html();
+                if uses_extension {
+                    this.invalidate_language_items();
                     if auto {
-                        this.html_command("auto", window, cx);
+                        this.local_language_command("auto", window, cx);
                     }
                 }
                 cx.notify();
@@ -2262,7 +2261,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.html_format_pending() {
+        if self.local_format_pending() {
             self.message("Formatage en cours. Réessayez ensuite.", true, cx);
             return;
         }
@@ -2608,7 +2607,7 @@ impl Workspace {
                 self.message("Reprise annulée · Le projet ouvert a changé", true, cx);
                 return;
             }
-            self.invalidate_html();
+            self.invalidate_language_items();
             self.snippets.reset_project();
             self.git_report = None;
             self.git_error.clear();
@@ -2643,14 +2642,14 @@ impl Workspace {
         self.directory = session.directory;
         self.entries = session.entries;
         self.skipped = session.skipped;
-        // Theme and HTML restoration can finish while these tabs are still private.
+        // Theme and language restoration can finish while these tabs are still private.
         self.split = None;
         self.closed.clear();
         self.preview.view = None;
         self.preview.embedded = None;
         self.alternate = None;
         self.tabs = tabs;
-        self.sync_html(cx);
+        self.sync_extension_languages(cx);
         for language in self.syntax_languages() {
             language.set_theme(cx.theme().syntax());
         }

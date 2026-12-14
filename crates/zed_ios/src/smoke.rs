@@ -507,7 +507,7 @@ pub(super) fn check(
     });
     eprintln!("ZED_IOS_EDIT_UNDO_OK");
     market::check_fixtures(cx)?;
-    html::check_edits(window, cx)?;
+    language_tools::check_edits(window, cx)?;
     agent::check(workspace, window, cx)?;
     let name = format!("Local-{}", uuid::Uuid::new_v4());
     let failure = with_local_project(&name, || anyhow::bail!("forced fixture failure"));
@@ -607,6 +607,8 @@ pub(super) fn check(
 
 #[path="market_update_smoke.rs"]
 pub(super) mod market_update_smoke;
+#[path="toml_smoke.rs"]
+mod toml_smoke;
 
 pub(super) fn market_test(window: &mut Window, cx: &mut Context<Workspace>) {
     let Ok(stage) = std::env::var("ZED_IOS_MARKET_CHECK") else {
@@ -692,6 +694,9 @@ async fn run_market_test(
 ) -> Result<()> {
     use theme::ActiveTheme;
     wait_for_market(view, cx).await?;
+    if let Some(phase)=stage.strip_prefix("toml-"){
+        return toml_smoke::run(phase,view,cx).await;
+    }
     if let Some(phase)=stage.strip_prefix("upgrade-"){
         return market_update_smoke::run(phase,view,cx).await;
     }
@@ -863,25 +868,25 @@ fn check_html(this: &Workspace) -> Result<()> {
     ensure!(support.formatter);
     eprintln!("HTML_WASM_OK init-extension · language-server-command · provideFormatter");
     let text = "<!-- 🦀 -->\n<di";
-    let items = html::request("complete", text, text.encode_utf16().count())?.items;
+    let items = language_tools::request("complete", text, text.encode_utf16().count())?.items;
     ensure!(
         items
             .iter()
             .any(|item| item.label == "div" && item.start == text.encode_utf16().count() - 2)
     );
-    let attributes = html::request("complete", "<img sr", 7)?.items;
+    let attributes = language_tools::request("complete", "<img sr", 7)?.items;
     ensure!(attributes.iter().any(|item| item.label == "src"));
     ensure!(
-        html::request("complete", "<section>", 9)?
+        language_tools::request("complete", "<section>", 9)?
             .items
             .iter()
             .any(|item| item.label == "</section>")
     );
-    let formatted = html::request("format", "<html><body><p>Hi</p></body></html>", 0)?
+    let formatted = language_tools::request("format", "<html><body><p>Hi</p></body></html>", 0)?
         .formatted
         .context("format")?;
     ensure!(formatted.contains('\n') && formatted.contains("<p>Hi</p>"));
-    let issues = html::request("check", r#"<div id="a" id="b"><p>Hi</p>"#, 0)?.items;
+    let issues = language_tools::request("check", r#"<div id="a" id="b"><p>Hi</p>"#, 0)?.items;
     ensure!(
         issues
             .iter()
@@ -889,7 +894,7 @@ fn check_html(this: &Workspace) -> Result<()> {
     );
     ensure!(issues.iter().any(|item| item.label.contains("non fermée")));
     ensure!(
-        html::request("check", "<section><p>Hi</p></section>", 0)?
+        language_tools::request("check", "<section><p>Hi</p></section>", 0)?
             .items
             .is_empty()
     );

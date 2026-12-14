@@ -146,8 +146,12 @@ impl Workspace {
                 return;
             }
             let settings = matches!(project, Project::Server(_)).then(|| self.settings.snapshot());
-            let html = self.market.html.as_ref().map(|s| s.language.clone());
-            let mut plan = Plan::symbols(html.is_some(), cancelled.clone());
+            let languages = self.market.languages();
+            let mut plan = Plan::symbols(
+                languages.html.is_some(),
+                languages.toml.is_some(),
+                cancelled.clone(),
+            );
             plan.buffers = self
                 .tabs
                 .iter()
@@ -181,14 +185,10 @@ impl Workspace {
                         builder.partial = true;
                         break;
                     }
-                    let lang = html.clone();
+                    let languages = languages.clone();
                     let prepared = executor
                         .spawn(async move {
-                            let lang = if languages::is_html(&path) {
-                                lang
-                            } else {
-                                languages::prepare(&path)?
-                            };
+                            let lang = languages.prepare(&path)?;
                             anyhow::Ok((path, language::Rope::from(text.as_str()), lang))
                         })
                         .await;

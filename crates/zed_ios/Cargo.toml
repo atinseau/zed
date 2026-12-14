@@ -22,6 +22,8 @@ tempfile.workspace = true
 unicode-normalization = "0.1"
 regex = {workspace=true, features=["unicode"]}
 ignore.workspace=true
+logos = "=0.12.1"
+taplo = { version = "=0.14.0", default-features = false }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 schemars.workspace = true
@@ -72,6 +74,7 @@ base64.workspace = true
 zeroize.workspace = true
 tree-sitter-c.workspace = true
 tree-sitter-html.workspace = true
+tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-json.workspace = true
 tree-sitter-css.workspace = true
 tree-sitter-python.workspace = true

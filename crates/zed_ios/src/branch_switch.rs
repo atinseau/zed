@@ -180,7 +180,7 @@ impl Workspace {
                     .map(|p| p.notice.clone())
                     .unwrap_or_else(|| format!("Branche active · {}", report.branch));
                 let mut issue = false;
-                w.invalidate_html();
+                w.invalidate_language_items();
                 w.invalidate_blame(cx);
                 w.project_find = Default::default();
                 w.rename_history.clear();

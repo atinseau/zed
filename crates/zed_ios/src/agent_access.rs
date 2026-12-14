@@ -193,7 +193,7 @@ impl Workspace {
         } else {
             Default::default()
         };
-        let html = self.market.html.as_ref().map(|s| s.language.clone());
+        let languages = self.market.languages();
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -241,7 +241,7 @@ impl Workspace {
                         Search::Grep(_) => "Code et onglets ouverts",
                     };
                     search
-                        .render(report, html, cancel, cx)
+                        .render(report, languages, cancel, cx)
                         .await
                         .map(|(s, links)| (s, source, links))
                 }

@@ -62,7 +62,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
-            !self.busy && !self.html_format_pending() && self.form.is_none(),
+            !self.busy && !self.local_format_pending() && self.form.is_none(),
             "Terminez l’opération en cours avant d’enregistrer"
         );
         let project = self.project.clone().context("Projet fermé")?;

@@ -33,8 +33,9 @@ const API: &str = "https://api.zed.dev/extensions";
 
 #[derive(Default)]
 pub(super) struct Market {
-    pub html: Option<html::Support>,
-    pub service: html::Service,
+    pub html: Option<language_tools::Support>,
+    pub toml: Option<language_tools::Support>,
+    pub service: language_tools::Service,
     pub items: Vec<ExtensionMetadata>,
     pub installed: BTreeMap<String, Installed>,
     pub query: String,
@@ -129,9 +130,25 @@ pub(super) fn has_snippets(item: &ExtensionMetadata) -> bool {
         .contains(&ExtensionProvides::Snippets)
 }
 
+// Allow code only for packages whose component ABI and grammar were tested
+// with the built-in adapter. The catalogue alone cannot enable execution.
+fn pinned_language(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "html" => Some((
+            "0.3.2",
+            "92a5f672be05f3c1e5cd9c316c1758a5bd464de0284235311057c7662c5e201f",
+        )),
+        "toml" => Some((
+            "1.1.0",
+            "bd8d0386f2619f0739c0a52dd772283986c13499a47e48927c3aedd08be96665",
+        )),
+        _ => None,
+    }
+}
+
 pub(super) fn supported(item: &ExtensionMetadata) -> bool {
-    if item.id.as_ref() == "html" {
-        return item.manifest.version.as_ref() == "0.3.2"
+    if let Some((version, _)) = pinned_language(&item.id) {
+        return item.manifest.version.as_ref() == version
             && item.manifest.wasm_api_version.as_deref() == Some("0.7.0");
     }
     valid_id(&item.id)
@@ -168,19 +185,26 @@ impl Catalog {
         }
     }
 
-    fn include_html(&mut self, response: Result<Vec<u8>>) {
-        let html = response.and_then(|bytes| {
-            serde_json::from_slice::<GetExtensionsResponse>(&bytes)?
-                .data
-                .into_iter()
-                .find(|item| item.id.as_ref() == "html")
-                .context("HTML absent du catalogue")
-        });
-        match html {
-            Ok(item) => self.items.insert(0, item),
+    fn include_languages(&mut self, response: Result<Vec<u8>>) {
+        let result = response
+            .and_then(|data| Ok(serde_json::from_slice::<GetExtensionsResponse>(&data)?.data));
+        match result {
+            Ok(items) => {
+                let mut seen: BTreeSet<_> = self.items.iter().map(|item| item.id.clone()).collect();
+                self.items.extend(items.into_iter().filter(|item| {
+                    pinned_language(&item.id).is_some() && seen.insert(item.id.clone())
+                }));
+                if ["html", "toml"]
+                    .iter()
+                    .any(|id| !self.items.iter().any(|item| item.id.as_ref() == *id))
+                {
+                    self.warning =
+                        Some("Catalogue des langages incomplet. Actualisez la liste.".into());
+                }
+            }
             Err(error) => {
                 self.warning = Some(format!(
-                    "Catalogue HTML indisponible · {error}. Actualisez la liste."
+                    "Catalogue des langages indisponible · {error}. Actualisez la liste."
                 ))
             }
         }
@@ -206,9 +230,12 @@ fn catalog(query: &str, category: Option<(&str, &str)>) -> Result<Catalog> {
         warning: None,
     };
     if query.is_empty() && category.is_none() {
-        let mut html_url = url::Url::parse(API)?;
-        html_url.query_pairs_mut().append_pair("filter", "html");
-        catalog.include_html(get(html_url));
+        let mut languages = url::Url::parse(API)?;
+        languages
+            .query_pairs_mut()
+            .append_pair("max_schema_version", &SchemaVersion::CURRENT.to_string())
+            .append_pair("provides", "language-servers");
+        catalog.include_languages(get(languages));
         let mut snippets_url = url::Url::parse(API)?;
         snippets_url
             .query_pairs_mut()
@@ -240,7 +267,7 @@ fn file(id: &str) -> Result<PathBuf> {
 }
 
 pub(super) struct Package {
-    html: Option<html::Support>,
+    language: Option<language_tools::Support>,
     bytes: Vec<u8>,
     manifest: ExtensionManifest,
     families: Vec<theme::ThemeFamily>,
@@ -258,7 +285,7 @@ fn download(item: &ExtensionMetadata) -> Result<Package> {
         "Version inattendue"
     );
     ensure!(
-        package.html.is_some() || package.manifest.provides() == item.manifest.provides,
+        package.language.is_some() || package.manifest.provides() == item.manifest.provides,
         "Le contenu ne correspond pas au catalogue"
     );
     Ok(package)
@@ -505,13 +532,13 @@ fn read_snippets(
 
 fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     ensure!(bytes.len() as u64 <= LIMIT, "Archive trop volumineuse");
-    let is_html = id == "html";
-    if is_html {
+    let pin = pinned_language(id);
+    if let Some((_, digest)) = pin {
         use sha2::{Digest, Sha256};
         ensure!(
-            format!("{:x}", Sha256::digest(&bytes))
-                == "92a5f672be05f3c1e5cd9c316c1758a5bd464de0284235311057c7662c5e201f",
-            "Archive HTML différente de la version validée"
+            format!("{:x}", Sha256::digest(&bytes)) == digest,
+            "Archive {} différente de la version validée",
+            id.to_ascii_uppercase()
         );
     }
     let mut tar = Vec::new();
@@ -519,7 +546,7 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
         .take(EXPANDED + 1)
         .read_to_end(&mut tar)?;
     ensure!(tar.len() as u64 <= EXPANDED, "Archive trop volumineuse");
-    // Registry paths stay in memory. Only the pinned HTML archive may carry WASM.
+    // Registry paths stay in memory. Only pinned language archives may carry WASM.
     let mut files = futures::executor::block_on(async {
         let mut files = BTreeMap::new();
         let mut entries = async_tar::Archive::new(futures::io::Cursor::new(tar)).entries()?;
@@ -543,9 +570,10 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
             storage::validate(&path)?;
             ensure!(
                 path == "extension.toml"
-                    || (is_html
-                        && (matches!(path.as_str(), "extension.wasm" | "grammars/html.wasm")
-                            || path.starts_with("languages/html/")))
+                    || (pin.is_some()
+                        && (path == "extension.wasm"
+                            || path == format!("grammars/{id}.wasm")
+                            || path.starts_with(&format!("languages/{id}/"))))
                     || (path.starts_with("themes/") && path.ends_with(".json"))
                     || snippet_scope(&path).is_some(),
                 "Contenu non pris en charge"
@@ -572,10 +600,13 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
         manifest.id.as_ref() == id && manifest.schema_version == SchemaVersion::CURRENT,
         "Manifeste incorrect"
     );
-    if is_html {
-        let html = html::load(&files)?;
+    if let Some((version, _)) = pin {
+        ensure!(
+            manifest.version.as_ref() == version,
+            "Version de langage incorrecte"
+        );
         return Ok(Package {
-            html: Some(html),
+            language: Some(language_tools::load(id, &files)?),
             bytes,
             manifest,
             families: vec![],
@@ -610,13 +641,30 @@ fn unpack(id: &str, bytes: Vec<u8>) -> Result<Package> {
     Ok(Package {
         snippets,
         enabled: true,
-        html: None,
+        language: None,
         bytes,
         manifest,
         families,
     })
 }
 impl Market {
+    pub(super) fn support(&self, path: &str) -> Option<&language_tools::Support> {
+        if languages::is_html(path) {
+            self.html.as_ref()
+        } else if languages::is_toml(path) {
+            self.toml.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn languages(&self) -> languages::Extensions {
+        languages::Extensions {
+            html: self.html.as_ref().map(|s| s.language.clone()),
+            toml: self.toml.as_ref().map(|s| s.language.clone()),
+        }
+    }
+
     fn submit_search(&mut self, query: String) -> Option<String> {
         self.versions = None;
         self.query = query.clone();
@@ -672,9 +720,13 @@ impl Market {
             .flat_map(|family| &family.themes)
             .map(|theme| theme.name.clone())
             .collect();
-        if let Some(html) = package.html {
-            html.language.set_theme(cx.theme().syntax());
-            self.html = Some(html);
+        if let Some(support) = package.language {
+            support.language.set_theme(cx.theme().syntax());
+            if package.manifest.id.as_ref() == "toml" {
+                self.toml = Some(support);
+            } else {
+                self.html = Some(support);
+            }
         }
         ThemeRegistry::global(cx).insert_theme_families(package.families);
         self.installed.insert(
@@ -877,7 +929,7 @@ impl Package {
             "Le thème actif disparaîtrait. Choisissez un autre thème avant de continuer."
         );
         ensure!(
-            self.html.is_some()
+            self.language.is_some()
                 || ((!names.is_empty() || !self.snippets.is_empty())
                     && names.len() <= MAX_VARIANTS),
             "Nombre de thèmes invalide"
@@ -1002,7 +1054,7 @@ impl Workspace {
     }
 
     pub(super) fn activate_package(&mut self, package: Package, cx: &mut Context<Self>) {
-        let html = package.html.is_some();
+        let language = package.language.is_some();
         self.market
             .warnings
             .remove(&format!("archive/{}", package.manifest.id));
@@ -1025,8 +1077,8 @@ impl Workspace {
                 Err(error) => self.message(format!("Thème indisponible · {error}"), true, cx),
             }
         }
-        if html {
-            self.sync_html(cx);
+        if language {
+            self.sync_extension_languages(cx);
         }
     }
 
@@ -1173,6 +1225,7 @@ impl Workspace {
         self.market
             .html
             .iter()
+            .chain(self.market.toml.iter())
             .map(|support| support.language.as_ref())
             .chain(self.tabs.iter().filter_map(|tab| tab.language.as_deref()))
             .filter(move |language| seen.insert(language.id()))
@@ -1333,9 +1386,13 @@ impl Workspace {
         self.market.updates.remove(id);
         self.market.update_status.clear();
         self.snippets.uninstall(id);
-        if id == "html" {
-            self.market.html = None;
-            self.sync_html(cx);
+        if pinned_language(id).is_some() {
+            if id == "toml" {
+                self.market.toml = None;
+            } else {
+                self.market.html = None;
+            }
+            self.sync_extension_languages(cx);
         }
         self.market.expanded = None;
         cx.notify();
@@ -1505,9 +1562,9 @@ fn check_partial_results(root: &std::path::Path) -> Result<()> {
         }))?],
         warning: None,
     };
-    catalog.include_html(Err(anyhow::anyhow!("hors ligne")));
+    catalog.include_languages(Err(anyhow::anyhow!("hors ligne")));
     ensure!(catalog.warning.take().is_some() && catalog.items.len() == 1);
-    catalog.include_html(Ok(b"invalid".to_vec()));
+    catalog.include_languages(Ok(b"invalid".to_vec()));
     ensure!(catalog.warning.is_some() && catalog.items.len() == 1);
 
     fs::write(root.join("broken.tgz"), b"invalid")?;
@@ -1549,7 +1606,9 @@ pub(super) fn check_fixtures(cx: &App) -> Result<()> {
     check_pending_search()?;
     check_transfer_deadline()?;
     ensure!(unpack("html", vec![0]).is_err());
-    ensure!(html_wasm::start(b"invalid component").is_err());
+    ensure!(unpack("toml", vec![0]).is_err());
+    ensure!(extension_wasm::start_toml(b"invalid component").is_err());
+    ensure!(extension_wasm::start(b"invalid component").is_err());
     ensure!(unpack("test", vec![0; LIMIT as usize + 1]).is_err());
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::copy(&mut std::io::repeat(0).take(EXPANDED + 1), &mut encoder)?;

@@ -30,6 +30,7 @@ enum SearchMode {
     #[cfg(target_os = "ios")]
     Sources {
         html: bool,
+        toml: bool,
     },
 }
 
@@ -155,9 +156,9 @@ impl Plan {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn symbols(html: bool, cancelled: Arc<AtomicBool>) -> Self {
+    pub fn symbols(html: bool, toml: bool, cancelled: Arc<AtomicBool>) -> Self {
         Self {
-            mode: SearchMode::Sources { html },
+            mode: SearchMode::Sources { html, toml },
             ..Self::file_names(false, cancelled)
         }
     }
@@ -374,9 +375,10 @@ impl Plan {
                     folders.push((path, rules.clone()));
                     continue;
                 }
-                if let SearchMode::Sources { html } = self.mode {
+                if let SearchMode::Sources { html, toml } = self.mode {
                     if crate::languages::name(&path) == "Texte"
                         && !(html && crate::languages::is_html(&path))
+                        && !(toml && crate::languages::is_toml(&path))
                     {
                         continue;
                     }

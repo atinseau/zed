@@ -29,6 +29,31 @@ pub fn is_html(path: &str) -> bool {
     })
 }
 
+pub fn is_toml(path: &str) -> bool {
+    suffix(path).eq_ignore_ascii_case("toml")
+        || matches!(
+            path.rsplit('/').next(),
+            Some("Cargo.lock" | "Pipfile" | "uv.lock")
+        )
+}
+
+#[derive(Clone)]
+pub struct Extensions {
+    pub html: Option<Arc<Language>>,
+    pub toml: Option<Arc<Language>>,
+}
+impl Extensions {
+    pub fn prepare(&self, path: &str) -> Result<Option<Arc<Language>>> {
+        if is_html(path) {
+            Ok(self.html.clone())
+        } else if is_toml(path) {
+            Ok(self.toml.clone())
+        } else {
+            prepare(path)
+        }
+    }
+}
+
 pub fn markdown(file: &str) -> bool {
     matches!(
         suffix(file).to_ascii_lowercase().as_str(),

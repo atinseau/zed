@@ -454,7 +454,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Vec<(gpui::EntityId, language::TransactionId)>> {
         ensure!(
-            !self.busy && !self.html_format_pending(),
+            !self.busy && !self.local_format_pending(),
             "Opération en cours · Réessayez"
         );
         let mut fresh = Vec::new();

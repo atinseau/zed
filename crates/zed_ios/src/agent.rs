@@ -721,7 +721,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
-            !self.busy && !self.html_format_pending() && self.form.is_none(),
+            !self.busy && !self.local_format_pending() && self.form.is_none(),
             "Opération en cours"
         );
         let thread = &self.tabs.get(self.active).context("Fichier fermé")?.thread;

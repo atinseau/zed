@@ -225,6 +225,7 @@
 
 - [Developing Zed](./development.md)
   - [macOS](./development/macos.md)
+  - [iOS](./development/ios.md)
   - [Linux](./development/linux.md)
   - [Windows](./development/windows.md)
   - [FreeBSD](./development/freebsd.md)

@@ -1203,6 +1203,11 @@ impl Workspace {
                             w.tree_key(key, window, cx);
                         }
                     }));
+                // The wide layout already labels Files in the rail or top bar.
+                // Keep all five controls inside the 214 pt sidebar.
+                if wide {
+                    header = header.px_1().gap(px(0.)).justify_around();
+                }
                 if !self.directory.is_empty() {
                     header = header.child(button(
                         cx,
@@ -1213,15 +1218,14 @@ impl Workspace {
                         |workspace, window, cx| workspace.browse_directory(true, window, cx),
                     ));
                 }
+                if !wide {
+                    header = header.child(label(if self.directory.is_empty() {
+                        "Fichiers"
+                    } else {
+                        leaf(&self.directory)
+                    }.to_owned()));
+                }
                 header = header
-                    .child(label(
-                        if self.directory.is_empty() {
-                            "Fichiers"
-                        } else {
-                            leaf(&self.directory)
-                        }
-                        .to_owned(),
-                    ))
                     .child(button(
                         cx,
                         "file",
@@ -1602,7 +1606,12 @@ impl Workspace {
                 },
             ));
         }
-        panel.child(header).child(list)
+        panel.child(header)
+            .when(wide && self.panel == Panel::Files && !self.directory.is_empty(), |panel| {
+                panel.child(row().h(px(28.)).flex_none().px_3().text_size(px(13.))
+                    .child(label(leaf(&self.directory).to_owned())))
+            })
+            .child(list)
     }
     fn editor_view(
         &self,

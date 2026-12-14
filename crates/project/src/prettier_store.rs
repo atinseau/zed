@@ -40,6 +40,10 @@ pub struct PrettierStore {
     prettiers_per_worktree: HashMap<WorktreeId, HashSet<Option<PathBuf>>>,
     prettier_ignores_per_worktree: HashMap<WorktreeId, HashSet<PathBuf>>,
     prettier_instances: HashMap<PathBuf, PrettierInstance>,
+    /// Prettier runs on Node.js in a child process, which an iOS app cannot start. Local
+    /// projects on iOS therefore never install or start Prettier, and format as when Prettier
+    /// is unavailable on the desktop. Remote projects run Prettier on the host.
+    can_run_prettier: bool,
 }
 
 pub(crate) enum PrettierStoreEvent {
@@ -70,6 +74,7 @@ impl PrettierStore {
             prettiers_per_worktree: HashMap::default(),
             prettier_ignores_per_worktree: HashMap::default(),
             prettier_instances: HashMap::default(),
+            can_run_prettier: !cfg!(target_os = "ios"),
         }
     }
 
@@ -111,7 +116,7 @@ impl PrettierStore {
     ) -> Task<Option<(Option<PathBuf>, PrettierTask)>> {
         let buffer = buffer.read(cx);
         let buffer_file = buffer.file();
-        if buffer.language().is_none() {
+        if !self.can_run_prettier || buffer.language().is_none() {
             return Task::ready(None);
         }
 
@@ -545,6 +550,10 @@ impl PrettierStore {
         plugins: impl Iterator<Item = Arc<str>>,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_run_prettier {
+            return;
+        }
+
         if cfg!(any(test, feature = "test-support")) {
             self.default_prettier.installed_plugins.extend(plugins);
             self.default_prettier.prettier = PrettierInstallation::Installed(PrettierInstance {
@@ -995,7 +1004,103 @@ async fn should_write_prettier_server_file(fs: &dyn Fs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Project,
+        lsp_store::{FormatTrigger, LspFormatTarget},
+    };
     use gpui::TestAppContext;
+    use language::{
+        Language, LanguageConfig, LanguageMatcher,
+        language_settings::{Formatter, FormatterList},
+    };
+    use serde_json::json;
+    use settings::{SettingsContent, SettingsStore};
+    use util::path;
+
+    #[gpui::test]
+    async fn local_projects_skip_prettier_where_it_cannot_run(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut settings_store = SettingsStore::test(cx);
+            settings_store.update_user_settings(cx, &|settings: &mut SettingsContent| {
+                let defaults = &mut settings.project.all_languages.defaults;
+                defaults.formatter = Some(FormatterList::Single(Formatter::Prettier));
+                defaults.prettier.get_or_insert_default().allowed = Some(true);
+            });
+            cx.set_global(settings_store);
+        });
+
+        for can_run_prettier in [true, false] {
+            let fs = fs::FakeFs::new(cx.executor());
+            fs.insert_tree(path!("/dir"), json!({ "file.ts": "one\n" }))
+                .await;
+            let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+            project.read_with(cx, |project, _| {
+                project.languages().add(Arc::new(Language::new(
+                    LanguageConfig {
+                        name: "TypeScript".into(),
+                        matcher: LanguageMatcher {
+                            path_suffixes: vec!["ts".into()],
+                            ..Default::default()
+                        }
+                        .into(),
+                        ..Default::default()
+                    },
+                    None,
+                )))
+            });
+            let prettier_store = project.read_with(cx, |project, cx| {
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .prettier_store()
+                    .expect("local projects have a prettier store")
+            });
+            prettier_store.update(cx, |store, _| store.can_run_prettier = can_run_prettier);
+
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(path!("/dir/file.ts"), cx)
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            project
+                .update(cx, |project, cx| {
+                    project.format(
+                        HashSet::from_iter([buffer.clone()]),
+                        LspFormatTarget::Buffers,
+                        true,
+                        FormatTrigger::Manual,
+                        cx,
+                    )
+                })
+                .await
+                .expect("formatting succeeds with and without prettier");
+
+            let text = buffer.read_with(cx, |buffer, _| buffer.text());
+            prettier_store.read_with(cx, |store, _| {
+                if can_run_prettier {
+                    assert_eq!(text, format!("one\n{}", prettier::FORMAT_SUFFIX));
+                    assert!(store.default_prettier.instance().is_some());
+                } else {
+                    assert_eq!(text, "one\n", "no prettier must format the buffer");
+                    assert!(
+                        matches!(
+                            store.default_prettier.prettier,
+                            PrettierInstallation::NotInstalled {
+                                attempts: 0,
+                                installation_task: None,
+                                ..
+                            }
+                        ),
+                        "default prettier must not be installed: {:?}",
+                        store.default_prettier.prettier
+                    );
+                    assert!(store.prettier_instances.is_empty());
+                }
+            });
+        }
+    }
 
     #[gpui::test]
     async fn denied_installations_preserve_the_retry_budget(cx: &mut TestAppContext) {

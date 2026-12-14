@@ -265,6 +265,7 @@ enum Form {
     Bookmark(bookmarks::Prompt),
     Rename,
     RenameEntry(std::sync::Arc<storage::RenameSource>),
+    Download(std::sync::Arc<view::download::Plan>),
     AddToolchain,
     GoToLine,
     ProjectFind(workspace::DeploySearch),
@@ -738,6 +739,7 @@ impl Workspace {
         .map(str::to_owned);
         let hint = match &form {
             Form::Bookmark(_) => "Nom du signet",
+            Form::Download(_) => "Nom du nouveau projet",
             Form::RenameEntry(_) => "Nouveau nom ou chemin relatif",
             Form::StashFilter => "Message, SHA ou numéro",
             Form::Stash(_) => "Message facultatif",
@@ -900,16 +902,17 @@ impl Workspace {
                 .flatten();
             // Focusing a new text field makes UIKit open its keyboard during paint.
             // Keep the diagnostic list readable until the user taps the filter.
-            let ending = matches!(form, Form::ActionFilter)
-                && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
-            if ending {
+            let defer_keyboard = matches!(form, Form::Download(_))
+                || matches!(form, Form::ActionFilter)
+                    && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
+            if defer_keyboard {
                 window.focus(&self.ending_focus, cx);
             } else if self.browsing_marks() || lookup.is_some_and(|method|method.diagnostic() || method.hierarchy()) {
                 window.focus(&self.diagnostic_focus, cx);
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
             }
-            if self.browsing_marks() || lookup.is_some() || ending || matches!(form, Form::SwitchTabs) {
+            if self.browsing_marks() || lookup.is_some() || defer_keyboard || matches!(form, Form::SwitchTabs) {
                 window.dismiss_virtual_keyboard();
             } else {
                 window.request_virtual_keyboard();
@@ -973,6 +976,7 @@ impl Workspace {
                 Some(
                     Form::Trash(..)
                         | Form::TrashList(_)
+                        | Form::Download(_)
                         | Form::RenameEntry(_)
                         | Form::File
                         | Form::Folder
@@ -1069,6 +1073,7 @@ impl Workspace {
         }
         match form {
             Form::Bookmark(p) => self.submit_bookmark(p,text,window,cx)?,
+            Form::Download(plan) => self.submit_download(plan, input, window, cx)?,
             Form::RenameEntry(source) => self.submit_entry_rename(source, input, window, cx)?,
             Form::Stash(kind) => {
                 ensure!(text.len()<=1024 && !text.chars().any(char::is_control),"Message de 1 024 octets maximum");
@@ -1804,7 +1809,7 @@ impl Workspace {
                         }
                     }
                     Ok(
-                        Reply::Toolchains(_) | Reply::SessionComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                        Reply::Downloaded(_) | Reply::Toolchains(_) | Reply::SessionComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Some(item) = identity {

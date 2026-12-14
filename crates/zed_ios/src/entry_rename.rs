@@ -9,6 +9,7 @@ actions!(
     project_panel,
     [
         Rename,
+        DownloadFromRemote,
         Duplicate,
         NewSearchInDirectory,
         Trash,
@@ -32,6 +33,7 @@ actions!(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intent {
     Rename,
+    Download,
     Duplicate,
     Trash,
     Cut,
@@ -210,7 +212,7 @@ impl<'a> Change<'a> {
 }
 
 impl Workspace {
-    fn selected_entry_index(&self) -> Option<usize> {
+    pub(super) fn selected_entry_index(&self) -> Option<usize> {
         let selected = self
             .tree_selection
             .as_deref()
@@ -475,6 +477,9 @@ impl Workspace {
             && tab.parent != source.parent
         {
             return self.message(storage::STALE_RENAME, true, cx);
+        }
+        if intent == Intent::Download {
+            return self.choose_download(source, None, window, cx);
         }
         if intent == Intent::Duplicate {
             // Duplicate never reads or replaces either clipboard, even during a cut.

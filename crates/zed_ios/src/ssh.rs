@@ -333,6 +333,7 @@ async fn request(
             | Operation::NewFile
             | Operation::NewFolder
             | Operation::InspectRename { .. }
+            | Operation::Download(_)
             | Operation::TransferEntry { .. }
     ) {
         let session = RawSftpSession::new(stream);
@@ -577,7 +578,7 @@ async fn directory_request(
     }
     if matches!(
         operation,
-        Operation::InspectRename { .. } | Operation::TransferEntry { .. }
+        Operation::InspectRename { .. } | Operation::Download(_) | Operation::TransferEntry { .. }
     ) {
         return rename_entry(
             session,
@@ -662,7 +663,7 @@ async fn rename_entry(
     use russh_sftp::protocol::StatusCode;
     let folder = match operation {
         Operation::InspectRename { folder } => *folder,
-        Operation::TransferEntry { source, .. } => source.folder,
+        Operation::TransferEntry { source, .. } | Operation::Download(source) => source.folder,
         _ => bail!("Opération invalide"),
     };
     ensure!(!relative.is_empty(), storage::STALE_RENAME);
@@ -700,6 +701,21 @@ async fn rename_entry(
         parent,
         version: sftp_version(&a, entry),
     };
+    if let Operation::Download(source) = operation {
+        ensure!(current == **source, storage::STALE_RENAME);
+        let nodes = copy_snapshot(session, server, &path, folder, &canonicalize).await?;
+        ensure!(
+            copy_snapshot(session, server, &path, folder, &canonicalize).await? == nodes,
+            storage::STALE_RENAME
+        );
+        // Re-stat the bound source after both reads, including the Mac identity.
+        let after = session.lstat(&from).await?.attrs;
+        ensure!(
+            sftp_version(&after, None) == sftp_version(&a, None),
+            storage::STALE_RENAME
+        );
+        return Ok(Reply::Downloaded(nodes));
+    }
     let Operation::TransferEntry { source, target } = operation else {
         return Ok(Reply::Inspected(Arc::new(current)));
     };
@@ -1204,6 +1220,7 @@ async fn transfer(
         | Operation::NewFile
         | Operation::NewFolder
         | Operation::InspectRename { .. }
+        | Operation::Download(_)
         | Operation::TransferEntry { .. } => {
             bail!("Opération de dossier non valide")
         }

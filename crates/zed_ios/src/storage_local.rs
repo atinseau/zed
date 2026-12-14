@@ -407,14 +407,38 @@ impl Directory {
         target: &str,
         recheck: impl Fn() -> Result<()>,
     ) -> Result<Option<String>> {
-        use std::os::unix::fs::PermissionsExt;
         let nodes = self.snapshot(source, folder)?;
+        output.install_snapshot(target, folder, &nodes, recheck, || {
+            ensure!(self.snapshot(source, folder)? == nodes, super::STALE_RENAME);
+            Ok(())
+        })?;
+        Ok(super::entry_copy::preview(nodes))
+    }
+
+    fn install_snapshot(
+        &self,
+        target: &str,
+        folder: bool,
+        nodes: &[super::entry_copy::Node],
+        recheck: impl Fn() -> Result<()>,
+        verify_source: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            super::valid(target)
+                && nodes.first().is_some_and(
+                    |node| node.relative.is_empty() && node.payload.is_none() == folder
+                ),
+            "Destination invalide"
+        );
+        let output = self;
         let stage = format!(".zed-{}", Uuid::new_v4());
         let target = CString::new(target)?;
         let fd = output.0.as_raw_fd();
         let mut created = Vec::new();
         let result = (|| -> Result<()> {
-            for node in &nodes {
+            for node in nodes {
+                super::validate(&node.relative)?;
                 let name = CString::new(node.at(&stage))?;
                 if let Some(data) = &node.payload {
                     let mut file = output.create(&name)?;
@@ -441,7 +465,7 @@ impl Directory {
                 "Copie locale non vérifiée"
             );
             recheck()?;
-            ensure!(self.snapshot(source, folder)? == nodes, super::STALE_RENAME);
+            verify_source()?;
             let name = CString::new(stage.as_str())?;
             super::coordinator::replace(&output.0, &target, || {
                 recheck()?;
@@ -488,14 +512,11 @@ impl Directory {
                     Ok(())
                 })();
                 if cleanup.is_err() {
-                    return result
-                        .map(|_| None)
-                        .with_context(|| format!("Vérifiez la copie temporaire {stage}"));
+                    return result.with_context(|| format!("Vérifiez la copie temporaire {stage}"));
                 }
             }
         }
-        result?;
-        Ok(super::entry_copy::preview(nodes))
+        result
     }
 
     fn trash(&self, request: &super::TrashRequest) -> Result<Reply> {
@@ -770,6 +791,7 @@ impl Directory {
                     Ok(Reply::Inspected(std::sync::Arc::new(inspect()?)))
                 }
             }
+            Operation::Download(_) => anyhow::bail!("Sélectionnez un dossier distant"),
             Operation::ReadTabs { .. } => anyhow::bail!("Reprise SSH sur un projet local"),
             Operation::Trash(_) | Operation::Search(_) => anyhow::bail!("Requête hors projet"),
             Operation::List => Ok(Reply::Entries(
@@ -1094,4 +1116,135 @@ pub(super) fn check_isolation(root: &Path) -> Result<()> {
         matches!(documents.perform(&reopened, "document", &Operation::Read)?, Reply::Document(text, _, false) if text == "edit")
     );
     Ok(())
+}
+
+/// Keep the actual local destination open while the user chooses and while
+/// SSH reads the source. Never reopen an unverified directory for a write.
+pub(crate) struct DownloadFolder {
+    directory: Directory,
+    pub path: String,
+    pub folders: Vec<String>,
+}
+
+impl DownloadFolder {
+    fn open(path: String) -> Result<Self> {
+        super::validate(&path)?;
+        let root = Directory::open(&super::projects())?;
+        let directory = if path.is_empty() {
+            root
+        } else {
+            root.directory(&path)?
+        };
+        let folders = directory
+            .directory(".")?
+            .list()?
+            .finish()
+            .into_iter()
+            .filter(|e| e.folder && (!path.is_empty() || !e.name.starts_with('.')))
+            .map(|e| e.name)
+            .collect();
+        Ok(Self {
+            directory,
+            path,
+            folders,
+        })
+    }
+    pub fn root() -> Result<Self> {
+        Self::open(String::new())
+    }
+    pub fn browse(&self, child: Option<&str>) -> Result<Self> {
+        let path = if let Some(name) = child {
+            ensure!(self.folders.iter().any(|e| e == name), "Dossier absent");
+            super::join(&self.path, name)
+        } else {
+            parent(&self.path).to_owned()
+        };
+        let result = Self::open(path)?;
+        self.recheck()?;
+        Ok(result)
+    }
+    fn recheck(&self) -> Result<()> {
+        let root = Directory::open(&super::projects())?;
+        let current = if self.path.is_empty() {
+            root
+        } else {
+            root.directory(&self.path)?
+        };
+        ensure!(
+            current.identity()? == self.directory.identity()?,
+            "Dossier de destination modifié"
+        );
+        Ok(())
+    }
+    pub fn download(
+        &self,
+        project: &super::Project,
+        pin: Option<String>,
+        source: std::sync::Arc<super::RenameSource>,
+        new_name: &str,
+    ) -> Result<(String, usize, usize)> {
+        ensure!(
+            matches!(project, super::Project::Server(_)) && !source.path.is_empty(),
+            "Sélectionnez un fichier ou un dossier distant"
+        );
+        self.recheck()?;
+        let name = leaf(&source.path);
+        let fresh = self.path.is_empty();
+        let target = if fresh {
+            super::check_clone_name(new_name)?;
+            super::join(new_name, name)
+        } else {
+            ensure!(new_name.is_empty(), "Projet déjà choisi");
+            let listing = self.directory.directory(".")?.list()?;
+            listing.require_space()?;
+            ensure!(
+                !listing.entries.iter().any(|entry| entry.name == name),
+                super::NAME_TAKEN
+            );
+            super::join(&self.path, name)
+        };
+        let Reply::Downloaded(nodes) = super::perform(
+            project,
+            &source.path,
+            &Operation::Download(source.clone()),
+            pin,
+        )?
+        else {
+            anyhow::bail!("Connexion SSH à vérifier")
+        };
+        let mut files = 0;
+        let mut bytes = 0;
+        for node in &nodes {
+            if let Some(data) = &node.payload {
+                files += 1;
+                bytes += data.bytes.len();
+            }
+        }
+        if fresh {
+            // The new project must not become visible until it is complete.
+            let stage = tempfile::Builder::new()
+                .prefix("download-")
+                .tempdir_in(super::data())?;
+            let parent = Directory::open(stage.path())?;
+            parent.create_folder("project")?;
+            parent.directory("project")?.install_snapshot(
+                name,
+                source.folder,
+                &nodes,
+                || Ok(()),
+                || Ok(()),
+            )?;
+            self.recheck()?;
+            self.directory.install_project(stage.path(), new_name)?;
+        } else {
+            self.directory.install_snapshot(
+                name,
+                source.folder,
+                &nodes,
+                || self.recheck(),
+                || Ok(()),
+            )?;
+        }
+        Ok((target, files, bytes))
+    }
 }

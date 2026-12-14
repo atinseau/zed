@@ -494,6 +494,8 @@ pub fn sorted(mut entries: Vec<Entry>) -> Vec<Entry> {
     entries.sort_by_cached_key(|entry| (!entry.folder, entry.name.to_lowercase()));
     entries
 }
+pub(crate) use local::DownloadFolder;
+
 pub fn local_projects() -> Result<Vec<String>> {
     Ok(local::Directory::open(&projects())?
         .list()?
@@ -734,6 +736,7 @@ pub enum TrashRequest {
 #[derive(Clone)]
 pub enum Operation {
     Trash(TrashRequest),
+    Download(Arc<RenameSource>),
     InspectRename {
         folder: bool,
     },
@@ -769,6 +772,7 @@ pub struct RemoteDocument {
 pub enum Reply {
     Trash(Vec<TrashItem>),
     Inspected(Arc<RenameSource>),
+    Downloaded(Vec<entry_copy::Node>),
     Transferred {
         preview: Option<String>,
         path: String,

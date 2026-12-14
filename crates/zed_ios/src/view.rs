@@ -5,6 +5,8 @@ pub(super) mod conflicts;
 mod debug_view;
 #[path = "notebook_view.rs"]
 mod notebook_view;
+#[path = "download.rs"]
+pub(super) mod download;
 #[path = "entry_open.rs"]
 pub(super) mod entry_open;
 #[path = "tab_switcher.rs"]
@@ -286,6 +288,7 @@ impl Workspace {
                 Form::Follow(_) => "Question à suivre".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
+                Form::Download(_) => "Télécharger sur l’iPhone".into(),
                 Form::RenameEntry(s) => {
                     if s.folder {
                         "Renommer le dossier".into()
@@ -488,6 +491,9 @@ impl Workspace {
         };
         if filtering {
             push("Fichier", PanelAction::Heading);
+            if matches!(self.project,Some(Project::Server(_))) && self.selected_entry_index().is_some(){
+                push("Télécharger sur l’iPhone…",PanelAction::File(download::COMMAND));
+            }
             if !read_only {
                 push("Enregistrer", PanelAction::File("save"));
                 push("Enregistrer sans formater", PanelAction::File("save-plain"));
@@ -1124,6 +1130,10 @@ impl Workspace {
             }
             Panel::Files => {
                 list = entry_open::bind(list, cx)
+                    .when(matches!(self.project, Some(Project::Server(_))),|list|
+                        list.on_action(cx.listener(|w, _: &entry_rename::DownloadFromRemote, window, cx| {
+                            w.begin_download(window,cx)
+                        })))
                     .track_scroll(&self.file_scroll)
                     .track_focus(&self.tree_focus)
                     .key_context(if self.settings.editing_mode == modal::EditingMode::Vim {
@@ -1439,6 +1449,14 @@ impl Workspace {
                         #[cfg(target_env = "sim")]
                         let menu = workspace_smoke::locate_rename(menu);
                         line = line.child(menu);
+                        if matches!(self.project,Some(Project::Server(_))){
+                            let download=row().bg(rgb(TITLE)).px_2().child(
+                                button(cx,"tree-download","download","Télécharger sur l’iPhone…",BLUE,
+                                    |w,win,cx|w.begin_download(win,cx)).h(px(44.)));
+                            #[cfg(target_env="sim")]
+                            let download=workspace_smoke::agent_diagnostics_smoke::locate("tree-download",download);
+                            line=line.child(download);
+                        }
                         let cut = row()
                             .flex_wrap()
                             .justify_between()
@@ -2629,6 +2647,7 @@ impl Workspace {
             self.dismiss(window, cx);
         }
         match action {
+            PanelAction::File(download::COMMAND) => return self.begin_download(window,cx),
             PanelAction::File("git_panel::ShowUncommittedChanges") => return self.git_target(git_tabs::Target::Working,window,cx),
             PanelAction::File("git_panel::ShowBranchChanges") => return self.git_target(git_tabs::Target::Branch,window,cx),
             PanelAction::File("git::Init") => return self.initialize_git(window, cx),
@@ -3485,6 +3504,7 @@ impl Workspace {
             {
                 "Copier en LF"
             }
+            Form::Download(_) => "Télécharger",
             Form::RenameEntry(_) => "Renommer",
             Form::Draft(..) => "Enregistrer",
             Form::Copy => "Copier",
@@ -3649,6 +3669,11 @@ impl Render for Workspace {
         let keyboard = keyboard_area(window);
         let width = window.viewport_size().width - safe.left - safe.right;
         let height = window.viewport_size().height - safe.top - safe.bottom.max(keyboard);
+        if let Some(Form::Download(plan))=&self.form {
+            if let Some(commands)=EditorCommands::for_window(window){ commands.update(None,0,false,cx); }
+            return self.download_sheet(plan,cx)
+                .pt(safe.top).pl(safe.left).pr(safe.right).pb(safe.bottom.max(keyboard));
+        }
         if let Some(form @ (Form::CloneUrl | Form::CloneName(_) | Form::CloneConfirm(..))) =
             &self.form
         {

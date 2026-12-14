@@ -1,3 +1,5 @@
+#[path = "agent_profiles_view.rs"]
+mod agent_profiles_view;
 #[path = "threads_view.rs"]
 mod threads_view;
 use super::*;
@@ -511,6 +513,11 @@ impl Workspace {
         {
             return self.threads_panel(panel, header, library, cx);
         }
+        if let Some(t) = self.tabs.get(self.active).map(|t| &t.thread)
+            && let Some(picker) = &t.profiles
+        {
+            return self.profiles_panel(panel, header, t, picker, cx);
+        }
         let panel = panel.child(self.thread_header(header, cx));
         let mut list = div()
             .id("agent-thread")
@@ -673,19 +680,7 @@ impl Workspace {
                     ));
                 }
                 list = list.child(note(tab.path.clone(), BLUE));
-                if thread.explore {
-                    list = list.child(
-                        button(
-                            cx,
-                            "disable-agent-tools",
-                            "check",
-                            "Exploration active",
-                            BLUE,
-                            |w, _, cx| w.toggle_exploration(cx),
-                        )
-                        .h(px(44.)),
-                    );
-                }
+                list = list.child(self.profile_row(thread, cx));
                 if self.tabs.len() > 1 {
                     list = list.child(
                         row().px_1().child(
@@ -745,26 +740,36 @@ impl Workspace {
                         );
                     }
                 }
+                let catalog = self.agent_catalog();
+                let profile = catalog.get(catalog.id(thread));
                 panel = panel.child(
                     row()
                         .flex_none()
                         .justify_around()
-                        .child(button(
-                            cx,
-                            "agent-ask",
-                            "send",
-                            "Question",
-                            BLUE,
-                            |this, window, cx| this.present(Form::Prompt(false), window, cx),
-                        ))
-                        .child(button(
-                            cx,
-                            "agent-edit",
-                            "pencil",
-                            "Modifier",
-                            GREEN,
-                            |this, window, cx| this.present(Form::Prompt(true), window, cx),
-                        )),
+                        .when(profile.is_some(), |r| {
+                            r.child(button(
+                                cx,
+                                "agent-ask",
+                                "send",
+                                "Question",
+                                BLUE,
+                                |this, window, cx| this.present(Form::Prompt(false), window, cx),
+                            ))
+                        })
+                        .when(
+                            profile
+                                .is_some_and(|p| agent_profiles::permits(p, agent_profiles::EDIT)),
+                            |r| {
+                                r.child(button(
+                                    cx,
+                                    "agent-edit",
+                                    "pencil",
+                                    "Modifier",
+                                    GREEN,
+                                    |this, window, cx| this.present(Form::Prompt(true), window, cx),
+                                ))
+                            },
+                        ),
                 );
             }
             list = self.tool_activity(list, thread, cx);

@@ -334,6 +334,12 @@ pub struct Settings {
     pub agent_endpoint: Option<String>,
     pub agent_model: Option<String>,
     pub agent_buffered: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::ios::agent_profiles::read_settings"
+    )]
+    pub agent_profiles: std::collections::BTreeMap<String, crate::ios::agent_profiles::Catalog>,
     pub disable_open_on_paste: bool,
     pub editing_mode: crate::ios::modal::EditingMode,
 }

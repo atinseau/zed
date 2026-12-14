@@ -24014,6 +24014,7 @@ dependencies = [
  "resvg",
  "russh",
  "russh-sftp",
+ "schemars 1.0.4",
  "search",
  "security-framework",
  "semver",

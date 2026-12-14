@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "agent_profiles.rs"]
+pub(crate) mod agent_profiles;
 #[path = "debug.rs"]
 pub(crate) mod debug;
 #[path = "notebook.rs"]
@@ -258,6 +260,7 @@ enum Form {
     Trash(storage::TrashRequest, Option<entry_rename::Direction>),
     TrashList(std::sync::Arc<[storage::TrashItem]>),
     ThreadDelete(String, String),
+    AgentProfile(String, bool),
     Prompt(bool),
     Provider,
     Model,
@@ -664,6 +667,7 @@ impl Workspace {
             Form::ThreadName(..) => "Titre de la conversation",
             Form::ThreadFilter(_) => "Titre, chemin ou contenu",
             Form::Trash(..) | Form::TrashList(_) | Form::ThreadDelete(..) => "",
+            Form::AgentProfile(..) => "Nom du profil",
             Form::Prompt(false) => "Question sur le fichier actif",
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
@@ -1089,6 +1093,9 @@ impl Workspace {
                 filter.page = 0;
                 self.dismiss(window, cx);
                 self.browse_threads(filter, cx);
+            }
+            Form::AgentProfile(id, duplicate) => {
+                self.name_profile(id, duplicate, text, window, cx)?
             }
             Form::Prompt(edit) => {
                 self.ask_agent(text, edit, cx)?;
@@ -2887,6 +2894,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             search::ReplaceAll,
             Some("BufferSearchBar && in_replace > Editor"),
         ),
+        KeyBinding::new("cmd-i",agent_profiles::ToggleProfileSelector,Some("DuoAgent")),
+        KeyBinding::new("cmd-alt-p",agent_profiles::ManageProfiles::default(),Some("DuoAgent")),
         KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
         KeyBinding::new(
             "cmd-alt-z",

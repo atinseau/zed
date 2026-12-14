@@ -24,6 +24,7 @@ regex = {workspace=true, features=["unicode"]}
 ignore.workspace=true
 
 [target.'cfg(target_os = "ios")'.dependencies]
+schemars.workspace = true
 wasmi = {version = "=0.46.0",default-features = false,features=["std"]}
 wasmparser.workspace = true
 async-tar.workspace = true

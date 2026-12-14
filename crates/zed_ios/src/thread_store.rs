@@ -27,6 +27,7 @@ pub struct Record {
     pub title: String,
     pub path: String,
     pub archived: bool,
+    pub profile: String,
     pub turns: Vec<(String, String)>,
 }
 impl Default for Record {
@@ -37,6 +38,7 @@ impl Default for Record {
             title: String::new(),
             path: String::new(),
             archived: false,
+            profile: String::new(),
             turns: vec![],
         }
     }
@@ -66,6 +68,8 @@ impl Record {
         ensure!(
             Uuid::parse_str(&self.id).is_ok()
                 && self.revision >= 0
+                && self.profile.len() <= 64
+                && !self.profile.chars().any(char::is_control)
                 && !self.title.trim().is_empty()
                 && self.title.len() <= 360
                 && !self.title.chars().any(char::is_control)
@@ -128,6 +132,14 @@ impl Store {
             count INTEGER NOT NULL, updated INTEGER NOT NULL, search TEXT NOT NULL,
             turns TEXT NOT NULL)",
         )?()?;
+        // Keep the text payload backward compatible with earlier Duo builds.
+        if db.select_row::<i64>(
+            "SELECT count(*) FROM pragma_table_info('threads') WHERE name='profile'",
+        )?()?
+            == Some(0)
+        {
+            db.exec("ALTER TABLE threads ADD COLUMN profile TEXT NOT NULL DEFAULT ''")?()?;
+        }
         db.exec(
             "CREATE INDEX IF NOT EXISTS scoped_threads ON threads(scope,archived,updated DESC,id)",
         )?()?;
@@ -163,8 +175,8 @@ impl Store {
             .collect())
     }
     pub fn get(&self, id: &str) -> Result<Record> {
-        let (revision,title,path,archived,data)=self.db.select_row_bound::<_,(i64,String,String,bool,String)>(
-            "SELECT revision,title,path,archived,turns FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000")?(
+        let (revision,title,path,archived,data,profile)=self.db.select_row_bound::<_,(i64,String,String,bool,String,String)>(
+            "SELECT revision,title,path,archived,turns,profile FROM threads WHERE scope=? AND id=? AND length(CAST(turns AS BLOB))<=24000000")?(
             (self.scope.as_str(),id))?.context("Conversation introuvable")?;
         let record = Record {
             id: id.into(),
@@ -172,6 +184,7 @@ impl Store {
             title,
             path,
             archived,
+            profile,
             turns: serde_json::from_str(&data).context("Historique illisible")?,
         };
         record.validate()?;
@@ -205,14 +218,15 @@ impl Store {
             timestamp,
             search.to_lowercase(),
             data.as_str(),
+            item.profile.as_str(),
             self.scope.as_str(),
             item.id.as_str(),
         );
         if item.revision == 0 {
-            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,scope,id,revision)
-                VALUES(?,?,?,?,?,?,?,?,?,1)")?(values)?;
+            self.db.exec_bound("INSERT INTO threads(title,path,archived,count,updated,search,turns,profile,scope,id,revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,1)")?(values)?;
         } else {
-            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,revision=revision+1
+            self.db.exec_bound("UPDATE threads SET title=?,path=?,archived=?,count=?,updated=?,search=?,turns=?,profile=?,revision=revision+1
                 WHERE scope=? AND id=? AND revision=?")?((values,item.revision))?;
         }
         self.changed()
@@ -231,6 +245,38 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_profile_without_losing_previous_turns() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.sqlite");
+        let key = scope("local:repo", "url", "model");
+        let id = Uuid::new_v4().to_string();
+        {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            let db = Connection::open_file(path.to_str().unwrap());
+            db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, scope TEXT NOT NULL, revision INTEGER NOT NULL,title TEXT NOT NULL,path TEXT NOT NULL,archived INTEGER NOT NULL,count INTEGER NOT NULL,updated INTEGER NOT NULL,search TEXT NOT NULL,turns TEXT NOT NULL)")?()?;
+            db.exec_bound("INSERT INTO threads VALUES(?,?,1,'Titre','x.py',0,1,1,'titre',?)")?((
+                id.as_str(),
+                key.as_str(),
+                r#"[["Question","Réponse"]]"#,
+            ))?;
+        }
+        let store = Store::open(&path, key.clone())?;
+        let mut r = store.get(&id)?;
+        assert_eq!(r.profile, "");
+        r.profile = "ask".into();
+        store.save(&r)?;
+        drop(store);
+        let saved = Store::open(&path, key)?.get(&id)?;
+        assert_eq!(saved.profile, "ask");
+        assert_eq!(saved.turns, r.turns);
+        assert_eq!(saved.revision, 2);
+        Ok(())
+    }
     #[test]
     fn restart_scope_history_and_context() -> Result<()> {
         let dir = tempfile::tempdir()?;

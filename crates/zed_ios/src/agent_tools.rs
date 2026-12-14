@@ -7,6 +7,48 @@ use std::fmt::Write;
 pub const MAX_CALLS: usize = 4;
 pub const MAX_RESULT: usize = 8192;
 
+/// The same allowlist drives both the advertised schemas and incoming call validation.
+#[derive(Clone, Default)]
+pub struct Allowed(std::collections::BTreeSet<String>);
+impl Allowed {
+    pub fn from_profile(permitted: impl Fn(&str) -> bool) -> Self {
+        Self(
+            schemas()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .filter(|name| permitted(name))
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+    pub fn enabled(&self) -> bool {
+        !self.0.is_empty()
+    }
+    pub fn schemas(&self) -> Value {
+        let mut tools = schemas();
+        tools.as_array_mut().unwrap().retain(|t| {
+            t["function"]["name"]
+                .as_str()
+                .is_some_and(|name| self.0.contains(name))
+        });
+        tools
+    }
+    pub fn check(&self, call: &Call) -> Result<()> {
+        ensure!(
+            self.enabled(),
+            "Les outils de lecture sont désactivés pour ce fil"
+        );
+        ensure!(
+            self.0.contains(&call.name),
+            "Outil indisponible avec ce profil · {}",
+            call.name
+        );
+        Ok(())
+    }
+}
+
 pub fn schemas() -> Value {
     json!([
         {"type":"function","function":{"name":"find_path","description":"Find visible project files and directories by glob, e.g. **/*.rs. Up to 50 paths per page. Requires user approval.",
@@ -229,6 +271,29 @@ pub fn listing(entries: impl Iterator<Item = (String, bool)>) -> Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_enforces_inbound_and_outbound_tools() -> Result<()> {
+        let allowed =
+            Allowed::from_profile(|name| matches!(name, "grep" | "find_path" | "terminal"));
+        let schemas = allowed.schemas();
+        assert_eq!(schemas.as_array().unwrap().len(), 2);
+        for name in ["grep", "find_path", "list_directory", "read_file"] {
+            let args = match name {
+                "grep" => r#"{"regex":"src"}"#,
+                "find_path" => r#"{"glob":"src"}"#,
+                _ => r#"{"path":"src"}"#,
+            };
+            let mut input = Fragments::default();
+            input.push(&json!([{"id":"call1","type":"function","function":{"name":name,"arguments":args}}]),false)?;
+            let call = input.finish(true)?.unwrap();
+            assert_eq!(
+                allowed.check(&call).is_ok(),
+                matches!(name, "grep" | "find_path")
+            );
+            assert!(Allowed::default().check(&call).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn advertised_tools_and_preview_labels() -> Result<()> {
         let tools = schemas();

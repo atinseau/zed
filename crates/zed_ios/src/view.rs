@@ -242,6 +242,13 @@ impl Workspace {
                 Form::ThreadDelete(..) => "Supprimer la conversation ?".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
+                Form::AgentProfile(_, duplicate) => {
+                    if *duplicate {
+                        "Nouveau profil".into()
+                    } else {
+                        "Renommer le profil".into()
+                    }
+                }
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
                 Form::RenameEntry(s) => {
@@ -532,6 +539,14 @@ impl Workspace {
             }
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
+            push(
+                "Choisir le profil de l’agent",
+                PanelAction::File("agent-select-profile"),
+            );
+            push(
+                "Gérer les profils de l’agent",
+                PanelAction::File("agent-manage-profiles"),
+            );
             push("Nouvelle conversation", PanelAction::File("thread-new"));
             push(
                 "Historique des conversations",
@@ -2256,6 +2271,20 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            "agent-select-profile" | "agent-manage-profiles" => {
+                self.panel = Panel::Agent;
+                self.sidebar = true;
+                self.compact_panel = true;
+                self.profile_op(
+                    if command == "agent-select-profile" {
+                        agent_profiles::Op::Open
+                    } else {
+                        agent_profiles::Op::Manage(String::new())
+                    },
+                    window,
+                    cx,
+                );
+            }
             "notebook" => self.notebook_op(notebook::Op::Open, window, cx),
             "toolchain" => self.open_toolchains(None, window, cx),
             "repl" => self.open_repl(window, cx),
@@ -2822,6 +2851,7 @@ impl Workspace {
                     );
                 "Faire confiance"
             }
+            Form::AgentProfile(..) => "Enregistrer",
             Form::Prompt(_) => {
                 prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
                     format!(
@@ -3540,15 +3570,15 @@ impl Render for Workspace {
         }
         let mut center = div().flex().flex_1().min_h_0();
         // Compact panels replace the editor. Keep a non-text dispatch target
-        // while streaming so Escape reaches the workspace after input dismissal.
-        let streaming_panel = show_panel
-            && !wide
+        // while the agent is open in compact mode or its profile picker is active.
+        let agent_panel = show_panel
             && self.form.is_none()
             && self.panel == Panel::Agent
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.thread.pending.is_some());
+            && (!wide
+                || self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.thread.profiles.is_some()));
         let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
         let compact_debug = show_panel
             && !wide
@@ -3567,7 +3597,7 @@ impl Render for Workspace {
             if !self.git_focus.is_focused(window) {
                 window.focus(&self.git_focus, cx);
             }
-        } else if streaming_panel {
+        } else if agent_panel {
             if !self.agent_focus.is_focused(window) {
                 window.focus(&self.agent_focus, cx);
             }
@@ -3611,8 +3641,60 @@ impl Render for Workspace {
                 .tabs
                 .get(self.active)
                 .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
-            center = center.child(panel.when(streaming_panel, |p| {
+            center = center.child(panel.when(agent_panel, |p| {
                 p.track_focus(&self.agent_focus)
+                    .key_context("DuoAgent")
+                    .on_action(cx.listener(
+                        |w, _: &agent_profiles::ToggleProfileSelector, win, cx| {
+                            let open = w
+                                .tabs
+                                .get(w.active)
+                                .is_some_and(|t| t.thread.profiles.is_some());
+                            w.profile_op(
+                                if open {
+                                    agent_profiles::Op::Close
+                                } else {
+                                    agent_profiles::Op::Open
+                                },
+                                win,
+                                cx,
+                            )
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|w, a: &agent_profiles::ManageProfiles, win, cx| {
+                            w.profile_op(
+                                agent_profiles::Op::Manage(
+                                    a.customize_tools.clone().unwrap_or_default(),
+                                ),
+                                win,
+                                cx,
+                            )
+                        }),
+                    )
+                    .on_key_down(cx.listener(|w, e: &gpui::KeyDownEvent, win, cx| {
+                        if e.keystroke.modifiers != gpui::Modifiers::default() {
+                            return;
+                        }
+                        let Some(picker) = w
+                            .tabs
+                            .get(w.active)
+                            .and_then(|t| t.thread.profiles.as_ref())
+                        else {
+                            return;
+                        };
+                        use agent_profiles::{Op, Picker};
+                        let op = match (picker, e.keystroke.key.as_str()) {
+                            (Picker::Select(_), "down") => Op::Navigate(1),
+                            (Picker::Select(_), "up") => Op::Navigate(-1),
+                            (Picker::Select(_), "enter") => Op::Confirm,
+                            (Picker::Select(_), "escape") => Op::Close,
+                            (Picker::Manage { .. }, "escape") => Op::Open,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        w.profile_op(op, win, cx)
+                    }))
                     .when_some(decision, |d, a| {
                         let id = a.id;
                         let ready = matches!(a.state, agent_access::State::Ready { .. });
@@ -4684,6 +4766,8 @@ impl PanelAction {
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
+            Self::File("agent-select-profile") => "agent::ToggleProfileSelector".into(),
+            Self::File("agent-manage-profiles") => "agent::ManageProfiles".into(),
             Self::File("notebook") => "notebook::OpenNotebook".into(),
             Self::File("toolchain") => "toolchain::Select".into(),
             Self::File("repl") => "repl::Sessions".into(),

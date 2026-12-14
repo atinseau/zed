@@ -290,20 +290,17 @@ impl Workspace {
             }
         }
         if !thread.record.archived {
-            let toggle = div().child(
+            list = list.child(
                 button(
                     cx,
-                    "agent-explore",
-                    if thread.explore { "check" } else { "circle" },
-                    "Explorer le projet",
+                    "manage-agent-profiles",
+                    "settings",
+                    "Profils de l’agent…",
                     BLUE,
-                    |w, _, cx| w.toggle_exploration(cx),
+                    |w, win, cx| w.profile_op(agent_profiles::Op::Open, win, cx),
                 )
                 .h(px(44.)),
             );
-            #[cfg(target_env = "sim")]
-            let toggle = workspace_smoke::locate_explore(toggle);
-            list=list.child(toggle).child(note("L’agent peut chercher des chemins ou du code, lister un dossier et lire des lignes. Chaque partage exige votre accord.",MUTED));
         }
         list=list.child(command(cx,"thread-private","thread","Nouveau fil temporaire",BLUE))
             .child(note("Un fil temporaire reste en mémoire tant que l’onglet et le fil restent ouverts. Le serveur du modèle peut conserver les messages reçus.",MUTED));

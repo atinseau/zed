@@ -6325,7 +6325,6 @@ async fn tool_buttons(
         w.settings.agent_buffered = false;
         w.toggle(Panel::Agent, window, cx);
         window.dismiss_virtual_keyboard();
-        w.tabs[0].thread.options = true;
         cx.notify();
         old
     })?;
@@ -7341,6 +7340,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-ap-") {
+        return profile_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-nb-") {
         return notebook_smoke::run(view, mode, id, cx).await;
@@ -9660,6 +9662,8 @@ mod modal_smoke;
 mod notebook_smoke;
 #[path = "prediction_smoke.rs"]
 pub(super) mod prediction_smoke;
+#[path = "profile_smoke.rs"]
+pub(super) mod profile_smoke;
 #[path = "repl_smoke.rs"]
 mod repl_smoke;
 #[path = "task_smoke.rs"]

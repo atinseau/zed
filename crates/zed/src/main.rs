@@ -25,6 +25,7 @@ use collections::HashMap;
 #[cfg(not(target_os = "ios"))]
 use crashes::InitCrashHandler;
 use db::kvp::{GlobalKeyValueStore, KeyValueStore};
+#[cfg(not(target_os = "ios"))]
 use editor::Editor;
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
@@ -2004,48 +2005,50 @@ pub(crate) async fn restore_or_create_workspace(
         // stays 0 and the toast fallback above does not trigger. Without this
         // check, Zed would exit silently.
         if cx.update(|cx| cx.windows().is_empty()) {
-            cx.update(|cx| {
-                workspace::open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
-                )
-            })
-            .await?;
+            cx.update(|cx| open_new_workspace(app_state.clone(), cx))
+                .await?;
         }
     } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
         cx.update(|cx| show_onboarding_view(app_state, cx)).await?;
     } else {
-        cx.update(|cx| {
-            workspace::open_new(
-                Default::default(),
-                app_state,
-                cx,
-                |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
-                },
-            )
-        })
-        .await?;
+        cx.update(|cx| open_new_workspace(app_state, cx)).await?;
     }
 
     Ok(())
+}
+
+/// Opens the workspace that Zed shows when it has no workspace to restore.
+#[cfg(not(target_os = "ios"))]
+fn open_new_workspace(app_state: Arc<AppState>, cx: &mut App) -> Task<Result<()>> {
+    workspace::open_new(
+        Default::default(),
+        app_state,
+        cx,
+        |workspace, window, cx| {
+            let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
+            match restore_on_startup {
+                workspace::RestoreOnStartupBehavior::Launchpad => {}
+                _ => {
+                    Editor::new_file(workspace, &Default::default(), window, cx);
+                }
+            }
+        },
+    )
+}
+
+/// Opens the workspace that Zed shows when it has no workspace to restore.
+///
+/// An iOS app keeps its local files in its `Documents` directory, which the Files app
+/// shows as the folder of the app, so Zed opens that directory as a project.
+#[cfg(target_os = "ios")]
+fn open_new_workspace(app_state: Arc<AppState>, cx: &mut App) -> Task<Result<()>> {
+    let open = workspace::open_paths(
+        &[paths::documents_dir().clone()],
+        app_state,
+        workspace::OpenOptions::default(),
+        cx,
+    );
+    cx.spawn(async move |_| open.await.map(|_| ()))
 }
 
 async fn restorable_workspaces(

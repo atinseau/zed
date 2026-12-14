@@ -183,7 +183,22 @@ impl Workspace {
         cx.notify();
     }
 
-    fn next_pane(&mut self, window: &mut Window, cx: &mut Cx) {
+    pub(super) fn open_peer_here(&mut self, index: usize, window: &mut Window, cx: &mut Cx) {
+        let Some(split) = &self.split else { return };
+        let second = split.second;
+        let editor = self.tabs[index].editor.clone();
+        let mirror = editor.update(cx, |editor, cx| cx.new(|cx| editor.clone(window, cx)));
+        self.activate(index, window, cx);
+        if let Some(split) = &mut self.split {
+            split.second = second;
+            split.other = editor.entity_id();
+            split.mirror = Some(mirror);
+            self.remember(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn next_pane(&mut self, window: &mut Window, cx: &mut Cx) {
         let Some(split) = &self.split else { return };
         let Some(index) = split.other_index(self) else {
             self.split = None;

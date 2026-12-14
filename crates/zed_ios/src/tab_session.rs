@@ -338,6 +338,11 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return items;
         };
+        items.push(("tab_switcher::Toggle", "search", "Rechercher un onglet"));
+        if self.split.is_some() {
+            items.push(("tab_switcher::ToggleAll", "search", "Tous les onglets"));
+            items.push(("tab_switcher::OpenInActivePane", "arrow_right_left", "Ouvrir dans ce volet"));
+        }
         if self.project.is_some() && tab.draft_title.is_none() {
             items.push(("pane::RevealInProjectPanel", "folder", "Voir dans Fichiers"));
         }
@@ -441,6 +446,19 @@ impl Workspace {
 
     pub(super) fn tab_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
+            "tab_switcher::Toggle" | "tab_switcher::ToggleAll" | "tab_switcher::OpenInActivePane" => {
+                use view::tab_switcher::Mode;
+                let mode = match name {
+                    "tab_switcher::ToggleAll" => Mode::All,
+                    "tab_switcher::OpenInActivePane" => Mode::Here,
+                    _ => Mode::Current,
+                };
+                self.switch_tabs(mode, false, window, cx);
+                if self.tab_picker.is_some() {
+                    window.focus(&self.tabs_focus, cx);
+                    window.dismiss_virtual_keyboard();
+                }
+            }
             "pane::AlternateFile" => {
                 if let Some(i) = self.alternate_index() {
                     self.activate(i, window, cx)

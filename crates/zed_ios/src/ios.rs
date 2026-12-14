@@ -252,6 +252,7 @@ enum Panel {
 
 #[derive(Clone)]
 enum Form {
+    SwitchTabs,
     QuickOpen,
     Recents,
     Symbols,
@@ -477,9 +478,12 @@ struct Workspace {
     entries: Vec<Entry>,
     tabs: Vec<Document>,
     closed: VecDeque<tab_session::Closed>,
+    tab_history: Vec<gpui::EntityId>,
+    tab_picker: Option<view::tab_switcher::Picker>,
     alternate: Option<gpui::EntityId>,
     trash_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
+    tabs_focus: gpui::FocusHandle,
     diagnostic_focus: gpui::FocusHandle,
     diagnostic_generation: usize,
     include_warnings: bool,
@@ -577,9 +581,12 @@ impl Workspace {
             entries: vec![],
             tabs: vec![],
             closed: VecDeque::new(),
+            tab_history: Vec::new(),
+            tab_picker: None,
             alternate: None,
             trash_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
+            tabs_focus: cx.focus_handle(),
             diagnostic_focus: cx.focus_handle(),
             diagnostic_generation: 0,
             include_warnings: true,
@@ -673,7 +680,7 @@ impl Workspace {
         self.notice.clear();
         if matches!(
             self.form,
-            Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
+            Some(Form::Recents | Form::SwitchTabs | Form::QuickOpen | Form::Symbols | Form::Rename)
         ) {
             self.dismiss(window, cx);
         }
@@ -745,6 +752,7 @@ impl Workspace {
             }
             Form::Symbols => "Chercher un symbole",
             Form::Recents => "Nom, chemin ou serveur",
+            Form::SwitchTabs => "Rechercher un onglet",
             Form::QuickOpen => "Nom ou chemin:ligne",
             Form::Rename => "Nouveau nom ou chemin relatif",
             Form::AddToolchain => "Dossier du projet, par ex. outils/.venv",
@@ -834,6 +842,8 @@ impl Workspace {
                         EditorEvent::BufferEdited => {
                             if this.composer.is_some() || matches!(this.form,Some(Form::ExtensionVersion)) {
                                 cx.notify();
+                            } else if matches!(this.form, Some(Form::SwitchTabs)) {
+                                this.filter_tabs(cx);
                             } else if matches!(this.form, Some(Form::QuickOpen)) {
                                 this.filter_paths(cx);
                             } else if matches!(this.form, Some(Form::Recents)) {
@@ -882,7 +892,7 @@ impl Workspace {
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
             }
-            if lookup.is_some() || ending {
+            if lookup.is_some() || ending || matches!(form, Form::SwitchTabs) {
                 window.dismiss_virtual_keyboard();
             } else {
                 window.request_virtual_keyboard();
@@ -922,6 +932,7 @@ impl Workspace {
             self.sidebar = sidebar;
             self.compact_panel = compact;
         }
+        self.leave_tab_picker();
         if let Some(previous) = self.recents.previous.take() {
             (self.sidebar, self.compact_panel) = previous;
         }
@@ -1306,6 +1317,7 @@ impl Workspace {
             Form::Rename => self.submit_rename(input, window, cx)?,
             Form::Symbols => self.symbol_key(Command::Confirm, window, cx),
             Form::Recents => self.recent_key(Command::Confirm, window, cx),
+            Form::SwitchTabs => self.tab_key(Command::Confirm, window, cx),
             Form::QuickOpen => self.finder_key(Command::Confirm, window, cx),
             Form::AddToolchain => {
                 ensure!(
@@ -1644,6 +1656,7 @@ impl Workspace {
                             this.split = None;
                             this.closed.clear();
                             this.alternate = None;
+                            this.tab_history.clear();
                             this.tabs.clear();
                             this.skipped.clear();
                             this.active = 0;
@@ -1917,6 +1930,7 @@ impl Workspace {
         }
         if index != self.active {
             self.record_location(cx);
+            self.visit_tab(self.active);
             self.alternate = self.tabs.get(self.active).map(|t| t.editor.entity_id());
             self.select_pane_tab(index, window, cx);
             if self.tabs[index].editor.read(cx).inlay_hints_enabled() {
@@ -1929,6 +1943,7 @@ impl Workspace {
         self.menu_open = false;
         self.file_menu_open = false;
         self.active = index;
+        self.visit_tab(index);
         if self.tabs[index].draft_title.is_none() {
             self.finder.remember(&self.tabs[index].path);
         }
@@ -1988,6 +2003,7 @@ impl Workspace {
         }
         self.note_closed(index, cx);
         let closed = self.tabs.remove(index).editor.entity_id();
+        self.tab_history.retain(|entry| *entry != closed);
         for tab in &mut self.tabs {
             tab.thread.attachments.retain(|id| *id != closed);
         }
@@ -2751,6 +2767,7 @@ impl Workspace {
         self.preview.view = None;
         self.preview.embedded = None;
         self.alternate = None;
+        self.tab_history.clear();
         self.tabs = tabs;
         self.sync_extension_languages(cx);
         for language in self.syntax_languages() {
@@ -2823,7 +2840,9 @@ async fn install_editor_commands(
             if let Err(error) =
                 workspace.update_in(&mut context.clone(), |workspace, window, cx| {
                     // A menu, form or different tab may have opened since the last paint.
-                    if matches!(
+                    if matches!(command, Command::NextTab | Command::PreviousTab | Command::ReleaseTabs | Command::CloseTab) {
+                        workspace.native_tabs(command, editor_id, window, cx);
+                    } else if matches!(
                         command,
                         Command::Previous | Command::Next | Command::Confirm | Command::Dismiss
                     ) {
@@ -3264,16 +3283,13 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             workspace::pane::CloseActiveItem::default(),
             Some("Editor"),
         ),
-        KeyBinding::new(
-            "ctrl-tab",
-            workspace::pane::ActivateNextItem::default(),
-            Some("Editor"),
-        ),
-        KeyBinding::new(
-            "ctrl-shift-tab",
-            workspace::pane::ActivatePreviousItem::default(),
-            Some("Editor"),
-        ),
+        KeyBinding::new("ctrl-tab", view::tab_switcher::Toggle::default(), Some("Editor")),
+        KeyBinding::new("ctrl-shift-tab", view::tab_switcher::Toggle { select_last: true }, Some("Editor")),
+        KeyBinding::new("ctrl-tab", view::tab_switcher::Toggle::default(), Some("TabSwitcher")),
+        KeyBinding::new("ctrl-shift-tab", view::tab_switcher::Toggle { select_last: true }, Some("TabSwitcher")),
+        KeyBinding::new("ctrl-up", view::tab_switcher::Toggle { select_last: true }, Some("TabSwitcher")),
+        KeyBinding::new("ctrl-down", view::tab_switcher::Toggle::default(), Some("TabSwitcher")),
+        KeyBinding::new("ctrl-backspace", view::tab_switcher::CloseSelectedItem, Some("TabSwitcher")),
         KeyBinding::new(
             "alt-cmd-left",
             workspace::pane::ActivatePreviousItem::default(),

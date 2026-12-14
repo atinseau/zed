@@ -36,6 +36,10 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedCodeActions = 31,
     ZedInlayHints = 32,
     ZedFormat = 33,
+    ZedNextTab = 34,
+    ZedPreviousTab = 35,
+    ZedCloseTab = 36,
+    ZedReleaseTabs = 37,
 };
 
 @class ZedEditorController;
@@ -60,6 +64,10 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 @property(nonatomic) uint8_t navigationMask;
 @property(nonatomic, copy) NSArray<UIKeyCommand *> *snippetCommands;
 @property(nonatomic) BOOL inSnippet;
+@property(nonatomic, copy) NSArray<UIKeyCommand *> *tabCommands;
+@property(nonatomic) uint64_t tabTarget;
+@property(nonatomic) uint64_t heldTabTarget;
+@property(nonatomic) BOOL switching;
 @end
 
 @implementation ZedEditorController
@@ -87,6 +95,49 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 
 - (BOOL)zedCanNavigate {
     return self.paletteID && [self zedActive];
+}
+
+- (void)updateTabs:(uint64_t)target switching:(BOOL)switching {
+    if (!target || (!switching && _switching)) _heldTabTarget = 0;
+    for (UIKeyCommand *key in self.tabCommands) {
+        BOOL onlyInPicker = key.action == @selector(zedCloseTab:);
+        BOOL before = _tabTarget && (!onlyInPicker || _switching);
+        BOOL after = target && (!onlyInPicker || switching);
+        if (after && !before) [self addKeyCommand:key];
+        if (!after && before) [self removeKeyCommand:key];
+    }
+    _tabTarget = target;
+    _switching = switching;
+}
+
+- (void)zedSwitchTab:(UIKeyCommand *)sender {
+    if (![self zedActive] || !self.tabTarget) return;
+    self.heldTabTarget = self.tabTarget;
+    self.performCommand(sender.modifierFlags & UIKeyModifierShift ? ZedPreviousTab : ZedNextTab, self.tabTarget);
+}
+
+- (void)zedCloseTab:(UIKeyCommand *)sender {
+    if (self.switching && self.tabTarget && [self zedActive]) self.performCommand(ZedCloseTab, self.tabTarget);
+}
+
+- (void)zedFinishSwitch {
+    uint64_t target = self.heldTabTarget;
+    self.heldTabTarget = 0;
+    if (target && [self zedActive]) self.performCommand(ZedReleaseTabs, target);
+}
+
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    for (UIPress *press in presses) {
+        UIKeyboardHIDUsage code = press.key.keyCode;
+        if (code == UIKeyboardHIDUsageKeyboardLeftControl || code == UIKeyboardHIDUsageKeyboardRightControl)
+            [self zedFinishSwitch];
+    }
+    [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    self.heldTabTarget = 0;
+    [super pressesCancelled:presses withEvent:event];
 }
 
 - (void)setInSnippet:(BOOL)value {
@@ -152,6 +203,8 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
         action == @selector(zedBack:) || action == @selector(zedForward:)) {
         return [self zedCanEdit];
     }
+    if (action == @selector(zedSwitchTab:)) return self.tabTarget && [self zedActive];
+    if (action == @selector(zedCloseTab:)) return self.switching && self.tabTarget && [self zedActive];
     if (action == @selector(zedPlaceholder:)) return self.inSnippet && [self zedCanEdit];
     if (action == @selector(zedSelectResult:)) return [self zedCanNavigate];
     return [super canPerformAction:action withSender:sender];
@@ -341,6 +394,12 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
     ];
 
+    controller.tabCommands = @[
+        editorCommand(@"Changer d’onglet", @selector(zedSwitchTab:), @"\t", UIKeyModifierControl),
+        editorCommand(@"Parcourir les onglets en sens inverse", @selector(zedSwitchTab:), @"\t", UIKeyModifierControl | UIKeyModifierShift),
+        editorCommand(@"Fermer la sélection", @selector(zedCloseTab:), UIKeyInputDelete, UIKeyModifierControl),
+    ];
+
     controller.snippetCommands = @[
         editorCommand(@"Champ suivant", @selector(zedPlaceholder:), @"\t", 0),
         editorCommand(@"Champ précédent", @selector(zedPlaceholder:), @"\t", UIKeyModifierShift),
@@ -397,10 +456,11 @@ bool zed_simulate_image_pinch(UIView *view, double scale, double x, double y) {
 }
 #endif
 
-void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet, uint8_t signatures) {
+void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet, uint8_t signatures, bool switching) {
     ZedEditorController *controller = editorController(view);
     if (!controller) return;
     [controller updateNavigation:paletteID signatures:signatures];
+    [controller updateTabs:switching ? paletteID : editorID switching:switching];
     controller.inSnippet = editorID && inSnippet;
     if (!editorID) {
         controller.editorHistory = nil;
@@ -458,13 +518,22 @@ bool zed_insert_editor_text(UIView *view, const char *utf8) {
 
 bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
     ZedEditorController *controller = editorController(view);
-    BOOL palette = command >= ZedPrevious && command <= ZedDismiss;
+    if (command == ZedReleaseTabs) {
+        if (!controller.heldTabTarget) return false;
+        [controller zedFinishSwitch];
+        return true;
+    }
+    BOOL palette = (command >= ZedPrevious && command <= ZedDismiss) ||
+        (controller.switching && command >= ZedNextTab && command <= ZedCloseTab);
     if (!zed_check_editor_commands(view, !palette || controller.zedCanEdit)) return false;
     if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
     SEL action;
     NSString *input;
     UIKeyModifierFlags flags = UIKeyModifierCommand;
     switch (command) {
+        case ZedNextTab: action = @selector(zedSwitchTab:); input = @"\t"; flags = UIKeyModifierControl; break;
+        case ZedPreviousTab: action = @selector(zedSwitchTab:); input = @"\t"; flags = UIKeyModifierControl | UIKeyModifierShift; break;
+        case ZedCloseTab: action = @selector(zedCloseTab:); input = UIKeyInputDelete; flags = UIKeyModifierControl; break;
         case ZedSaveAll: action = @selector(zedSaveAll:); input = @"s"; flags |= UIKeyModifierAlternate; break;
         case ZedSaveAs: action = @selector(zedSaveAs:); input = @"s"; flags |= UIKeyModifierShift; break;
         case ZedNextDiagnostic: action = @selector(zedNextDiagnostic:); input = UIKeyInputF8; flags = 0; break;

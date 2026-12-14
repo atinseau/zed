@@ -5,6 +5,8 @@ pub(super) mod conflicts;
 mod debug_view;
 #[path = "notebook_view.rs"]
 mod notebook_view;
+#[path = "tab_switcher.rs"]
+pub(super) mod tab_switcher;
 #[path = "panes.rs"]
 pub(super) mod panes;
 #[path = "picture.rs"]
@@ -293,6 +295,7 @@ impl Workspace {
                     }
                 }
                 Form::Recents => "Projets récents".into(),
+                Form::SwitchTabs => self.tab_picker_title().into(),
                 Form::QuickOpen => "Ouverture rapide".into(),
                 Form::AddToolchain => "Ajouter un environnement Python".into(),
                 Form::GoToLine => "Aller à la ligne".into(),
@@ -406,7 +409,7 @@ impl Workspace {
         px(
             if matches!(
                 self.form,
-                Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
+                Some(Form::Recents | Form::SwitchTabs | Form::QuickOpen | Form::Symbols | Form::Rename)
             ) || matches!(
                 self.panel,
                 Panel::Environments
@@ -767,6 +770,9 @@ impl Workspace {
         }
         if matches!(self.form, Some(Form::Recents)) {
             return self.recents_panel(panel, header, cx);
+        }
+        if matches!(self.form, Some(Form::SwitchTabs)) {
+            return self.tabs_panel(panel, header, cx);
         }
         if matches!(self.form, Some(Form::QuickOpen)) {
             return self.finder_panel(panel, header, cx);
@@ -2512,6 +2518,7 @@ impl Workspace {
             let control = row();
             #[cfg(target_env = "sim")]
             let control = match command {
+                "tab_switcher::Toggle" => workspace_smoke::agent_diagnostics_smoke::locate("launch-switcher", control),
                 "format" => smoke::market_update_smoke::locate(control, "toml-format"),
                 "check" => smoke::market_update_smoke::locate(control, "toml-check"),
                 _ => control,
@@ -3544,7 +3551,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         if let Some(sheet) = &self.snippet_sheet {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, cx);
+                commands.update(None, 0, false, cx);
             }
             let safe = window.insets().safe_area;
             return self
@@ -3556,7 +3563,7 @@ impl Render for Workspace {
         }
         if let Some(picture) = self.picture.as_mut() {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, cx);
+                commands.update(None, 0, false, cx);
             }
             return picture.render(window, cx);
         }
@@ -3571,7 +3578,7 @@ impl Render for Workspace {
             &self.form
         {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, cx);
+                commands.update(None, 0, false, cx);
             }
             return self
                 .clone_sheet(form, height, cx)
@@ -3612,7 +3619,7 @@ impl Render for Workspace {
                 .get(self.active)
                 .filter(|_| self.accepts_editor_commands(window, cx));
             let filter = self.palette_target(window, cx);
-            commands.update(document, filter, cx);
+            commands.update(document, filter, self.tab_picker.is_some(), cx);
         }
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.
@@ -3993,7 +4000,9 @@ impl Render for Workspace {
                     })
             }));
         }
-        if let Some((page, report)) = self.split_review(wide) {
+        if wide && let Some(preview) = self.switcher_preview(cx) {
+            center = center.child(preview);
+        } else if let Some((page, report)) = self.split_review(wide) {
             center = center.child(self.review_body(page, report, true, cx));
         } else if wide || !show_panel {
             center = center.child(self.editor_view(
@@ -4016,7 +4025,7 @@ impl Render for Workspace {
         let filtering = matches!(
             self.form,
             Some(
-                Form::ActionFilter | Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename
+                Form::ActionFilter | Form::Recents | Form::SwitchTabs | Form::QuickOpen | Form::Symbols | Form::Rename
             )
         );
         let message_full = self.composer.as_ref().is_some_and(|s|s.expanded || compact);
@@ -4039,7 +4048,7 @@ impl Render for Workspace {
                 && show_panel
                 && (matches!(
                     self.form,
-                    Some(Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename)
+                    Some(Form::Recents | Form::SwitchTabs | Form::QuickOpen | Form::Symbols | Form::Rename)
                 ) || self.panel == Panel::Actions
                     && matches!(self.form, Some(Form::Find | Form::ActionFilter)));
             center = center.relative().child(
@@ -4090,6 +4099,7 @@ impl Render for Workspace {
                 },
             ))
             .when(self.tabs.get(self.active).is_some(), |d| {
+                let d = tab_switcher::actions(d, self.tab_picker.is_some(), cx);
                 predictions::actions(panes::actions(d, cx), cx)
                     .capture_action(cx.listener(
                         |w, _: &zed_actions::agent::OpenAgentDiff, win, cx| {
@@ -5077,11 +5087,12 @@ impl Render for Workspace {
                             Some(
                                 Form::ActionFilter
                                     | Form::Recents
+                                    | Form::SwitchTabs
                                     | Form::QuickOpen
                                     | Form::Symbols
                             )
                         ) {
-                            if (!workspace.diagnostic_focus.is_focused(window) && !workspace.ending_focus.is_focused(window) && workspace.palette_target(window, cx) == 0)
+                            if (!workspace.tabs_focus.is_focused(window) && !workspace.diagnostic_focus.is_focused(window) && !workspace.ending_focus.is_focused(window) && workspace.palette_target(window, cx) == 0)
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
                                 return;

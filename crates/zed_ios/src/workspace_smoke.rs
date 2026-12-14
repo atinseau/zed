@@ -7139,9 +7139,9 @@ async fn tab_buttons(
     );
     dispatch_editor_action(view, pane::ActivateNextItem { wrap_around: false }, cx).await?;
     ensure!(view.read_with(cx, |w, _| w.active == 2)?);
-    index_key(view, "ctrl-tab", cx).await?;
+    index_key(view, "alt-cmd-right", cx).await?;
     ensure!(view.read_with(cx, |w, _| w.active == 0)?, "Wrap");
-    index_key(view, "ctrl-shift-tab", cx).await?;
+    index_key(view, "alt-cmd-left", cx).await?;
     ensure!(view.read_with(cx, |w, _| w.active == 2)?, "Wrap back");
     index_key(view, "ctrl-2", cx).await?;
     view.update_in(cx, |w, window, cx| -> Result<()> {
@@ -7395,6 +7395,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-sw-") {
+        return tab_switcher_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-nt-") {
         return new_thread_smoke::run(view, mode, id, cx).await;
@@ -9782,6 +9785,8 @@ pub(super) mod context_smoke;
 pub(super) mod agent_diagnostics_smoke;
 #[path = "thread_mention_smoke.rs"]
 mod thread_mention_smoke;
+#[path = "tab_switcher_smoke.rs"]
+mod tab_switcher_smoke;
 #[path = "new_thread_smoke.rs"]
 mod new_thread_smoke;
 #[path = "queue_smoke.rs"]

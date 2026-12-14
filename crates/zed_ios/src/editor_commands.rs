@@ -41,6 +41,10 @@ pub(super) enum Command {
     CodeActions = 31,
     InlayHints = 32,
     Format = 33,
+    NextTab = 34,
+    PreviousTab = 35,
+    CloseTab = 36,
+    ReleaseTabs = 37,
 }
 
 unsafe extern "C" {
@@ -59,6 +63,7 @@ unsafe extern "C" {
         can_redo: bool,
         in_snippet: bool,
         signatures: u8,
+        switching: bool,
     );
 
     #[cfg(target_env = "sim")]
@@ -114,7 +119,13 @@ impl EditorCommands {
         unsafe { zed_simulate_image_pinch(&self.0, scale, x, y) }
     }
 
-    pub(super) fn update(&self, document: Option<&super::Document>, palette_id: u64, cx: &App) {
+    pub(super) fn update(
+        &self,
+        document: Option<&super::Document>,
+        palette_id: u64,
+        switching: bool,
+        cx: &App,
+    ) {
         // UIKit can validate commands during a GPUI update. Publish the buffer's
         // history at paint time so validation never has to reenter GPUI.
         let (editor_id, can_undo, can_redo, in_snippet) = if let Some(tab) = document {
@@ -141,6 +152,7 @@ impl EditorCommands {
         unsafe {
             zed_update_editor_commands(
                 &self.0, editor_id, palette_id, can_undo, can_redo, in_snippet, signatures,
+                switching,
             )
         }
     }
@@ -219,6 +231,10 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         31 => perform(Command::CodeActions, editor_id),
         32 => perform(Command::InlayHints, editor_id),
         33 => perform(Command::Format, editor_id),
+        34 => perform(Command::NextTab, editor_id),
+        35 => perform(Command::PreviousTab, editor_id),
+        36 => perform(Command::CloseTab, editor_id),
+        37 => perform(Command::ReleaseTabs, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -236,7 +252,7 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 255,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -276,6 +292,10 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::CodeActions, u64::MAX - 31),
             (Command::InlayHints, u64::MAX - 32),
             (Command::Format, u64::MAX - 33),
+            (Command::NextTab, u64::MAX - 34),
+            (Command::PreviousTab, u64::MAX - 35),
+            (Command::CloseTab, u64::MAX - 36),
+            (Command::ReleaseTabs, u64::MAX - 37),
         ]
     );
 }

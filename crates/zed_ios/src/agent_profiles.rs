@@ -154,11 +154,10 @@ impl Workspace {
             .unwrap_or(&EMPTY)
     }
     pub(super) fn profile_policy(&self, edit: bool) -> Result<(String, Allowed)> {
-        let thread = &self
-            .tabs
-            .get(self.active)
-            .context("Ouvrez un fichier")?
-            .thread;
+        self.policy_at(self.active, edit)
+    }
+    pub(super) fn policy_at(&self, index: usize, edit: bool) -> Result<(String, Allowed)> {
+        let thread = &self.tabs.get(index).context("Ouvrez un fichier")?.thread;
         let catalog = self.agent_catalog();
         let id = catalog.id(thread);
         let profile = catalog.get(id).context("Choisissez un profil disponible")?;

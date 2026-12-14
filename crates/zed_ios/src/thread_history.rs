@@ -85,6 +85,9 @@ impl Workspace {
         };
         let thread = &mut tab.thread;
         if thread.private || thread.record.turns.is_empty() {
+            if thread.private {
+                self.advance_queue(owner, cx);
+            }
             return;
         }
         let Some(scope) = thread.namespace.clone() else {
@@ -121,6 +124,9 @@ impl Workspace {
                     thread.failed = result.is_err();
                     if result.is_ok() {
                         thread.record.revision += 1;
+                        w.advance_queue(owner, cx);
+                    } else {
+                        thread.queue.pause("Conversation non enregistrée");
                     }
                     cx.notify();
                 }
@@ -160,6 +166,13 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if tab.thread.queue.first().is_some() {
+            return self.message(
+                "Terminez ou videz la file avant de changer de conversation.",
+                true,
+                cx,
+            );
+        }
         if tab.thread.pending.is_some()
             || tab.thread.proposal.is_some()
             || tab.thread.writing != 0
@@ -347,6 +360,25 @@ impl Workspace {
         let thread = &mut tab.thread;
         if thread.writing > 0 || thread.pending.is_some() || thread.proposal.is_some() {
             return self.message("Terminez la demande en cours.", true, cx);
+        }
+        if thread.queue.first().is_some()
+            && matches!(
+                command,
+                "thread-new"
+                    | "thread-private"
+                    | "thread-archive"
+                    | "thread-delete"
+                    | "thread-filter"
+                    | "thread-history"
+            )
+        {
+            thread.options = false;
+            thread.queue.expanded = true;
+            return self.message(
+                "Terminez ou videz la file avant de changer de conversation.",
+                true,
+                cx,
+            );
         }
         if thread.failed && command != "thread-copy" {
             return self.message("Réessayez l’enregistrement dans Agent.", true, cx);

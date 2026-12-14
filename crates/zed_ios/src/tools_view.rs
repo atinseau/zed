@@ -525,14 +525,25 @@ impl Workspace {
         {
             return output.panel(panel, header, &self.tabs[self.active].thread, cx);
         }
-        let panel = panel.child(self.thread_header(header, cx));
+        let mut panel = panel.child(self.thread_header(header, cx));
+        if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread)
+            && !matches!(self.form, Some(Form::Follow(_)))
+            && t.proposal.is_none() && !t.options
+            && (t.pending.is_some() || t.queue.first().is_some())
+        {
+            panel = panel.child(self.queue_bar(t, cx));
+            if t.queue.expanded && t.queue.first().is_some()
+                && t.pending.as_ref().is_none_or(|p| p.permission.is_none())
+            {
+                return self.queue_list(panel, t, cx);
+            }
+        }
         let mut list = div()
             .id("agent-thread")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .py_1();
-        let mut panel = panel;
         if let Some(tab) = self.tabs.get(self.active) {
             let thread = &tab.thread;
             if let Some(change) = &thread.proposal {

@@ -13,6 +13,8 @@ use crate::{
 mod agent;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "agent_queue.rs"]
+mod agent_queue;
 #[path = "agent_profiles.rs"]
 pub(crate) mod agent_profiles;
 #[path = "debug.rs"]
@@ -267,6 +269,7 @@ enum Form {
     ThreadDelete(String, String),
     AgentProfile(String, bool),
     Prompt(bool),
+    Follow(agent_queue::Composer),
     Provider,
     Model,
     ActionFilter,
@@ -681,6 +684,7 @@ impl Workspace {
             Form::ThreadFilter(_) => "Titre, chemin ou contenu",
             Form::Trash(..) | Form::TrashList(_) | Form::ThreadDelete(..) => "",
             Form::AgentProfile(..) => "Nom du profil",
+            Form::Follow(_) => "Message suivant",
             Form::Prompt(false) => "Question sur le fichier actif",
             Form::Prompt(true) => "Modification souhaitée",
             Form::Provider => "URL complète de chat/completions",
@@ -885,8 +889,13 @@ impl Workspace {
             } else {
                 self.compact_panel || self.tabs.is_empty()
             };
+        let follow = match self.form {
+            Some(Form::Follow(c)) => Some(c.owner),
+            _=>None,
+        };
         self.form = None;
         self.input_events = None;
+        if let Some(owner)=follow { self.advance_queue(owner,cx); }
         self.notice.clear();
         if focus_tree {
             window.focus(&self.tree_focus, cx);
@@ -1110,11 +1119,13 @@ impl Workspace {
             Form::AgentProfile(id, duplicate) => {
                 self.name_profile(id, duplicate, text, window, cx)?
             }
+            Form::Follow(composer) => self.submit_follow(composer,text,false,window,cx)?,
             Form::Prompt(edit) => {
                 self.ask_agent(text, edit, cx)?;
                 self.dismiss(window, cx);
             }
             Form::Provider | Form::Model => {
+                self.require_empty_queues()?;
                 self.settings.require_readable()?;
                 if matches!(form, Form::Provider) {
                     agent::endpoint(&text)?;
@@ -1320,8 +1331,15 @@ impl Workspace {
         self.open_project(Project::local(name), window, cx);
     }
 
+    fn require_empty_queues(&self) -> Result<()> {
+        if let Some(tab) = self.tabs.iter().find(|t| t.thread.queue.first().is_some()) {
+            anyhow::bail!("{} · Terminez ou videz la file de l’agent", tab.tab_title());
+        }
+        Ok(())
+    }
     fn can_switch(&self) -> Result<()> {
         ensure!(!self.busy, "Transfert en cours");
+        self.require_empty_queues()?;
         ensure!(
             !self.tabs.iter().any(|tab| tab.dirty),
             "Enregistrez les onglets modifiés avant de changer de projet"
@@ -1818,6 +1836,14 @@ impl Workspace {
     }
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].thread.queue.first().is_some() {
+            self.activate(index, window, cx);
+            self.tabs[index].thread.queue.expanded = true;
+            self.tabs[index].thread.output = None;
+            self.show_review(window, cx);
+            self.message("Terminez ou videz la file avant de fermer l’onglet.", true, cx);
             return;
         }
         if self.tabs[index].dirty {
@@ -3330,6 +3356,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-shift-p", ShowActions, None),
     ]);
     view::preview::embedded::bind(cx);
+    agent_queue::bind(cx);
     view::thread_search::bind(cx);
 
     if modal {

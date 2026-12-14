@@ -19,6 +19,7 @@ struct Live {
 
 #[derive(Default)]
 pub(super) struct Thread {
+    pub queue: crate::message_queue::Queue,
     pub output: Option<view::thread_search::Output>,
     pub record: crate::thread_store::Record,
     pub library: Option<thread_history::Library>,
@@ -47,6 +48,8 @@ pub(super) struct Thread {
 }
 
 pub(super) struct Pending {
+    pub stamp: [u8; 32],
+    pub queued: Option<crate::message_queue::Entry>,
     pub id: uuid::Uuid,
     pub prompt: String,
     pub edit: bool,
@@ -259,13 +262,14 @@ fn run_request(
                 live.text.clear();
                 live.permission = Some(Permission::new(call.query, decision));
             }
-            let content = response
-                .await
-                .context("Lecture annulée")?
-                .unwrap_or_else(|| {
-                    "Permission denied by user. Do not retry this request.".to_owned()
-                });
+            let (content, steer) = response.await.context("Lecture annulée")?;
+            let content = content.unwrap_or_else(|| {
+                "Permission denied by user. Do not retry this request.".to_owned()
+            });
             messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
+            if let Some(text) = steer {
+                messages.push(json!({"role":"user","content":text}));
+            }
         }
     };
     let response = runtime.block_on(async move {
@@ -373,8 +377,17 @@ impl Workspace {
         cx.notify();
     }
 
+    #[cfg(target_env = "sim")]
     fn agent_inputs(&self, edit: bool, cx: &App) -> Result<(Vec<Input>, Vec<gpui::EntityId>)> {
-        let owner = self.tabs.get(self.active).context("Ouvrez un fichier")?;
+        self.inputs_at(self.active, edit, cx)
+    }
+    pub(super) fn inputs_at(
+        &self,
+        index: usize,
+        edit: bool,
+        cx: &App,
+    ) -> Result<(Vec<Input>, Vec<gpui::EntityId>)> {
+        let owner = self.tabs.get(index).context("Ouvrez un fichier")?;
         let mut targets = vec![owner.editor.entity_id()];
         targets.extend_from_slice(&owner.thread.attachments);
         let mut documents = Vec::new();
@@ -417,19 +430,27 @@ impl Workspace {
         edit: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.send_at(self.active, prompt, edit, agent_queue::Dispatch::Normal, cx)
+    }
+    pub(super) fn send_at(
+        &mut self,
+        index: usize,
+        prompt: String,
+        edit: bool,
+        how: agent_queue::Dispatch,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         ensure!(
             !prompt.is_empty() && prompt.len() <= 4096,
             "Saisissez une demande de 4 Kio maximum"
         );
-        let (profile, allowed) = self.profile_policy(edit)?;
-        let (documents, targets) = self.agent_inputs(edit, cx)?;
+        let (profile, allowed) = self.policy_at(index, edit)?;
+        let (documents, targets) = self.inputs_at(index, edit, cx)?;
+        let stamp = self.agent_stamp(&profile, &allowed, &documents, &targets)?;
         let namespace = self.agent_scope();
-        let tab = self
-            .tabs
-            .get_mut(self.active)
-            .context("Ouvrez un fichier")?;
+        let tab = self.tabs.get_mut(index).context("Ouvrez un fichier")?;
         ensure!(
-            tab.thread.pending.is_none()
+            (tab.thread.pending.is_none() || how.interrupts())
                 && tab.thread.proposal.is_none()
                 && tab.thread.record.review.is_empty(),
             "Terminez la demande précédente"
@@ -461,6 +482,21 @@ impl Workspace {
             tab.thread.namespace = Some(scope);
         }
         let url = endpoint(self.settings.endpoint())?;
+        let queued = if let agent_queue::Dispatch::Queued(key) = how {
+            let item = tab
+                .thread
+                .queue
+                .get(key)
+                .context("Message indisponible")?
+                .clone();
+            ensure!(
+                item.stamp == stamp,
+                "Fichier ou profil modifié. Révisez le message avant l’envoi."
+            );
+            Some(item)
+        } else {
+            None
+        };
         let id = uuid::Uuid::new_v4();
         tab.thread.rejected = None;
         tab.thread.review_menu = false;
@@ -486,7 +522,15 @@ impl Workspace {
         tab.thread.retry = None;
         let (cancel, stop) = oneshot::channel();
         tab.thread.output = None;
+        if let agent_queue::Dispatch::Queued(key) = how {
+            tab.thread.queue.remove(key);
+        }
+        tab.thread.queue.paused = None;
+        // Replacing a generation drops its cancellation sender. Both worker
+        // callbacks also check the request UUID before touching this thread.
         tab.thread.pending = Some(Pending {
+            stamp,
+            queued,
             id,
             prompt: prompt.clone(),
             edit,
@@ -508,7 +552,8 @@ impl Workspace {
                 let _ = send.send(run_request(input, streaming, allowed, output, stop));
             })
         {
-            tab.thread.pending = None;
+            let entry = tab.thread.pending.take().and_then(|p| p.queued);
+            tab.thread.queue.failed(entry);
             return Err(error.into());
         }
         // Cap repaint frequency independently of token and transport boundaries.
@@ -565,7 +610,10 @@ impl Workspace {
                 else {
                     return;
                 };
-                tab.thread.pending = None;
+                let Some(pending) = tab.thread.pending.take() else {
+                    return;
+                };
+                let prompt = pending.prompt;
                 match answer {
                     Ok((answer, proposal)) => {
                         tab.thread.proposal = proposal.map(|review| Proposal {
@@ -587,7 +635,8 @@ impl Workspace {
                     Err(error) => {
                         tab.thread.output = None;
                         tab.thread.error = error.to_string();
-                        tab.thread.retry = Some((prompt, edit));
+                        tab.thread.retry = pending.queued.is_none().then_some((prompt, edit));
+                        tab.thread.queue.failed(pending.queued);
                     }
                 }
                 cx.notify();
@@ -608,6 +657,7 @@ impl Workspace {
             && let Some(pending) = tab.thread.pending.take()
         {
             tab.thread.output = None;
+            tab.thread.queue.pause("Arrêt manuel");
             tab.thread.retry = Some((pending.prompt, pending.edit));
             tab.thread.error = "Demande arrêtée".into();
             cx.notify();

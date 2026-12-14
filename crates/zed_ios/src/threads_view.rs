@@ -237,7 +237,7 @@ impl Workspace {
                 false,
             ));
         }
-        if t.proposal.is_none() && t.pending.is_none() {
+        if t.proposal.is_none() && t.pending.is_none() && t.queue.first().is_none() {
             if t.writing != 0 {
                 header = header.child(
                     label("Enregistrement…")

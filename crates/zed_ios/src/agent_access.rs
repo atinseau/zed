@@ -69,7 +69,7 @@ pub(super) struct Permission {
     pub id: Uuid,
     pub query: Query,
     pub state: State,
-    reply: oneshot::Sender<Option<String>>,
+    reply: oneshot::Sender<(Option<String>, Option<String>)>,
     cancel: Cancel,
     links: Vec<crate::agent_search::Link>,
 }
@@ -83,7 +83,7 @@ pub(super) enum State {
     Failed(String),
 }
 impl Permission {
-    pub fn new(query: Query, reply: oneshot::Sender<Option<String>>) -> Self {
+    pub fn new(query: Query, reply: oneshot::Sender<(Option<String>, Option<String>)>) -> Self {
         Self {
             id: Uuid::new_v4(),
             query,
@@ -280,6 +280,7 @@ impl Workspace {
             );
             return;
         }
+        let steer = self.steer_for_tool(cx);
         let thread = &mut self.tabs[self.active].thread;
         let Some(p) = thread.pending.as_mut() else {
             return;
@@ -304,7 +305,21 @@ impl Workspace {
             ),
             _ => (None, format!("Refusé · {tool}\n{}", a.query.label())),
         };
-        if a.reply.send(decision.clone()).is_ok() {
+        if a.reply
+            .send((
+                decision.clone(),
+                steer.as_ref().map(|(_, text)| text.clone()),
+            ))
+            .is_ok()
+        {
+            if let Some((id, text)) = steer {
+                thread.queue.remove(id);
+                p.prompt.push_str("\n\n");
+                p.prompt.push_str(&text);
+                if let Some(entry) = &mut p.queued {
+                    entry.text.clone_from(&p.prompt);
+                }
+            }
             if share {
                 thread.links.extend(a.links);
             }

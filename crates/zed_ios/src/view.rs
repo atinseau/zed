@@ -17,6 +17,8 @@ mod repl_view;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path = "queue_view.rs"]
+mod queue_view;
 #[path = "thread_search.rs"]
 pub(super) mod thread_search;
 #[path = "toolchain_view.rs"]
@@ -251,6 +253,9 @@ impl Workspace {
                         "Renommer le profil".into()
                     }
                 }
+                Form::Follow(c) if c.message.is_some() => "Modifier le message".into(),
+                Form::Follow(c) if c.edit => "Modification à suivre".into(),
+                Form::Follow(_) => "Question à suivre".into(),
                 Form::Prompt(true) => "Proposer une modification".into(),
                 Form::Prompt(false) => "Interroger l’agent".into(),
                 Form::RenameEntry(s) => {
@@ -542,6 +547,18 @@ impl Workspace {
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
             if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
+                if t.pending.is_some() || t.queue.first().is_some() {
+                    push("Agent · Ajouter une question à la file",PanelAction::File("queue-add"));
+                    if self.profile_policy(true).is_ok() {
+                        push("Agent · Ajouter une modification à la file",PanelAction::File("queue-edit-file"));
+                    }
+                }
+                if let Some(entry)=t.queue.first(){
+                    for &(key,title) in agent_queue::ACTIONS{
+                        if entry.edit && key=="agent::ToggleSteerFirstQueuedMessage" {continue;}
+                        push(title,PanelAction::File(key));
+                    }
+                }
                 if t.can_read() {
                     push("Agent · Ouvrir le fil en Markdown", PanelAction::File("thread-markdown"));
                     for &(key, title) in thread_search::COMMANDS {
@@ -2281,6 +2298,10 @@ impl Workspace {
             "branches" => self.branch_action(branch_switch::Intent::Open, window, cx),
             "rename-branch" => self.branch_action(branch_switch::Intent::Rename(None), window, cx),
             "copy-branch" => self.branch_action(branch_switch::Intent::Copy, window, cx),
+            key if key.starts_with("queue-") || agent_queue::ACTIONS.iter().any(|(name,_)|*name==key)=>{
+                self.show_review(window,cx);
+                self.queue_action(key,None,window,cx)
+            }
             key if key.starts_with("thread-") => self.thread_command(key, window, cx),
             "clone" => self.begin_clone(window, cx),
             "fetch" => self.open_remotes(SyncMode::Fetch, false, window, cx),
@@ -2895,6 +2916,13 @@ impl Workspace {
                 "Faire confiance"
             }
             Form::AgentProfile(..) => "Enregistrer",
+            Form::Follow(composer) => {
+                let name=self.tabs.get(self.active).map_or("",|t|t.tab_title());
+                prompt=prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal()
+                    .child(format!("{name} · {} · {}",self.settings.model(), self.settings.endpoint())))
+                    .child(row().justify_between().child(label("Après la réponse")).child(button(cx,"send-now","fast_forward","Envoyer maintenant",BLUE,|w,win,cx|w.send_immediately(win,cx))));
+                if composer.message.is_some() {"Valider"}else{"Ajouter"}
+            }
             Form::Prompt(_) => {
                 prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
                     format!(
@@ -3291,6 +3319,12 @@ impl Workspace {
                     )),
             );
         }
+        if matches!(form,Form::Follow(_) | Form::Prompt(_)) {
+            prompt=prompt.key_context("DuoComposer").capture_action(cx.listener(|w,_:&agent_queue::SendImmediately,win,cx|{
+                cx.stop_propagation();
+                w.send_immediately(win,cx);
+            }));
+        }
         let mut bar = row().gap_2();
         if !matches!(
             form,
@@ -3632,7 +3666,7 @@ impl Render for Workspace {
             && self.panel == Panel::Agent
             && (!wide
                 || field_focused
-                || ((readable || reviewing) && self.agent_focus.is_focused(window))
+                || ((readable || reviewing || thread.is_some_and(|t| t.pending.is_some() || t.queue.first().is_some())) && self.agent_focus.is_focused(window))
                 || self
                     .tabs
                     .get(self.active)
@@ -3701,7 +3735,7 @@ impl Render for Workspace {
                 .get(self.active)
                 .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
             center = center.child(panel.when(agent_panel, |p| {
-                p.when(readable, |p| thread_search::listen(p, cx, searching))
+                queue_view::listen(p,cx).when(readable, |p| thread_search::listen(p, cx, searching))
                     .track_focus(&self.agent_focus)
                     .key_context(if searching {
                         "DuoAgent DuoThreadSearch"

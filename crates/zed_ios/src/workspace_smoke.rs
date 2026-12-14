@@ -7361,6 +7361,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-mq-") {
+        return queue_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-om-") {
         return thread_markdown_smoke::run(view, mode, id, cx).await;
     }
@@ -9708,6 +9711,8 @@ pub(super) mod profile_smoke;
 mod repl_smoke;
 #[path = "review_smoke.rs"]
 pub(super) mod review_smoke;
+#[path = "queue_smoke.rs"]
+pub(super) mod queue_smoke;
 #[path = "thread_markdown_smoke.rs"]
 pub(super) mod thread_markdown_smoke;
 #[path = "saved_tool_smoke.rs"]

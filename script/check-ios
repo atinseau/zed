@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+
+# Checks that Zed compiles for iOS devices and the iOS simulator.
+#
+# Requires Xcode, cmake, and the iOS Rust targets:
+#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+#
+# Extra arguments are passed to `cargo check`, e.g. `script/check-ios --keep-going`.
+
+set -euo pipefail
+
+if [[ "$(uname)" != "Darwin" ]]; then
+    echo "Error: building for iOS requires macOS and Xcode."
+    exit 1
+fi
+
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+
+for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+    set -x
+    "${CARGO:-cargo}" check --package zed --target "$target" "$@"
+    { set +x; } 2>/dev/null
+done

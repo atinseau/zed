@@ -301,11 +301,15 @@ impl Render for ModalLayer {
             .child(
                 v_flex()
                     .h(px(0.0))
+                    .w_full()
+                    .px_2()
                     .top_20()
                     .items_center()
                     .track_focus(&active_modal.focus_handle)
                     .child(
+                        // Modals have fixed widths, which can exceed a narrow window.
                         h_flex()
+                            .max_w_full()
                             .occlude()
                             .child(active_modal.modal.view())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {

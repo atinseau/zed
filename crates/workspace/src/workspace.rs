@@ -18140,6 +18140,80 @@ mod tests {
         }
     }
 
+    struct WideTestModal(FocusHandle);
+
+    impl EventEmitter<DismissEvent> for WideTestModal {}
+
+    impl Focusable for WideTestModal {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl ModalView for WideTestModal {}
+
+    impl Render for WideTestModal {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            // Like the Restricted Mode prompt, a 40 rem alert with wrapping text and buttons.
+            ui::AlertModal::new("wide-test-modal")
+                .width(rems(40.))
+                .track_focus(&self.0)
+                .title("Unrecognized Project")
+                .child(Label::new(
+                    "Restricted Mode prevents project settings from being applied and \
+                     language servers from running until you trust this folder.",
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .debug_selector(|| "wide-test-modal-content".into()),
+                )
+                .footer(
+                    h_flex()
+                        .debug_selector(|| "wide-test-modal-footer".into())
+                        .p_3()
+                        .gap_1()
+                        .justify_end()
+                        .child(Button::new("restricted", "Stay in Restricted Mode"))
+                        .child(Button::new("trust", "Trust and Continue")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    async fn test_modal_fits_in_narrow_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |_, cx| WideTestModal(cx.focus_handle()));
+        });
+        cx.run_until_parked();
+        let content = cx.debug_bounds("wide-test-modal-content").unwrap();
+        assert!(
+            content.size.width > px(466.),
+            "modal content is {:?} wide",
+            content.size.width
+        );
+
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        cx.run_until_parked();
+        for selector in ["wide-test-modal-content", "wide-test-modal-footer"] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(466.),
+                "{selector} spans {:?} to {:?}",
+                bounds.left(),
+                bounds.right()
+            );
+        }
+    }
+
     // Registers its focus handle as a reopenable picker on construction, like a real
     // `Picker` does, so the modal layer recognizes it by focus identity.
     struct ReopenableTestModal(FocusHandle);

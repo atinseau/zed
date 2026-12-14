@@ -5237,8 +5237,8 @@ impl ProjectPanel {
     }
 
     fn is_copy_modifier_set(modifiers: &Modifiers) -> bool {
-        cfg!(target_os = "macos") && modifiers.alt
-            || cfg!(not(target_os = "macos")) && modifiers.control
+        cfg!(any(target_os = "macos", target_os = "ios")) && modifiers.alt
+            || cfg!(not(any(target_os = "macos", target_os = "ios"))) && modifiers.control
     }
 
     fn file_drag_paths_for_selections(

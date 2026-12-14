@@ -211,7 +211,8 @@ pub(crate) fn to_esc_str(
     }
 
     // Handling alt keys. These work for single ASCII characters.
-    if (!cfg!(target_os = "macos") || option_as_meta)
+    // Apple keyboards type characters with Option unless it acts as Meta.
+    if (!cfg!(any(target_os = "macos", target_os = "ios")) || option_as_meta)
         && keystroke.modifiers.alt
         && keystroke.key.is_ascii()
         && keystroke.key.len() == 1

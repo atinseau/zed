@@ -759,6 +759,7 @@ impl Workspace {
         let panel = div()
             .flex()
             .flex_col()
+            .min_h_0()
             .bg(rgb(PANEL))
             .border_r_1()
             .border_color(rgb(LINE))
@@ -1326,7 +1327,7 @@ impl Workspace {
                     let moving = self.entry_history.cut().is_some_and(|s| s.path == path);
                     let open = row()
                         .id(("entry", index))
-                        .h(px(44.))
+                        .h(px(entry_open::ROW_HEIGHT))
                         .flex_1()
                         .min_w_0()
                         .gap_1()
@@ -1344,7 +1345,7 @@ impl Workspace {
                             w.choose(path.clone(), folder, window, cx)
                         }));
                     let controls = row()
-                        .h(px(44.))
+                        .h(px(entry_open::ROW_HEIGHT))
                         .when(selected, |r| r.bg(rgb(SELECT)))
                         .child(open)
                         .child(
@@ -1363,7 +1364,7 @@ impl Workspace {
                                     }
                                 },
                             )
-                            .size(px(44.)),
+                            .size(px(entry_open::ROW_HEIGHT)),
                         );
                     #[cfg(target_env = "sim")]
                     let controls = if index == 0 {
@@ -4040,7 +4041,9 @@ impl Render for Workspace {
                 cx,
             ));
         }
-        let mut surface = div().flex().flex_col().flex_1().min_w_0().child(top);
+        // With top navigation this is a vertical flex child. A long sidebar
+        // must scroll inside it instead of stretching it to the list height.
+        let mut surface = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(top);
         if !rail && !top_nav && self.menu_open {
             surface = surface.child(self.navigation(None, show_panel, false, cx));
         }

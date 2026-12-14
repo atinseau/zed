@@ -134,23 +134,76 @@ async fn visible_pair(view: &View, mode: &str, direction: &str, cx: &mut Cx) -> 
     anyhow::bail!("hidden split {direction} {last:?}")
 }
 
+async fn stable_list(view: &View, cx: &mut Cx) -> Result<usize> {
+    let mut previous = None;
+    let mut stable = 0;
+    for _ in 0..55 {
+        pause(cx, 50).await;
+        let (keyboard, height, row) = view.update_in(cx, |w, win, _| -> Result<_> {
+            let scroll = &w.file_scroll;
+            let index = w.tree_index().context("missing selection")?;
+            ensure!(
+                scroll.bounds().bottom()
+                    <= win.viewport_size().height - win.insets().safe_area.bottom + px(1.),
+                "File list extends beyond the safe area: {:?} in {:?}",
+                scroll.bounds(),
+                win.viewport_size()
+            );
+            Ok((
+                view::keyboard_area(win),
+                scroll.bounds().size.height,
+                scroll
+                    .bounds_for_item(w.tree_row(index))
+                    .context("missing row")?
+                    .size
+                    .height,
+            ))
+        })??;
+        if keyboard <= px(50.) && previous == Some(height) && row > px(0.) {
+            stable += 1;
+            if stable >= 8 {
+                return Ok(((height / row).round() as usize / 2).max(1));
+            }
+        } else {
+            stable = 0;
+        }
+        previous = Some(height);
+    }
+    anyhow::bail!("file list did not settle {previous:?}")
+}
+
 async fn scroll(view: &View, cx: &mut Cx) -> Result<()> {
+    // Do not race a transient notice that resizes the file list.
+    view.update_in(cx, |w, _, cx| {
+        w.notice.clear();
+        cx.notify();
+    })?;
     select(view, "module-25.py", cx).await?;
     let original = view.read_with(cx, |w, _| w.tree_index())?.context("row")?;
-    key(view, "pagedown", cx).await?;
+    let step = stable_list(view, cx).await?;
+    picker_keystroke(view, "pagedown", cx).await?;
+    pause(cx, 160).await;
+    let (position, bounds) = view.read_with(cx, |w, _| (w.tree_index(), w.file_scroll.bounds()))?;
     ensure!(
-        view.read_with(cx, |w, _| w.tree_index().is_some_and(|i| i > original))?,
-        "page down"
+        position == Some(original + step),
+        "page down {position:?} expected {original} + {step}, {bounds:?}"
     );
     key(view, "pageup", cx).await?;
+    ensure!(
+        view.read_with(cx, |w, _| w.tree_index())? == Some(original),
+        "page up"
+    );
     view.update_in(cx, |w, win, cx| {
         w.toggle_modal(modal::EditingMode::Vim, win, cx)
     })?;
     select(view, "module-25.py", cx).await?;
-    key(view, "ctrl-d", cx).await?;
+    let step = stable_list(view, cx).await?;
+    picker_keystroke(view, "ctrl-d", cx).await?;
+    pause(cx, 160).await;
+    let (position, bounds) = view.read_with(cx, |w, _| (w.tree_index(), w.file_scroll.bounds()))?;
     ensure!(
-        view.read_with(cx, |w, _| w.tree_index().is_some_and(|i| i > original))?,
-        "Vim Ctrl-D"
+        position == Some(original + step),
+        "Vim Ctrl-D {position:?} expected {original} + {step}, {bounds:?}"
     );
     key(view, "ctrl-u", cx).await?;
     for (key_name, fraction) in [("t", 0.), ("z", 0.5), ("b", 1.)] {
@@ -159,10 +212,7 @@ async fn scroll(view: &View, cx: &mut Cx) -> Result<()> {
         view.read_with(cx, |w, _| -> Result<()> {
             let scroll = &w.file_scroll;
             let index = w.tree_index().context("lost row")?;
-            ensure!(
-                index.abs_diff(original) <= 1,
-                "half page {index} vs {original}"
-            );
+            ensure!(index == original, "half page {index} vs {original}");
             let item = scroll
                 .bounds_for_item(w.tree_row(index))
                 .context("bounds")?;

@@ -3,6 +3,8 @@ use gpui::EntityId;
 use preview::embedded::Kind;
 use workspace::SplitDirection;
 
+pub(super) const ROW_HEIGHT: f32 = 44.;
+
 actions!(
     project_panel,
     [
@@ -80,12 +82,9 @@ impl Workspace {
         let Some(index) = self.tree_index() else {
             return;
         };
-        let first = self.file_scroll.top_item().max(self.tree_row(0));
-        let last = self
-            .file_scroll
-            .bottom_item()
-            .min(self.tree_row(self.entries.len() - 1));
-        let count = (last + 1).saturating_sub(first);
+        // Use the capacity of the viewport. Partially intersecting rows at
+        // either edge must not change the step between Ctrl-D and Ctrl-U.
+        let count = (self.file_scroll.bounds().size.height / px(ROW_HEIGHT)).round() as usize;
         let distance = (count / 2).max(1);
         let target = if down {
             (index + distance).min(self.entries.len() - 1)

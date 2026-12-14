@@ -23,6 +23,8 @@ mod snippets_view;
 mod task_view;
 #[path="market_versions_view.rs"]
 mod market_versions_view;
+#[path = "branch_context.rs"]
+pub(super) mod branch_context;
 #[path = "context_view.rs"]
 mod context_view;
 #[path = "composer_view.rs"]

@@ -65,6 +65,7 @@ impl Workspace {
         Sources {
             files,
             diagnostics: None,
+            branch: None,
             threads: Vec::new(),
             history: true,
         }
@@ -114,6 +115,10 @@ impl Workspace {
             size <= MAX_BYTES,
             "Pièces jointes trop longues (32 Kio au total)"
         );
+        if let Some(patch) = &sources.branch {
+            ensure!(!edit, "Détachez le diff avant de modifier des fichiers");
+            ensure!(patch.scope == self.agent_scope()?, "Destination modifiée · retirez le diff");
+        }
         if !sources.threads.is_empty() {
             sources.check_threads(&self.agent_scope()?, &owner.thread.record.id)?;
         }

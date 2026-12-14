@@ -7,7 +7,14 @@ pub(in crate::ios) use review::{Review, listen};
 
 actions!(
     git,
-    [Diff, DiffHead, CompareWithBranch, ToggleDiffBase, Add]
+    [
+        Diff,
+        DiffHead,
+        CompareWithBranch,
+        ToggleDiffBase,
+        Add,
+        ReviewDiff
+    ]
 );
 
 #[derive(
@@ -100,7 +107,12 @@ impl Workspace {
         self.load_comparison(base, cx);
     }
 
-    fn review_caption(&self, page: &Comparison, report: &source_control::Report) -> gpui::Div {
+    fn review_caption(
+        &self,
+        page: &Comparison,
+        report: &source_control::Report,
+        cx: &Cx,
+    ) -> gpui::Div {
         let mut body = div().flex_none();
         let caption = match &page.query.base {
             Base::Staged => "HEAD → index".to_owned(),
@@ -122,6 +134,24 @@ impl Workspace {
             ),
         };
         body = body.child(note(caption, BLUE));
+        if matches!(page.query.base, Base::Branch { .. } | Base::DefaultBranch) && page.total > 0 {
+            let item = div().child(
+                button(
+                    cx,
+                    "branch-review",
+                    "zed_agent",
+                    "Revoir avec l’Agent",
+                    BLUE,
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(ReviewDiff), cx);
+                    },
+                )
+                .h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let item = workspace_smoke::agent_diagnostics_smoke::locate("branch-review", item);
+            body = body.child(item);
+        }
         if self.tabs.iter().any(|t| t.dirty) {
             body = body.child(note("Les brouillons non enregistrés sont exclus.", ORANGE));
         }
@@ -260,7 +290,7 @@ impl Workspace {
                 .h(px(44.)),
             );
         let mut panel = panel.child(header);
-        let mut intro = self.review_caption(page, report);
+        let mut intro = self.review_caption(page, report, cx);
         let mut choices = row().px_1();
         for (i, (caption, target)) in [
             ("HEAD", Base::Head),

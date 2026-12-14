@@ -58,6 +58,9 @@ impl Workspace {
         };
         let mention = draft.trim_end().ends_with("@diagnostics") && self.has_diagnostic_context();
         let thread = draft.trim_end().ends_with("@thread");
+        let diff = draft.trim_end().ends_with("@diff")
+            && self.git_supported()
+            && session.is_some_and(|s| !s.edit && s.sources.branch.is_none());
         let details = if size > limit {
             format!("Trop long · {size} / {limit} octets")
         } else {
@@ -112,7 +115,9 @@ impl Workspace {
                     cx,
                     "pick-context",
                     "paperclip",
-                    if thread {
+                    if diff {
+                        "@Diff"
+                    } else if thread {
                         "@Fil"
                     } else if mention {
                         "@Diagnostics"
@@ -122,7 +127,9 @@ impl Workspace {
                     BLUE,
                     move |w, win, cx| {
                         w.open_context(false, win, cx);
-                        if thread {
+                        if diff {
+                            w.load_branch_context(true, win, cx);
+                        } else if thread {
                             w.show_mentions(win, cx);
                         } else if mention {
                             w.load_diagnostic_context(win, cx);

@@ -108,6 +108,14 @@ pub(in crate::ios) fn listen(panel: gpui::Div, cx: &Cx) -> gpui::Div {
         };
     }
     panel
+        .on_action(cx.listener(|w, _: &ReviewDiff, win, cx| w.load_branch_context(false, win, cx)))
+        .on_action(cx.listener(
+            |w, action: &zed_actions::agent::ReviewBranchDiff, win, cx| {
+                if let Err(error) = w.prepare_branch_review(action, win, cx) {
+                    w.message(error.to_string(), true, cx);
+                }
+            },
+        ))
         .on_action(navigate!(FirstEntry, First))
         .on_action(navigate!(LastEntry, Last))
         .on_action(navigate!(PreviousEntry, Previous))
@@ -263,7 +271,7 @@ impl Workspace {
             .bg(rgb(PANEL))
             .child(header);
         if !wide {
-            view = view.child(self.review_caption(page, report));
+            view = view.child(self.review_caption(page, report, cx));
         }
         let owner = cx.weak_entity();
         let indices = range(page, selected);

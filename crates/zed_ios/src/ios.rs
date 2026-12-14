@@ -3188,6 +3188,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-2", view::git_tabs::ActivateHistoryTab, Some("DuoGit")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
         KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && changes")),
+        KeyBinding::new("cmd-alt-g r", view::comparison_view::ReviewDiff, Some("DuoGit && comparison")),
         KeyBinding::new("cmd-up", view::git_panel::FirstEntry, Some("DuoGit && comparison")),
         KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && changes")),
         KeyBinding::new("cmd-down", view::git_panel::LastEntry, Some("DuoGit && comparison")),

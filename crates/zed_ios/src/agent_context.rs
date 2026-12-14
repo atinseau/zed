@@ -9,9 +9,54 @@ pub struct Sources {
     pub files: Vec<Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchAttachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadAttachment>,
     pub history: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BranchAttachment {
+    pub scope: String,
+    pub base: String,
+    pub uri: String,
+    pub text: String,
+}
+
+impl BranchAttachment {
+    pub fn label(&self) -> String {
+        let count = self
+            .text
+            .lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .count();
+        let base = &self.base;
+        match count {
+            0 => format!("Diff · {base}"),
+            1 => format!("Diff · {base} · 1 fichier"),
+            _ => format!("Diff · {base} · {count} fichiers"),
+        }
+    }
+
+    pub fn new(scope: String, base: String, text: String) -> Result<Self> {
+        ensure!(
+            !base.is_empty() && base.len() <= 1024 && !base.chars().any(char::is_control),
+            "Branche incorrecte"
+        );
+        ensure!(
+            !text.trim().is_empty() && text.len() <= crate::agent_review::MAX_BYTES,
+            "Diff vide ou supérieur à 32 Kio"
+        );
+        let mut uri = url::Url::parse("zed:///agent/git-diff")?;
+        uri.query_pairs_mut().append_pair("base", &base);
+        Ok(Self {
+            scope,
+            base,
+            uri: uri.into(),
+            text,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -354,6 +399,7 @@ impl Sources {
     pub fn extra_bytes(&self) -> usize {
         self.threads.iter().map(|t| t.text.len()).sum::<usize>()
             + self.diagnostics.as_ref().map_or(0, |d| d.text.len())
+            + self.branch.as_ref().map_or(0, |patch| patch.text.len())
     }
     pub fn check_threads(&self, scope: &str, current: &str) -> Result<()> {
         for (index, t) in self.threads.iter().enumerate() {

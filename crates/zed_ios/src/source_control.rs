@@ -41,6 +41,7 @@ pub enum Command {
     Stashes(stash::Query),
     Stash { operation: stash::Operation, dirty: Vec<String> },
     Compare(comparison::Query),
+    ReviewBranch(comparison::Query),
     CompareAt {
         path: String,
         staged: bool,
@@ -110,6 +111,8 @@ pub struct Report {
     pub log: Option<history::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<comparison::Comparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_patch: Option<comparison::BranchPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<blame::Source>,
     #[serde(skip)]
@@ -467,6 +470,14 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
     }
     if let Remotes(mode) = request.command {
         current.sync = Some(sync::panel(&repo, &current, mode)?);
+        return Ok(current);
+    }
+    if let ReviewBranch(query) = request.command {
+        ensure!(request.revision == current.revision, "Le dépôt a changé. Actualisez Git.");
+        let patch = comparison::branch_patch(&repo, &current, &query)?;
+        ensure!(snapshot(&repo)?.revision == current.revision, "Le dépôt a changé pendant la lecture.");
+        current.branch_patch = Some(patch);
+        ensure!(serde_json::to_vec(&current)?.len() < LIMIT as usize - 256, "Revue trop volumineuse");
         return Ok(current);
     }
     let comparison = match &request.command {

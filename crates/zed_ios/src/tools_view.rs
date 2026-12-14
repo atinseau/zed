@@ -27,7 +27,7 @@ fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
         .child(text.into())
 }
 
-fn changes(diff: &str) -> gpui::Div {
+pub(super) fn changes(diff: &str) -> gpui::Div {
     let mut body = div()
         .py_1()
         .bg(rgb(LINE))
@@ -621,6 +621,9 @@ impl Workspace {
                     &p.preview
                 };
                 preview = preview.child(note(p.prompt.clone(), BLUE)).child(note(status.to_owned(), TEXT));
+            } else if let Some(patch) = &session.sources.branch {
+                preview = preview.child(note(format!("{} · {} octets", patch.label(), patch.text.len()), BLUE))
+                    .child(note("Instantané des fichiers suivis. Ouvrez Contexte pour relire le diff avant l’envoi.",MUTED));
             } else if !session.sources.threads.is_empty() {
                 for summary in &session.sources.threads{
                     preview=preview.child(note(summary.text.clone(),TEXT));

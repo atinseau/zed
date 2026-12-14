@@ -24,6 +24,13 @@ impl Sources {
         if let Some(snapshot) = &self.diagnostics {
             label = format!("{} · {label}", snapshot.label());
         }
+        if let Some(patch) = &self.branch {
+            label = if self.files.is_empty() && self.diagnostics.is_none() {
+                patch.label()
+            } else {
+                format!("{} · {label}", patch.label())
+            };
+        }
         match self.threads.as_slice() {
             [] => {}
             [thread] => label = format!("Fil · {} · {label}", thread.title),
@@ -71,7 +78,10 @@ impl Workspace {
             .child(div().flex_1());
         if !session.edit
             && (!sources.files.is_empty()
-                || sources.threads.len() + usize::from(sources.diagnostics.is_some()) > 1)
+                || sources.threads.len()
+                    + usize::from(sources.diagnostics.is_some())
+                    + usize::from(sources.branch.is_some())
+                    > 1)
         {
             header = header.child(button(
                 cx,
@@ -84,6 +94,7 @@ impl Workspace {
                         s.sources.files.clear();
                         s.sources.threads.clear();
                         s.sources.diagnostics = None;
+                        s.sources.branch = None;
                         cx.notify()
                     }
                 },
@@ -130,7 +141,59 @@ impl Workspace {
                 w.load_diagnostic_context(win, cx)
             }));
         }
+        if self.git_supported() && !session.edit && sources.branch.is_none() {
+            actions = actions
+                .flex_wrap()
+                .child(control(cx, "@Diff", BLUE, |w, win, cx| {
+                    w.load_branch_context(true, win, cx)
+                }));
+        }
         list = list.child(actions);
+        if let Some(patch) = &sources.branch {
+            list = list
+                .child(
+                    row()
+                        .child(icon("git_branch", BLUE))
+                        .gap_1()
+                        .child(label(patch.label()))
+                        .child(control(cx, "Retirer le diff", TEXT, |w, _, cx| {
+                            if let Some(session) = w.composer.as_mut() {
+                                session.sources.branch = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(caption(
+                    "Fichiers suivis uniquement · hors brouillons",
+                    MUTED,
+                ))
+                .child(
+                    row()
+                        .child(control(
+                            cx,
+                            if session.branch_collapsed {
+                                "Afficher le diff"
+                            } else {
+                                "Replier le diff"
+                            },
+                            BLUE,
+                            |w, _, cx| {
+                                if let Some(session) = &mut w.composer {
+                                    session.branch_collapsed = !session.branch_collapsed;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .child(
+                            label(format!("{} octets", patch.text.len()))
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED)),
+                        ),
+                )
+                .when(!session.branch_collapsed, |list| {
+                    list.child(tools_view::changes(&patch.text))
+                });
+        }
         if let Some(snapshot) = &sources.diagnostics {
             list = list.child(row().child(label(snapshot.label())).child(control(
                 cx,

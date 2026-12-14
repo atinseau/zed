@@ -158,6 +158,77 @@ fn resolve(
     Ok((label, Some(tip), Some(ancestor)))
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchPatch {
+    pub base: String,
+    pub text: String,
+}
+
+fn fingerprint(current: &Report, label: &str, tip: Option<Oid>) -> String {
+    format!(
+        "{}:{label}:{}",
+        current.revision,
+        tip.map(|id| id.to_string()).unwrap_or_default()
+    )
+}
+
+pub(super) fn branch_patch(
+    repo: &Repository,
+    current: &Report,
+    query: &Query,
+) -> Result<BranchPatch> {
+    ensure!(
+        matches!(query.base, Base::DefaultBranch | Base::Branch { .. }),
+        "Choisissez une branche à comparer."
+    );
+    let (base, tip, ancestor) = resolve(repo, current.head, &query.base)?;
+    let expected = fingerprint(current, &base, tip);
+    ensure!(
+        query.snapshot.as_ref() == Some(&expected),
+        "Comparaison périmée. Actualisez le diff."
+    );
+    ensure!(
+        !repo.index()?.has_conflicts(),
+        "Résolvez les conflits avant la revue."
+    );
+    let tree = repo
+        .find_commit(ancestor.context("Ancêtre commun introuvable")?)?
+        .tree()?;
+    // Like git diff --merge-base, omit untracked files. The panel's cached
+    // patches are paginated and shorten long lines, so never concatenate them.
+    let mut diff = repo.diff_tree_to_workdir_with_index(Some(&tree), None)?;
+    diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))?;
+    let mut bytes = Vec::new();
+    let mut overflow = false;
+    let printed = diff.print(git2::DiffFormat::Patch, |_, _, line| {
+        let prefix = matches!(line.origin(), '+' | '-' | ' ');
+        if bytes.len() + usize::from(prefix) + line.content().len() > 32 * 1024 {
+            overflow = true;
+            return false;
+        }
+        if prefix {
+            bytes.push(line.origin() as u8);
+        }
+        bytes.extend_from_slice(line.content());
+        true
+    });
+    ensure!(
+        !overflow,
+        "Diff trop volumineux pour l’Agent (32 Kio). Aucun extrait envoyé."
+    );
+    printed?;
+    let text = String::from_utf8(bytes).context("Diff non UTF-8")?;
+    ensure!(
+        !text.is_empty(),
+        "Aucune modification suivie depuis l’ancêtre commun."
+    );
+    ensure!(
+        resolve(repo, current.head, &query.base)? == (base.clone(), tip, ancestor),
+        "Branche modifiée pendant la lecture."
+    );
+    Ok(BranchPatch { base, text })
+}
+
 pub(super) fn browse(
     repo: &Repository,
     current: &Report,
@@ -165,11 +236,7 @@ pub(super) fn browse(
     anchor: Option<String>,
 ) -> Result<Comparison> {
     let (label, tip, ancestor) = resolve(repo, current.head, &query.base)?;
-    let fingerprint = format!(
-        "{}:{label}:{}",
-        current.revision,
-        tip.map(|id| id.to_string()).unwrap_or_default()
-    );
+    let fingerprint = fingerprint(current, &label, tip);
     if let Some(expected) = &query.snapshot {
         ensure!(
             expected == &fingerprint,

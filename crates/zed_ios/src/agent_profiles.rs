@@ -143,6 +143,7 @@ pub(super) enum Op {
     Tool(String, &'static str),
     Name(String, bool),
     Remove(String, bool),
+    Cycle,
     Navigate(isize),
     Confirm,
 }
@@ -275,6 +276,12 @@ impl Workspace {
                 ids.iter().position(|&id| id == current).unwrap_or(0),
             )),
             Close => None,
+            Cycle => {
+                ensure!(thread.queue.first().is_none(), "Terminez la file avant de changer de profil");
+                let index = ids.iter().position(|id| *id == current);
+                let next = index.map_or(0, |index| (index + 1) % ids.len());
+                return self.do_profile_op(Choose(ids[next].to_owned()), win, cx);
+            }
             Navigate(by) => {
                 let Some(Picker::Select(at)) = thread.profiles.as_ref() else {
                     return Ok(());

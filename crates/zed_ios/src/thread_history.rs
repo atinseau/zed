@@ -11,7 +11,10 @@ actions!(
         ArchiveSelectedThread,
         RemoveSelectedThread,
         OpenActiveThreadAsMarkdown,
-        CopyThreadToClipboard
+        CopyThreadToClipboard,
+        LoadThreadFromClipboard,
+        ToggleOptionsMenu,
+        CycleModeSelector
     ]
 );
 actions!(agents_sidebar, [ToggleThreadHistory]);
@@ -35,7 +38,7 @@ pub(super) fn database() -> std::path::PathBuf {
     storage::data().join("Agent.sqlite")
 }
 impl Queue {
-    fn run<T: Send + 'static>(
+    pub(super) fn run<T: Send + 'static>(
         &mut self,
         scope: String,
         cx: &mut Context<Workspace>,
@@ -345,6 +348,12 @@ impl Workspace {
         if self.form.is_some() {
             return;
         }
+        if command == "thread-import" {
+            return self.import_clipboard(window, cx);
+        }
+        if command == "thread-options" {
+            return self.toggle_thread_options(window, cx);
+        }
         if command == "thread-markdown" {
             return self.open_thread_markdown(window, cx);
         }
@@ -380,7 +389,7 @@ impl Workspace {
                 cx,
             );
         }
-        if thread.failed && command != "thread-copy" {
+        if thread.failed && !matches!(command, "thread-copy" | "thread-json") {
             return self.message("Réessayez l’enregistrement dans Agent.", true, cx);
         }
         thread.output = None;
@@ -417,11 +426,15 @@ impl Workspace {
                 return self.message("Sélectionnez une conversation.", true, cx);
             }
             "thread-copy" => {
-                if let Ok(text) = record.export_json() {
+                self.copy_shared_thread(cx);
+            }
+            "thread-json" => match record.export_json() {
+                Ok(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.message("Conversation copiée en JSON", false, cx);
                 }
-            }
+                Err(error) => self.message(error.to_string(), true, cx),
+            },
             _ if thread.private => return self.message("Conversation temporaire", true, cx),
             "thread-name" => return self.present(Form::ThreadName(id, title), window, cx),
             "thread-delete" => return self.present(Form::ThreadDelete(id, title), window, cx),

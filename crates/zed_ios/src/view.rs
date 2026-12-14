@@ -252,6 +252,7 @@ impl Workspace {
                 Form::ThreadFilter(_) => "Chercher dans les conversations".into(),
                 Form::ThreadName(..) => "Renommer la conversation".into(),
                 Form::Trash(..) | Form::TrashList(_) => "Corbeille".into(),
+                Form::ThreadImport(_) => "Importer un fil Zed ?".into(),
                 Form::ThreadDelete(..) => "Supprimer la conversation ?".into(),
                 Form::Provider => "Serveur de l’agent".into(),
                 Form::Model => "Modèle".into(),
@@ -626,10 +627,11 @@ impl Workspace {
                 "Archiver ou restaurer la conversation",
                 PanelAction::File("thread-archive"),
             );
-            push(
-                "Copier la conversation en JSON",
-                PanelAction::File("thread-copy"),
-            );
+            push("Options de conversation", PanelAction::File("thread-options"));
+            push("Profil suivant", PanelAction::File("agent-cycle-profile"));
+            push("Importer un fil Zed…", PanelAction::File("thread-import"));
+            push("Copier le fil pour Zed", PanelAction::File("thread-copy"));
+            push("Copier la conversation en JSON", PanelAction::File("thread-json"));
             push(
                 "Supprimer la conversation…",
                 PanelAction::File("thread-delete"),
@@ -2388,12 +2390,14 @@ impl Workspace {
             "agent::AddSelectionToThread" => self.open_context(true,window,cx),
             "agent::OpenAddContextMenu" => self.open_context(false,window,cx),
             name if name.starts_with("agent::") => self.review_command(name, window, cx),
-            "agent-select-profile" | "agent-manage-profiles" => {
+            "agent-select-profile" | "agent-manage-profiles" | "agent-cycle-profile" => {
                 self.panel = Panel::Agent;
                 self.sidebar = true;
                 self.compact_panel = true;
                 self.profile_op(
-                    if command == "agent-select-profile" {
+                    if command == "agent-cycle-profile" {
+                        agent_profiles::Op::Cycle
+                    } else if command == "agent-select-profile" {
                         agent_profiles::Op::Open
                     } else {
                         agent_profiles::Op::Manage(String::new())
@@ -3057,6 +3061,30 @@ impl Workspace {
             Form::RenameBranch(..) => "Renommer",
             Form::Commit => "Commit",
             Form::Merge(_) => "Fusionner",
+            Form::ThreadImport(import) => {
+                let record = &import.record;
+                let origin = if import.omitted {
+                    "Texte seul. Les données internes et les pièces jointes sont ignorées."
+                } else {
+                    "Seuls les échanges de texte seront importés."
+                };
+                let excerpt = record.turns.first().map(|(question, _)| question.split_whitespace()
+                    .take(18).collect::<Vec<_>>().join(" ").chars().take(105).collect::<String>()).unwrap_or_default();
+                let count = record.turns.len();
+                let unit = if count == 1 { "échange" } else { "échanges" };
+                let accept = div().child(
+                    button(cx, "import-thread", "check", "Importer", BLUE,
+                        |workspace, window, cx| workspace.submit(window, cx))
+                        .h(px(44.)),
+                );
+                #[cfg(target_env = "sim")]
+                let accept = workspace_smoke::exchange_smoke::locate(accept);
+                return prompt.flex().flex_col().gap_2()
+                    .child(label(format!("{} · {count} {unit}", record.title)))
+                    .child(div().id("import-summary").overflow_y_scroll().max_h(px(136.))
+                        .whitespace_normal().child(format!("« {excerpt} »\n{origin} Un nouveau fil sera enregistré sur cet iPhone. Aucun envoi au modèle.")))
+                    .child(row().child(accept));
+            }
             Form::ThreadDelete(_, title) => {
                 prompt = prompt.child(div().px_2().py_1().whitespace_normal().child(format!(
                     "Supprimer définitivement « {title} » et tous ses échanges sur cet iPhone ?"
@@ -3743,11 +3771,8 @@ impl Render for Workspace {
             && self.panel == Panel::Agent
             && (!wide
                 || field_focused
-                || ((readable || reviewing || thread.is_some_and(|t| t.pending.is_some() || t.queue.first().is_some())) && self.agent_focus.is_focused(window))
-                || self
-                    .tabs
-                    .get(self.active)
-                    .is_some_and(|t| t.thread.profiles.is_some()));
+                || thread.is_some_and(|t| t.profiles.is_some() || t.options)
+                || self.agent_focus.is_focused(window));
         // Without an editor, the sidebar is the only focus target for Git actions.
         let focus_git_panel = show_panel
             && (!wide || self.tabs.is_empty())
@@ -3829,6 +3854,9 @@ impl Render for Workspace {
                     } else {
                         "DuoAgent"
                     })
+                    .on_action(cx.listener(|w, _: &thread_history::CycleModeSelector, win, cx| {
+                        w.profile_op(agent_profiles::Op::Cycle, win, cx)
+                    }))
                     .on_action(cx.listener(|w, _: &zed_actions::agent::Keep, win, cx| {
                         w.review_command("agent::Keep", win, cx)
                     }))
@@ -4102,6 +4130,18 @@ impl Render for Workspace {
                             }
                         },
                     ))
+                    .capture_action(cx.listener(|w, _: &thread_history::LoadThreadFromClipboard, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.thread_command("thread-import",window,cx);
+                        } else { cx.propagate(); }
+                    }))
+                    .capture_action(cx.listener(|w, _: &thread_history::ToggleOptionsMenu, window, cx| {
+                        if w.form.is_none() {
+                            cx.stop_propagation();
+                            w.toggle_thread_options(window,cx);
+                        } else { cx.propagate(); }
+                    }))
                     .capture_action(cx.listener(
                         |w, _: &thread_history::CopyThreadToClipboard, window, cx| {
                             if w.form.is_none() {
@@ -5092,6 +5132,9 @@ impl PanelAction {
             Self::File("thread-name") => "agent::RenameSelectedThread".into(),
             Self::File("thread-archive") => "agent::ArchiveSelectedThread".into(),
             Self::File("thread-markdown") => "agent::OpenActiveThreadAsMarkdown".into(),
+            Self::File("thread-import") => "agent::LoadThreadFromClipboard".into(),
+            Self::File("thread-options") => "agent::ToggleOptionsMenu".into(),
+            Self::File("agent-cycle-profile") => "agent::CycleModeSelector".into(),
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
             Self::File("agent-select-profile") => "agent::ToggleProfileSelector".into(),
@@ -5150,6 +5193,8 @@ impl PanelAction {
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Navigate(Panel::Extensions) => Some("⇧⌘X"),
+            Self::File("agent-cycle-profile") => Some("⇧⇥"),
+            Self::File("thread-options") => Some("⌥⌘M"),
             Self::File("language_selector::Toggle") => Some("⌘K M"),
             Self::File("recents") => Some("⌥⌘O"),
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),

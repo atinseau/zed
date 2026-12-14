@@ -36,6 +36,8 @@ pub(crate) mod tab_session;
 use zed_actions::debugger;
 #[path = "tasks.rs"]
 pub(crate) mod tasks;
+#[path = "thread_exchange.rs"]
+mod thread_exchange;
 #[path = "thread_history.rs"]
 mod thread_history;
 #[path = "thread_markdown.rs"]
@@ -274,6 +276,7 @@ enum Form {
     Trash(storage::TrashRequest, Option<entry_rename::Direction>),
     TrashList(std::sync::Arc<[storage::TrashItem]>),
     ThreadDelete(String, String),
+    ThreadImport(std::sync::Arc<thread_exchange::Import>),
     AgentProfile(String, bool),
     Prompt(bool),
     Follow(agent_queue::Composer),
@@ -703,7 +706,7 @@ impl Workspace {
             Form::Branch => "Nom de la nouvelle branche",
             Form::ThreadName(..) => "Titre de la conversation",
             Form::ThreadFilter(_) => "Titre, chemin ou contenu",
-            Form::Trash(..) | Form::TrashList(_) | Form::ThreadDelete(..) => "",
+            Form::Trash(..) | Form::TrashList(_) | Form::ThreadDelete(..) | Form::ThreadImport(_) => "",
             Form::AgentProfile(..) => "Nom du profil",
             Form::Follow(_) => "Message suivant",
             Form::Prompt(false) => "Question sur le fichier actif",
@@ -783,7 +786,7 @@ impl Workspace {
                 | Form::Close(..)
                 | Form::Trash(..)
                 | Form::TrashList(_)
-                | Form::ThreadDelete(..)
+                | Form::ThreadDelete(..) | Form::ThreadImport(_)
         ) {
             // UIKit can still deliver edits to the last painted handler until focus changes.
             if matches!(form, Form::Trash(..) | Form::TrashList(_)) {
@@ -953,7 +956,7 @@ impl Workspace {
                 Form::GitTransfer(SyncMode::Push, ..)
                     | Form::Trash(..)
                     | Form::TrashList(_)
-                    | Form::ThreadDelete(..)
+                    | Form::ThreadDelete(..) | Form::ThreadImport(_)
             )
         ) {
             window.dismiss_virtual_keyboard();
@@ -1152,6 +1155,7 @@ impl Workspace {
                 self.confirm_trash(request, direction, window, cx)?
             }
             Form::TrashList(_) => {}
+            Form::ThreadImport(import) => self.confirm_import(&import, window, cx)?,
             Form::ThreadDelete(id, _) => {
                 self.change_thread(&id, thread_history::Edit::Remove, cx)?;
                 self.dismiss(window, cx);
@@ -3058,6 +3062,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("shift-alt-z", zed_actions::agent::RejectAll, Some("DuoAgentDiff")),
         KeyBinding::new("shift-alt-u", zed_actions::agent::UndoLastReject, Some("DuoAgent")),
         KeyBinding::new("cmd-i",agent_profiles::ToggleProfileSelector,Some("DuoAgent")),
+        KeyBinding::new("cmd-alt-m", thread_history::ToggleOptionsMenu, Some("DuoAgent")),
+        KeyBinding::new("shift-tab", thread_history::CycleModeSelector, Some("DuoAgent")),
         KeyBinding::new("cmd-alt-p",agent_profiles::ManageProfiles::default(),Some("DuoAgent")),
         KeyBinding::new("cmd-y", agent_access::AllowOnce, Some("AgentPreview")),
         KeyBinding::new(

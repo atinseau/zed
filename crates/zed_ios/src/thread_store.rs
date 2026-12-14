@@ -224,7 +224,7 @@ impl Record {
         Ok(())
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.validate_tools()?;
         ensure!(
             Uuid::parse_str(&self.id).is_ok()

@@ -7,6 +7,8 @@ license = "GPL-3.0-or-later"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
 anyhow.workspace = true
+chrono.workspace = true
+zstd.workspace = true
 reqwest = {version = "=0.12.24",default-features = false,features=["rustls-tls-webpki-roots","blocking"]}
 url.workspace = true
 urlencoding.workspace = true
@@ -49,7 +51,6 @@ editor.workspace = true
 edit_prediction_types.workspace = true
 icons.workspace = true
 git.workspace = true
-chrono.workspace = true
 gpui.workspace = true
 resvg = {version = "0.49", default-features = false, features = ["text"]}
 image.workspace = true

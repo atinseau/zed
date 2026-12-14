@@ -5112,6 +5112,8 @@ async fn blame_buttons(
     Ok(())
 }
 
+#[path="exchange_smoke.rs"]
+pub(super) mod exchange_smoke;
 #[path="selector_smoke.rs"]
 pub(super) mod selector_smoke;
 #[path="git_documents_smoke.rs"]
@@ -7421,6 +7423,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-task-") {
         return task_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-tx-") {
+        return exchange_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-ds-") {
         return selector_smoke::run(view, mode, id, cx).await;

@@ -24144,6 +24144,7 @@ dependencies = [
  "workspace",
  "zed_actions",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

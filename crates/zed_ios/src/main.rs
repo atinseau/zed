@@ -35,6 +35,8 @@ mod storage;
 #[cfg(any(target_os = "ios", test))]
 mod thread_store;
 #[cfg(any(target_os = "ios", test))]
+mod shared_thread;
+#[cfg(any(target_os = "ios", test))]
 mod toml_tools;
 #[cfg(any(target_os = "ios", test))]
 mod vector;

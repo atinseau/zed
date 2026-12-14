@@ -258,12 +258,7 @@ impl Workspace {
                             "ellipsis",
                             "",
                             if t.options { BLUE } else { TEXT },
-                            |w, _, cx| {
-                                if let Some(tab) = w.tabs.get_mut(w.active) {
-                                    tab.thread.options = !tab.thread.options;
-                                    cx.notify();
-                                }
-                            },
+                            |w, win, cx| w.toggle_thread_options(win,cx),
                         )
                         .h(px(44.)),
                     );
@@ -284,6 +279,9 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .p_2();
+        if !thread.private {
+            list = list.child(command(cx, "thread-import", "download", "Importer un fil Zed…", BLUE));
+        }
         if !thread.record.turns.is_empty() {
             if !thread.private {
                 list = list
@@ -323,7 +321,9 @@ impl Workspace {
             #[cfg(target_env = "sim")]
             let markdown = workspace_smoke::thread_markdown_smoke::locate(markdown);
             list = list.child(markdown);
-            list = list.child(command(cx, "thread-copy", "copy", "Copier en JSON", TEXT));
+            list = list
+                .child(command(cx, "thread-copy", "copy", "Copier le fil pour Zed", BLUE))
+                .child(command(cx, "thread-json", "copy", "Copier en JSON", TEXT));
             if !thread.private {
                 list = list.child(command(
                     cx,

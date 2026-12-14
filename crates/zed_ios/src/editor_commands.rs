@@ -45,6 +45,18 @@ pub(super) enum Command {
     PreviousTab = 35,
     CloseTab = 36,
     ReleaseTabs = 37,
+    FinderNext = 38,
+    FinderPrevious = 39,
+    FinderStay = 40,
+    FinderMulti = 41,
+    FinderMark = 42,
+    FinderIgnored = 43,
+    FinderMenu = 44,
+    FinderLeft = 45,
+    FinderRight = 46,
+    FinderUp = 47,
+    FinderDown = 48,
+    ReleaseFinder = 49,
 }
 
 unsafe extern "C" {
@@ -64,6 +76,7 @@ unsafe extern "C" {
         in_snippet: bool,
         signatures: u8,
         switching: bool,
+        finder: bool,
     );
 
     #[cfg(target_env = "sim")]
@@ -124,6 +137,7 @@ impl EditorCommands {
         document: Option<&super::Document>,
         palette_id: u64,
         switching: bool,
+        finder: bool,
         cx: &App,
     ) {
         // UIKit can validate commands during a GPUI update. Publish the buffer's
@@ -152,7 +166,7 @@ impl EditorCommands {
         unsafe {
             zed_update_editor_commands(
                 &self.0, editor_id, palette_id, can_undo, can_redo, in_snippet, signatures,
-                switching,
+                switching, finder,
             )
         }
     }
@@ -235,6 +249,18 @@ fn command_callback(perform: impl Fn(Command, u64) + 'static) -> RcBlock<dyn Fn(
         35 => perform(Command::PreviousTab, editor_id),
         36 => perform(Command::CloseTab, editor_id),
         37 => perform(Command::ReleaseTabs, editor_id),
+        38 => perform(Command::FinderNext, editor_id),
+        39 => perform(Command::FinderPrevious, editor_id),
+        40 => perform(Command::FinderStay, editor_id),
+        41 => perform(Command::FinderMulti, editor_id),
+        42 => perform(Command::FinderMark, editor_id),
+        43 => perform(Command::FinderIgnored, editor_id),
+        44 => perform(Command::FinderMenu, editor_id),
+        45 => perform(Command::FinderLeft, editor_id),
+        46 => perform(Command::FinderRight, editor_id),
+        47 => perform(Command::FinderUp, editor_id),
+        48 => perform(Command::FinderDown, editor_id),
+        49 => perform(Command::ReleaseFinder, editor_id),
         _ => eprintln!("Unknown UIKit editor command: {value}"),
     })
 }
@@ -252,7 +278,8 @@ fn copied_block_dispatches_each_editor_command_once() {
     };
     for value in [
         1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 255,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 255,
     ] {
         callback.call((value, u64::MAX - u64::from(value)));
     }
@@ -296,6 +323,18 @@ fn copied_block_dispatches_each_editor_command_once() {
             (Command::PreviousTab, u64::MAX - 35),
             (Command::CloseTab, u64::MAX - 36),
             (Command::ReleaseTabs, u64::MAX - 37),
+            (Command::FinderNext, u64::MAX - 38),
+            (Command::FinderPrevious, u64::MAX - 39),
+            (Command::FinderStay, u64::MAX - 40),
+            (Command::FinderMulti, u64::MAX - 41),
+            (Command::FinderMark, u64::MAX - 42),
+            (Command::FinderIgnored, u64::MAX - 43),
+            (Command::FinderMenu, u64::MAX - 44),
+            (Command::FinderLeft, u64::MAX - 45),
+            (Command::FinderRight, u64::MAX - 46),
+            (Command::FinderUp, u64::MAX - 47),
+            (Command::FinderDown, u64::MAX - 48),
+            (Command::ReleaseFinder, u64::MAX - 49),
         ]
     );
 }

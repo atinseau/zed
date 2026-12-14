@@ -24094,6 +24094,7 @@ dependencies = [
  "nbformat",
  "objc2 0.6.3",
  "objc2-ui-kit",
+ "picker",
  "project",
  "rand 0.9.4",
  "raw-window-handle",

@@ -47,6 +47,8 @@ mod toolchain_view;
 pub(super) mod git_tabs;
 #[path = "git_panel.rs"]
 pub(super) mod git_panel;
+#[path = "finder_view.rs"]
+mod finder_view;
 #[path = "git_documents.rs"]
 pub(super) mod git_documents;
 #[path = "tools_view.rs"]
@@ -3668,7 +3670,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         if let Some(sheet) = &self.snippet_sheet {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, false, cx);
+                commands.update(None, 0, false, false, cx);
             }
             let safe = window.insets().safe_area;
             return self
@@ -3680,7 +3682,7 @@ impl Render for Workspace {
         }
         if let Some(picture) = self.picture.as_mut() {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, false, cx);
+                commands.update(None, 0, false, false, cx);
             }
             return picture.render(window, cx);
         }
@@ -3692,7 +3694,7 @@ impl Render for Workspace {
         let width = window.viewport_size().width - safe.left - safe.right;
         let height = window.viewport_size().height - safe.top - safe.bottom.max(keyboard);
         if let Some(Form::Download(plan))=&self.form {
-            if let Some(commands)=EditorCommands::for_window(window){ commands.update(None,0,false,cx); }
+            if let Some(commands)=EditorCommands::for_window(window){ commands.update(None,0,false,false,cx); }
             return self.download_sheet(plan,cx)
                 .pt(safe.top).pl(safe.left).pr(safe.right).pb(safe.bottom.max(keyboard));
         }
@@ -3700,7 +3702,7 @@ impl Render for Workspace {
             &self.form
         {
             if let Some(commands) = EditorCommands::for_window(window) {
-                commands.update(None, 0, false, cx);
+                commands.update(None, 0, false, false, cx);
             }
             return self
                 .clone_sheet(form, height, cx)
@@ -3742,7 +3744,13 @@ impl Render for Workspace {
                 .get(self.active)
                 .filter(|_| self.accepts_editor_commands(window, cx));
             let filter = self.palette_target(window, cx);
-            commands.update(document, filter, self.tab_picker.is_some(), cx);
+            commands.update(
+                document,
+                filter,
+                self.tab_picker.is_some(),
+                matches!(self.form, Some(Form::QuickOpen)),
+                cx,
+            );
         }
         // The compact panel replaced the editor in the dispatch tree. Target
         // the original editor only once it has been painted again.

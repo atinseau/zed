@@ -68,6 +68,7 @@ markdown_preview.workspace = true
 svg_preview.workspace = true
 tabular_data_preview.workspace = true
 tree-sitter-md.workspace = true
+picker.workspace = true
 project.workspace = true
 serde_json_lenient.workspace = true
 release_channel.workspace = true

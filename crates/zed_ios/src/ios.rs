@@ -2898,7 +2898,14 @@ async fn install_editor_commands(
             if let Err(error) =
                 workspace.update_in(&mut context.clone(), |workspace, window, cx| {
                     // A menu, form or different tab may have opened since the last paint.
-                    if matches!(command, Command::NextTab | Command::PreviousTab | Command::ReleaseTabs | Command::CloseTab) {
+                    if (Command::FinderNext as u8..=Command::ReleaseFinder as u8).contains(&(command as u8)) {
+                        if matches!(workspace.form, Some(Form::QuickOpen))
+                            && editor_id != 0
+                            && workspace.palette_target(window, cx) == editor_id
+                        {
+                            workspace.native_finder(command, window, cx);
+                        }
+                    } else if matches!(command, Command::NextTab | Command::PreviousTab | Command::ReleaseTabs | Command::CloseTab) {
                         workspace.native_tabs(command, editor_id, window, cx);
                     } else if matches!(
                         command,
@@ -3614,6 +3621,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
     context_picker::bind(cx);
     view::thread_search::bind(cx);
     view::outline_panel::bind(cx);
+    finder::bind(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-k cmd-h", zed_actions::ShowIncomingCalls, Some("Editor && mode == full")),
         KeyBinding::new("cmd-k cmd-h", zed_actions::ToggleDirection, Some("DuoCalls || (DuoCalls > Editor)")),

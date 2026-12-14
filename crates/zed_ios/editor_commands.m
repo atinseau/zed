@@ -40,6 +40,18 @@ typedef NS_ENUM(uint8_t, ZedEditorCommand) {
     ZedPreviousTab = 35,
     ZedCloseTab = 36,
     ZedReleaseTabs = 37,
+    ZedFinderNext = 38,
+    ZedFinderPrevious = 39,
+    ZedFinderStay = 40,
+    ZedFinderMulti = 41,
+    ZedFinderMark = 42,
+    ZedFinderIgnored = 43,
+    ZedFinderMenu = 44,
+    ZedFinderLeft = 45,
+    ZedFinderRight = 46,
+    ZedFinderUp = 47,
+    ZedFinderDown = 48,
+    ZedReleaseFinder = 49,
 };
 
 @class ZedEditorController;
@@ -68,6 +80,9 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
 @property(nonatomic) uint64_t tabTarget;
 @property(nonatomic) uint64_t heldTabTarget;
 @property(nonatomic) BOOL switching;
+@property(nonatomic, copy) NSArray<UIKeyCommand *> *finderCommands;
+@property(nonatomic) uint64_t finderTarget;
+@property(nonatomic) uint64_t heldFinderTarget;
 @end
 
 @implementation ZedEditorController
@@ -126,17 +141,50 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
     if (target && [self zedActive]) self.performCommand(ZedReleaseTabs, target);
 }
 
+- (void)setFinderTarget:(uint64_t)target {
+    if (target == _finderTarget) return;
+    _heldFinderTarget = 0;
+    if (!target || !_finderTarget) {
+        for (UIKeyCommand *key in self.finderCommands) {
+            if (target) [self addKeyCommand:key];
+            else [self removeKeyCommand:key];
+        }
+    }
+    _finderTarget = target;
+}
+
+- (void)zedFinder:(UIKeyCommand *)sender {
+    if (!self.finderTarget || ![self zedCanNavigate]) return;
+    for (NSUInteger i = 0; i < self.finderCommands.count; i++) {
+        UIKeyCommand *key = self.finderCommands[i];
+        if (![key.input isEqualToString:sender.input] || key.modifierFlags != sender.modifierFlags) continue;
+        ZedEditorCommand command = (ZedEditorCommand)(ZedFinderNext + i);
+        self.heldFinderTarget = (command == ZedFinderNext || command == ZedFinderPrevious) ? self.finderTarget : 0;
+        self.performCommand(command, self.finderTarget);
+        return;
+    }
+}
+
+- (void)zedFinishFinder {
+    uint64_t target = self.heldFinderTarget;
+    self.heldFinderTarget = 0;
+    if (target && target == self.finderTarget && [self zedCanNavigate]) self.performCommand(ZedReleaseFinder, target);
+}
+
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     for (UIPress *press in presses) {
         UIKeyboardHIDUsage code = press.key.keyCode;
         if (code == UIKeyboardHIDUsageKeyboardLeftControl || code == UIKeyboardHIDUsageKeyboardRightControl)
             [self zedFinishSwitch];
+        if (code == UIKeyboardHIDUsageKeyboardLeftGUI || code == UIKeyboardHIDUsageKeyboardRightGUI)
+            [self zedFinishFinder];
     }
     [super pressesEnded:presses withEvent:event];
 }
 
 - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     self.heldTabTarget = 0;
+    self.heldFinderTarget = 0;
     [super pressesCancelled:presses withEvent:event];
 }
 
@@ -203,6 +251,7 @@ typedef void (^ZedPerformCommand)(ZedEditorCommand, uint64_t);
         action == @selector(zedBack:) || action == @selector(zedForward:)) {
         return [self zedCanEdit];
     }
+    if (action == @selector(zedFinder:)) return self.finderTarget && [self zedCanNavigate];
     if (action == @selector(zedSwitchTab:)) return self.tabTarget && [self zedActive];
     if (action == @selector(zedCloseTab:)) return self.switching && self.tabTarget && [self zedActive];
     if (action == @selector(zedPlaceholder:)) return self.inSnippet && [self zedCanEdit];
@@ -394,6 +443,20 @@ bool zed_install_editor_commands(UIView *view, ZedPerformCommand perform) {
         editorCommand(@"Palette de commandes", @selector(zedPalette:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
     ];
 
+    // Order matches ZedFinderNext through ZedFinderDown.
+    controller.finderCommands = @[
+        editorCommand(@"Résultat suivant", @selector(zedFinder:), @"p", UIKeyModifierCommand),
+        editorCommand(@"Résultat précédent", @selector(zedFinder:), @"p", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Ouvrir et continuer", @selector(zedFinder:), @"\r", UIKeyModifierCommand),
+        editorCommand(@"Sélection multiple", @selector(zedFinder:), @"s", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Cocher et avancer", @selector(zedFinder:), @"\t", 0),
+        editorCommand(@"Fichiers ignorés", @selector(zedFinder:), @"i", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Options d’ouverture", @selector(zedFinder:), @"a", UIKeyModifierCommand | UIKeyModifierShift),
+        editorCommand(@"Ouvrir à gauche", @selector(zedFinder:), @"h", UIKeyModifierCommand),
+        editorCommand(@"Ouvrir à droite", @selector(zedFinder:), @"l", UIKeyModifierCommand),
+        editorCommand(@"Ouvrir au-dessus", @selector(zedFinder:), @"k", UIKeyModifierCommand),
+        editorCommand(@"Ouvrir en dessous", @selector(zedFinder:), @"j", UIKeyModifierCommand),
+    ];
     controller.tabCommands = @[
         editorCommand(@"Changer d’onglet", @selector(zedSwitchTab:), @"\t", UIKeyModifierControl),
         editorCommand(@"Parcourir les onglets en sens inverse", @selector(zedSwitchTab:), @"\t", UIKeyModifierControl | UIKeyModifierShift),
@@ -456,16 +519,16 @@ bool zed_simulate_image_pinch(UIView *view, double scale, double x, double y) {
 }
 #endif
 
-void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet, uint8_t signatures, bool switching) {
+void zed_update_editor_commands(UIView *view, uint64_t editorID, uint64_t paletteID, bool canUndo, bool canRedo, bool inSnippet, uint8_t signatures, bool switching, bool finder) {
     ZedEditorController *controller = editorController(view);
     if (!controller) return;
     [controller updateNavigation:paletteID signatures:signatures];
     [controller updateTabs:switching ? paletteID : editorID switching:switching];
     controller.inSnippet = editorID && inSnippet;
-    if (!editorID) {
-        controller.editorHistory = nil;
-        return;
-    }
+    // Remove conflicting editor shortcuts before registering picker shortcuts.
+    if (!editorID) controller.editorHistory = nil;
+    controller.finderTarget = finder ? paletteID : 0;
+    if (!editorID) return;
     ZedUndoManager *history = controller.editorHistory;
     if (history.editorID != editorID) {
         // A retained manager must never apply an old tab's action to its replacement.
@@ -523,14 +586,25 @@ bool zed_send_editor_command(UIView *view, ZedEditorCommand command) {
         [controller zedFinishSwitch];
         return true;
     }
-    BOOL palette = (command >= ZedPrevious && command <= ZedDismiss) ||
+    if (command == ZedReleaseFinder) {
+        if (!controller.heldFinderTarget) return false;
+        [controller zedFinishFinder];
+        return true;
+    }
+    BOOL finder = command >= ZedFinderNext && command <= ZedFinderDown;
+    BOOL palette = finder || (command >= ZedPrevious && command <= ZedDismiss) ||
         (controller.switching && command >= ZedNextTab && command <= ZedCloseTab);
     if (!zed_check_editor_commands(view, !palette || controller.zedCanEdit)) return false;
     if (!zed_editor_responder_target(view) || (palette && !controller.zedCanNavigate)) return false;
     SEL action;
     NSString *input;
     UIKeyModifierFlags flags = UIKeyModifierCommand;
-    switch (command) {
+    if (finder) {
+        UIKeyCommand *key = controller.finderCommands[command - ZedFinderNext];
+        action = key.action;
+        input = key.input;
+        flags = key.modifierFlags;
+    } else switch (command) {
         case ZedNextTab: action = @selector(zedSwitchTab:); input = @"\t"; flags = UIKeyModifierControl; break;
         case ZedPreviousTab: action = @selector(zedSwitchTab:); input = @"\t"; flags = UIKeyModifierControl | UIKeyModifierShift; break;
         case ZedCloseTab: action = @selector(zedCloseTab:); input = UIKeyInputDelete; flags = UIKeyModifierControl; break;

@@ -3,6 +3,71 @@ use editor::{Bias, SelectionEffects, ToOffset, scroll::ScrollAnchor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(super) enum LoadedTab {
+    Existing,
+    New(PreparedText),
+    Skipped,
+}
+
+pub(super) fn read_batch(
+    project: &Project,
+    pin: Option<String>,
+    paths: Vec<String>,
+    open: std::collections::HashSet<String>,
+) -> Result<Vec<(String, LoadedTab)>> {
+    let readable = |path: &str| !path.is_empty() && storage::validate(path).is_ok();
+    let pending = paths
+        .iter()
+        .filter(|p| !open.contains(*p) && readable(p))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut docs = match project {
+        Project::Server(server) if !pending.is_empty() => {
+            let count = pending.len();
+            let operation = Operation::ReadTabs {
+                root: server.root_id().context("Dossier SSH non vérifié")?,
+                paths: pending,
+            };
+            let Reply::Tabs(docs) = storage::perform(project, "", &operation, pin)? else {
+                anyhow::bail!("Connexion SSH non vérifiée")
+            };
+            ensure!(docs.len() == count, "Lecture SSH incomplète");
+            docs.into_iter()
+        }
+        _ => Vec::new().into_iter(),
+    };
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            if open.contains(&path) {
+                return (path, LoadedTab::Existing);
+            }
+            if !readable(&path) {
+                return (path, LoadedTab::Skipped);
+            }
+            let doc = match project {
+                Project::Local(_) => match storage::perform(project, &path, &Operation::Read, None)
+                {
+                    Ok(Reply::Document(text, parent, read_only)) => Some(storage::RemoteDocument {
+                        text,
+                        parent,
+                        read_only,
+                    }),
+                    _ => None,
+                },
+                Project::Server(_) => docs.next().flatten(),
+            };
+            let tab = if let Some(doc) = doc {
+                prepare_document(&path, &Operation::Read);
+                LoadedTab::New(PreparedText::from_file(doc.text, doc.parent, doc.read_only))
+            } else {
+                LoadedTab::Skipped
+            };
+            (path, tab)
+        })
+        .collect())
+}
+
 const MAX_SELECTIONS: usize = 64;
 type Point = (u32, u32);
 
@@ -344,7 +409,11 @@ impl Workspace {
         items.push(("tab_switcher::Toggle", "search", "Rechercher un onglet"));
         if self.split.is_some() {
             items.push(("tab_switcher::ToggleAll", "search", "Tous les onglets"));
-            items.push(("tab_switcher::OpenInActivePane", "arrow_right_left", "Ouvrir dans ce volet"));
+            items.push((
+                "tab_switcher::OpenInActivePane",
+                "arrow_right_left",
+                "Ouvrir dans ce volet",
+            ));
         }
         if self.project.is_some() && tab.draft_title.is_none() {
             items.push(("pane::RevealInProjectPanel", "folder", "Voir dans Fichiers"));
@@ -449,7 +518,9 @@ impl Workspace {
 
     pub(super) fn tab_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
-            "tab_switcher::Toggle" | "tab_switcher::ToggleAll" | "tab_switcher::OpenInActivePane" => {
+            "tab_switcher::Toggle"
+            | "tab_switcher::ToggleAll"
+            | "tab_switcher::OpenInActivePane" => {
                 use view::tab_switcher::Mode;
                 let mode = match name {
                     "tab_switcher::ToggleAll" => Mode::All,

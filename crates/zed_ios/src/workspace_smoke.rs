@@ -2940,7 +2940,8 @@ pub(super) async fn wait_responder(
             .timer(std::time::Duration::from_millis(10))
             .await;
     }
-    anyhow::bail!("Keyboard target not ready")
+    commands.check_enabled(editor)?;
+    anyhow::bail!("Keyboard target {target:?} not ready (editor={editor})")
 }
 
 async fn quick_open(
@@ -7405,6 +7406,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-ch-") {
         return calls_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-ff-") {
+        return finder_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-tn-") {
         return tree_navigation_smoke::run(view, mode, id, cx).await;
     }
@@ -9819,6 +9823,8 @@ mod calls_smoke;
 mod download_smoke;
 #[path = "tree_navigation_smoke.rs"]
 mod tree_navigation_smoke;
+#[path = "finder_smoke.rs"]
+mod finder_smoke;
 #[path = "bookmarks_smoke.rs"]
 mod bookmarks_smoke;
 #[path = "outline_smoke.rs"]

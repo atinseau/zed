@@ -1,6 +1,7 @@
 //! Open the working copy from the Git panel, preserving unsaved editor buffers.
 use super::*;
 use std::collections::HashSet;
+use tab_session::{LoadedTab, read_batch};
 
 actions!(git, [OpenFileAtHead]);
 
@@ -65,71 +66,6 @@ fn modified_paths(project: &Project) -> Result<Vec<String>> {
         .iter()
         .filter(|f| f.kind == "M" && excluded.insert(f.path.as_str()))
         .map(|f| f.path.clone())
-        .collect())
-}
-
-enum Tab {
-    Existing,
-    New(PreparedText),
-    Skipped,
-}
-
-fn read_batch(
-    project: &Project,
-    pin: Option<String>,
-    paths: Vec<String>,
-    open: HashSet<String>,
-) -> Result<Vec<(String, Tab)>> {
-    let readable = |path: &str| !path.is_empty() && storage::validate(path).is_ok();
-    let pending = paths
-        .iter()
-        .filter(|p| !open.contains(*p) && readable(p))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut docs = match project {
-        Project::Server(server) if !pending.is_empty() => {
-            let count = pending.len();
-            let operation = Operation::ReadTabs {
-                root: server.root_id().context("Dossier SSH non vérifié")?,
-                paths: pending,
-            };
-            let Reply::Tabs(docs) = storage::perform(project, "", &operation, pin)? else {
-                anyhow::bail!("Connexion SSH non vérifiée")
-            };
-            ensure!(docs.len() == count, "Lecture SSH incomplète");
-            docs.into_iter()
-        }
-        _ => Vec::new().into_iter(),
-    };
-    Ok(paths
-        .into_iter()
-        .map(|path| {
-            if open.contains(&path) {
-                return (path, Tab::Existing);
-            }
-            if !readable(&path) {
-                return (path, Tab::Skipped);
-            }
-            let doc = match project {
-                Project::Local(_) => match storage::perform(project, &path, &Operation::Read, None)
-                {
-                    Ok(Reply::Document(text, parent, read_only)) => Some(storage::RemoteDocument {
-                        text,
-                        parent,
-                        read_only,
-                    }),
-                    _ => None,
-                },
-                Project::Server(_) => docs.next().flatten(),
-            };
-            let tab = if let Some(doc) = doc {
-                prepare_document(&path, &Operation::Read);
-                Tab::New(PreparedText::from_file(doc.text, doc.parent, doc.read_only))
-            } else {
-                Tab::Skipped
-            };
-            (path, tab)
-        })
         .collect())
 }
 
@@ -200,7 +136,7 @@ impl Workspace {
                         for (path, tab) in loaded {
                             if let Some(i) = w.tabs.iter().position(|t| t.path == path) {
                                 w.activate(i, window, cx);
-                            } else if let Tab::New(text) = tab {
+                            } else if let LoadedTab::New(text) = tab {
                                 w.open_file(path, text, window, cx);
                             } else {
                                 skipped.push(path);
@@ -251,7 +187,7 @@ pub(in crate::ios) fn check_read(
     paths.insert(0, "x".repeat(201));
     let tabs = read_batch(project, pin, paths, HashSet::new())?;
     ensure!(
-        matches!(tabs.as_slice(),[(_,Tab::Skipped),(p,Tab::New(doc))] if p == path && doc.base==text)
+        matches!(tabs.as_slice(),[(_,LoadedTab::Skipped),(p,LoadedTab::New(doc))] if p == path && doc.base==text)
     );
     eprintln!(
         "ZED_GIT_MODIFIED_READ_OK {} · UTF-8 · both sides · working copy · invalid path skipped",

@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+target_kind="simulator"
+profile="dev"
+install_simulator=""
+
+help_info() {
+  echo "
+Usage: ${0##*/} [options]
+Build the application bundle for iOS.
+
+Options:
+  -t <target>     simulator (default, aarch64-apple-ios-sim) or device (aarch64-apple-ios).
+  -p <profile>    Cargo profile: dev (default), release-fast or release.
+  -i <simulator>  Install and launch the bundle on a booted simulator (UDID or \"booted\").
+  -h              Display this help and exit.
+
+Simulator bundles are signed ad hoc. Device bundles are signed with
+ZED_IOS_SIGNING_IDENTITY (a name or SHA-1 hash listed by
+\"security find-identity -v -p codesigning\") and ZED_IOS_PROVISIONING_PROFILE
+(the path of a .mobileprovision file). Without them, device bundles are signed
+ad hoc and cannot be installed on a device.
+  "
+}
+
+while getopts 't:p:i:h' flag
+do
+    case "${flag}" in
+        t) target_kind="${OPTARG}";;
+        p) profile="${OPTARG}";;
+        i) install_simulator="${OPTARG}";;
+        h)
+           help_info
+           exit 0
+           ;;
+        *)
+           help_info >&2
+           exit 1
+           ;;
+    esac
+done
+shift $((OPTIND-1))
+
+if [[ "$(uname)" != "Darwin" ]]; then
+    echo "Error: building for iOS requires macOS and Xcode." >&2
+    exit 1
+fi
+
+cd "$(dirname "$0")/.."
+
+case "$target_kind" in
+    simulator)
+        target_triple="aarch64-apple-ios-sim"
+        sdk="iphonesimulator"
+        platform_name="iPhoneSimulator"
+        ;;
+    device)
+        target_triple="aarch64-apple-ios"
+        sdk="iphoneos"
+        platform_name="iPhoneOS"
+        ;;
+    *)
+        echo "Unknown target $target_kind: expected simulator or device." >&2
+        exit 1
+        ;;
+esac
+
+zed_features=()
+case "$profile" in
+    dev)
+        target_dir="debug"
+        # The app cannot read the assets from the checkout, so dev builds embed them too.
+        zed_features=(--features util/debug-embed)
+        ;;
+    release-fast | release)
+        target_dir="$profile"
+        ;;
+    *)
+        echo "Unknown profile $profile: expected dev, release-fast or release." >&2
+        exit 1
+        ;;
+esac
+
+if [[ -n "$install_simulator" && "$target_kind" != "simulator" ]]; then
+    echo "-i installs the bundle on a simulator and requires -t simulator." >&2
+    exit 1
+fi
+
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+
+# Get release channel
+channel=$(<crates/zed/RELEASE_CHANNEL)
+export ZED_RELEASE_CHANNEL="${channel}"
+export ZED_BUNDLE=true
+
+# Reads a string from the [package.metadata.bundle-<channel>] section of crates/zed/Cargo.toml,
+# which also names and identifies the macOS bundle of each channel.
+bundle_metadata() {
+    awk -v section="[package.metadata.bundle-${channel}]" -v key="$1" '
+        $0 == section { in_section = 1; next }
+        /^\[/ { in_section = 0 }
+        in_section && $1 == key {
+            if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit }
+        }
+    ' crates/zed/Cargo.toml
+}
+
+bundle_identifier=$(bundle_metadata identifier)
+bundle_name=$(bundle_metadata name)
+icon_source="crates/zed/$(bundle_metadata icon)"
+version=$(awk -F'"' '/^version = / { print $2; exit }' crates/zed/Cargo.toml)
+if [[ -z "$bundle_identifier" || -z "$bundle_name" || ! -f "$icon_source" || -z "$version" ]]; then
+    echo "Could not read the bundle metadata of the ${channel} channel from crates/zed/Cargo.toml." >&2
+    exit 1
+fi
+
+sdk_version=$(xcrun --sdk "$sdk" --show-sdk-version)
+sdk_build=$(xcrun --sdk "$sdk" --show-sdk-build-version)
+sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
+xcode_version=$(xcodebuild -version | awk '/^Xcode/ { print $2 }')
+xcode_build=$(xcodebuild -version | awk '/^Build version/ { print $3 }')
+echo "Using the $sdk $sdk_version SDK at $sdk_path (deployment target $IPHONEOS_DEPLOYMENT_TARGET)"
+
+# Generate the licenses first, so they can be baked into the binaries
+licenses_before=$(shasum assets/licenses.md 2>/dev/null || true)
+script/generate-licenses
+# rust-embed does not notice a new or changed file in an already compiled crate.
+if [[ "$(shasum assets/licenses.md)" != "$licenses_before" ]]; then
+    touch crates/assets/src/assets.rs
+fi
+
+rustup target add "$target_triple"
+
+echo "Compiling zed"
+cargo build --profile "$profile" "${zed_features[@]}" --package zed --bin zed --target "$target_triple"
+
+binary="target/${target_triple}/${target_dir}/zed"
+bundle_dir="target/${target_triple}/${target_dir}/bundle/ios"
+app_path="${bundle_dir}/Zed.app"
+
+echo "Creating application bundle"
+rm -rf "$app_path" "${app_path}.dSYM"
+mkdir -p "$app_path"
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+info_plist="${app_path}/Info.plist"
+cp crates/zed/resources/ios/Info.plist "$info_plist"
+plutil -insert CFBundleIdentifier -string "$bundle_identifier" "$info_plist"
+plutil -insert CFBundleName -string "$bundle_name" "$info_plist"
+plutil -insert CFBundleDisplayName -string "$bundle_name" "$info_plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$info_plist"
+plutil -insert CFBundleVersion -string "$version" "$info_plist"
+plutil -insert MinimumOSVersion -string "$IPHONEOS_DEPLOYMENT_TARGET" "$info_plist"
+plutil -insert CFBundleSupportedPlatforms -json "[\"$platform_name\"]" "$info_plist"
+# Zed targets the iPhone. iPad multitasking would require every orientation and several scenes.
+plutil -insert UIDeviceFamily -json '[1]' "$info_plist"
+plutil -insert DTPlatformName -string "$sdk" "$info_plist"
+plutil -insert DTPlatformVersion -string "$sdk_version" "$info_plist"
+plutil -insert DTPlatformBuild -string "$sdk_build" "$info_plist"
+plutil -insert DTSDKName -string "${sdk}${sdk_version}" "$info_plist"
+plutil -insert DTSDKBuild -string "$sdk_build" "$info_plist"
+plutil -insert DTXcode -string "$(awk -F. '{ printf "%02d%d%d", $1, $2, $3 }' <<< "$xcode_version")" "$info_plist"
+plutil -insert DTXcodeBuild -string "$xcode_build" "$info_plist"
+
+echo "Compiling the app icon from ${icon_source}"
+catalog="${work_dir}/Assets.xcassets"
+mkdir -p "${catalog}/AppIcon.appiconset"
+xcrun swift script/ios/app-icon.swift "$icon_source" "${catalog}/AppIcon.appiconset/AppIcon.png"
+cat > "${catalog}/AppIcon.appiconset/Contents.json" <<'JSON'
+{
+  "images": [{ "filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }],
+  "info": { "author": "xcode", "version": 1 }
+}
+JSON
+if ! xcrun actool "$catalog" --compile "$app_path" --app-icon AppIcon \
+    --output-partial-info-plist "${work_dir}/icon.plist" --platform "$sdk" \
+    --minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET" --target-device iphone \
+    --output-format human-readable-text > "${work_dir}/actool.log"; then
+    cat "${work_dir}/actool.log" >&2
+    exit 1
+fi
+/usr/libexec/PlistBuddy -c "Merge ${work_dir}/icon.plist" "$info_plist" > /dev/null
+plutil -lint "$info_plist"
+
+cp "$binary" "${app_path}/zed"
+if [[ "$profile" == "release" ]]; then
+    dsymutil "${app_path}/zed" -o "${app_path}.dSYM"
+    strip -x "${app_path}/zed"
+fi
+
+# Expands the variables of crates/zed/resources/ios/zed.entitlements with the values of a provisioning profile.
+resolve_entitlements() {
+    local profile_plist=$1 output=$2 app_id_prefix team_id get_task_allow
+    app_id_prefix=$(plutil -extract ApplicationIdentifierPrefix.0 raw "$profile_plist")
+    team_id=$(plutil -extract TeamIdentifier.0 raw "$profile_plist")
+    get_task_allow=$(plutil -extract Entitlements.get-task-allow raw "$profile_plist" 2>/dev/null || echo false)
+    sed -e "s/\$(AppIdentifierPrefix)/${app_id_prefix}./g" \
+        -e "s/\$(TeamIdentifier)/${team_id}/g" \
+        -e "s/\$(CFBundleIdentifier)/${bundle_identifier}/g" \
+        crates/zed/resources/ios/zed.entitlements > "$output"
+    plutil -insert get-task-allow -bool "$get_task_allow" "$output"
+    plutil -lint "$output" > /dev/null
+}
+
+# Checks that the provisioning profile is for iOS, allows the bundle identifier,
+# contains the certificate of the signing identity and has not expired.
+check_provisioning_profile() {
+    local profile_plist=$1 identity_hash=$2 app_id pattern expiration index=0 certificate found=false
+    if ! plutil -extract Platform xml1 -o - "$profile_plist" | grep -q '<string>iOS</string>'; then
+        echo "The provisioning profile is not for iOS." >&2
+        return 1
+    fi
+    app_id="$(plutil -extract ApplicationIdentifierPrefix.0 raw "$profile_plist").${bundle_identifier}"
+    pattern=$(plutil -extract Entitlements.application-identifier raw "$profile_plist")
+    # The application identifier of a profile can be a wildcard pattern.
+    # shellcheck disable=SC2053
+    if [[ "$app_id" != $pattern ]]; then
+        echo "The provisioning profile ($pattern) does not allow $app_id." >&2
+        return 1
+    fi
+    expiration=$(plutil -extract ExpirationDate raw "$profile_plist")
+    if [[ "$expiration" < "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ]]; then
+        echo "The provisioning profile expired on $expiration." >&2
+        return 1
+    fi
+    while certificate=$(plutil -extract "DeveloperCertificates.${index}" raw "$profile_plist" 2>/dev/null); do
+        if [[ "$(base64 -D <<< "$certificate" | shasum -a 1 | cut -d ' ' -f 1 | tr a-f A-F)" == "$identity_hash" ]]; then
+            found=true
+        fi
+        index=$((index + 1))
+    done
+    if [[ "$found" != true ]]; then
+        echo "The provisioning profile does not contain the certificate of the signing identity." >&2
+        return 1
+    fi
+}
+
+if [[ "$target_kind" == "simulator" ]]; then
+    echo "Signing the simulator bundle ad hoc"
+    codesign --force --sign - --timestamp=none "$app_path"
+elif [[ -n "${ZED_IOS_SIGNING_IDENTITY:-}" && -n "${ZED_IOS_PROVISIONING_PROFILE:-}" ]]; then
+    identity_hash=$(security find-identity -v -p codesigning |
+        awk -v identity="$ZED_IOS_SIGNING_IDENTITY" 'index($0, identity) && $2 ~ /^[0-9A-F]+$/ { print $2; exit }')
+    if [[ -z "$identity_hash" ]]; then
+        echo "No valid code signing identity matches ${ZED_IOS_SIGNING_IDENTITY}." >&2
+        exit 1
+    fi
+    profile_plist="${work_dir}/profile.plist"
+    security cms -D -i "$ZED_IOS_PROVISIONING_PROFILE" > "$profile_plist"
+    check_provisioning_profile "$profile_plist" "$identity_hash"
+    resolve_entitlements "$profile_plist" "${work_dir}/zed.entitlements"
+    cp "$ZED_IOS_PROVISIONING_PROFILE" "${app_path}/embedded.mobileprovision"
+    echo "Signing the device bundle with $identity_hash"
+    codesign --force --sign "$identity_hash" --timestamp=none --generate-entitlement-der \
+        --entitlements "${work_dir}/zed.entitlements" "$app_path"
+else
+    echo "====== WARNING ======"
+    echo "ZED_IOS_SIGNING_IDENTITY or ZED_IOS_PROVISIONING_PROFILE is not set."
+    echo "The device bundle is signed ad hoc and cannot be installed on a device."
+    echo "====== WARNING ======"
+    codesign --force --sign - --timestamp=none "$app_path"
+fi
+codesign --verify --strict "$app_path"
+
+echo "Created application bundle:"
+echo "$app_path"
+
+if [[ -n "$install_simulator" ]]; then
+    xcrun simctl install "$install_simulator" "$app_path"
+    xcrun simctl launch --terminate-running-process "$install_simulator" "$bundle_identifier"
+fi

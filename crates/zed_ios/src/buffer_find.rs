@@ -18,7 +18,7 @@ pub(crate) struct Options {
 
 #[cfg(target_os = "ios")]
 impl Options {
-    fn pattern(&self, query: &str) -> Result<SearchQuery> {
+    pub(crate) fn pattern(&self, query: &str) -> Result<SearchQuery> {
         ensure!(
             !query.is_empty() && query.len() <= 1024,
             "Saisissez un motif de 1 à 1 024 octets"

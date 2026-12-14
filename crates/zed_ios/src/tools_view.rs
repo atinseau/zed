@@ -518,6 +518,18 @@ impl Workspace {
         {
             return self.profiles_panel(panel, header, t, picker, cx);
         }
+        if let Some(output) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.thread.output.as_ref())
+        {
+            return output.panel(
+                panel,
+                header,
+                self.tabs[self.active].thread.pending.as_ref().map(|p| p.id),
+                cx,
+            );
+        }
         let panel = panel.child(self.thread_header(header, cx));
         let mut list = div()
             .id("agent-thread")

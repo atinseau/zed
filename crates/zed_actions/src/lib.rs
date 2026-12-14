@@ -590,6 +590,30 @@ pub mod agent {
     actions!(
         agent,
         [
+            /// Scroll the output by one page up.
+            ScrollOutputPageUp,
+            /// Scroll the output by one page down.
+            ScrollOutputPageDown,
+            /// Scroll the output up by three lines.
+            ScrollOutputLineUp,
+            /// Scroll the output down by three lines.
+            ScrollOutputLineDown,
+            /// Scroll the output to the top.
+            ScrollOutputToTop,
+            /// Scroll the output to the bottom.
+            ScrollOutputToBottom,
+            /// Scroll the output to the previous user message.
+            ScrollOutputToPreviousMessage,
+            /// Scroll the output to the next user message.
+            ScrollOutputToNextMessage,
+            /// Toggles in-thread search over the current agent thread's contents.
+            ToggleSearch,
+            /// Closes the thread search bar.
+            DismissThreadSearch,
+            /// Selects the next thread search match.
+            SelectNextThreadMatch,
+            /// Selects the previous thread search match.
+            SelectPreviousThreadMatch,
             /// Opens the agent diff view to review changes.
             OpenAgentDiff,
             /// Keeps the current suggestion or change.

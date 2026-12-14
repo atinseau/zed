@@ -12,7 +12,7 @@ use editor::{
 };
 use gpui::{
     Action, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Subscription, Task,
-    TextStyle, WeakEntity, actions, prelude::*,
+    TextStyle, WeakEntity, prelude::*,
 };
 use markdown::{
     Markdown, MarkdownOptions, ParsedMarkdown, filter_non_rendered_matches,
@@ -29,17 +29,9 @@ use util::paths::PathMatcher;
 use super::subagent_card::acp_subagent_card;
 use crate::entry_view_state::EntryViewState;
 
-actions!(
-    agent,
-    [
-        /// Closes the thread search bar.
-        DismissThreadSearch,
-        /// Selects the next thread search match.
-        SelectNextThreadMatch,
-        /// Selects the previous thread search match.
-        SelectPreviousThreadMatch,
-    ]
-);
+pub use zed_actions::agent::{
+    DismissThreadSearch, SelectNextThreadMatch, SelectPreviousThreadMatch,
+};
 
 /// Debounce for streaming thread updates, which can fire once per streamed
 /// chunk. Query edits are handled immediately instead (see the query editor

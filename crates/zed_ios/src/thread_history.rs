@@ -316,6 +316,7 @@ impl Workspace {
         if thread.failed && command != "thread-copy" {
             return self.message("Réessayez l’enregistrement dans Agent.", true, cx);
         }
+        thread.output = None;
         thread.options = false;
         thread.confirm_forget = false;
         let record = &thread.record;

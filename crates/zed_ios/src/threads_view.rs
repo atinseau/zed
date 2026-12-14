@@ -229,6 +229,14 @@ impl Workspace {
             .gap_0()
             .child(icon("zed_agent", BLUE))
             .child(label(title).ml_2());
+        if t.can_read() {
+            header = header.child(thread_search::control(
+                cx,
+                "agent::ToggleSearch",
+                "magnifying_glass",
+                false,
+            ));
+        }
         if t.proposal.is_none() && t.pending.is_none() {
             if t.writing != 0 {
                 header = header.child(

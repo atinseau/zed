@@ -84,7 +84,10 @@ pub use thread_import::{
     channels_with_threads, import_threads_from_other_channels,
 };
 pub use zed_actions::agent::{
-    CycleFavoriteModels, Keep, KeepAll, OpenAgentDiff, Reject, RejectAll, UndoLastReject,
+    CycleFavoriteModels, Keep, KeepAll, OpenAgentDiff, Reject, RejectAll, ScrollOutputLineDown,
+    ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom,
+    ScrollOutputToNextMessage, ScrollOutputToPreviousMessage, ScrollOutputToTop, ToggleSearch,
+    UndoLastReject,
 };
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
 
@@ -356,24 +359,6 @@ actions!(
         ResetThreadToDefaults,
         /// Saves a thread-only thread's profile, model, and model options as your defaults.
         SaveThreadAsDefaults,
-        /// Scroll the output by one page up.
-        ScrollOutputPageUp,
-        /// Scroll the output by one page down.
-        ScrollOutputPageDown,
-        /// Scroll the output up by three lines.
-        ScrollOutputLineUp,
-        /// Scroll the output down by three lines.
-        ScrollOutputLineDown,
-        /// Scroll the output to the top.
-        ScrollOutputToTop,
-        /// Scroll the output to the bottom.
-        ScrollOutputToBottom,
-        /// Scroll the output to the previous user message.
-        ScrollOutputToPreviousMessage,
-        /// Scroll the output to the next user message.
-        ScrollOutputToNextMessage,
-        /// Toggles in-thread search over the current agent thread's contents.
-        ToggleSearch,
         /// Import agent threads from other Zed release channels (e.g. Preview, Nightly).
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.

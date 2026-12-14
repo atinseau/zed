@@ -3280,6 +3280,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-shift-p", ShowActions, None),
     ]);
     view::preview::embedded::bind(cx);
+    view::thread_search::bind(cx);
 
     if modal {
         match settings::KeymapFile::load_asset_allow_partial_failure(settings::VIM_KEYMAP_PATH, cx)

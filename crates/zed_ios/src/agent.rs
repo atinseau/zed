@@ -19,6 +19,7 @@ struct Live {
 
 #[derive(Default)]
 pub(super) struct Thread {
+    pub output: Option<view::thread_search::Output>,
     pub record: crate::thread_store::Record,
     pub library: Option<thread_history::Library>,
     pub private: bool,
@@ -477,6 +478,7 @@ impl Workspace {
         tab.thread.error.clear();
         tab.thread.retry = None;
         let (cancel, stop) = oneshot::channel();
+        tab.thread.output = None;
         tab.thread.pending = Some(Pending {
             id,
             prompt: prompt.clone(),
@@ -510,16 +512,17 @@ impl Workspace {
                     .await;
                 let active = view
                     .update(cx, |w, cx| {
-                        let Some(pending) = w
+                        let Some(tab) = w
                             .tabs
                             .iter_mut()
-                            .filter_map(|t| t.thread.pending.as_mut())
-                            .find(|p| p.id == id)
+                            .find(|t| t.thread.pending.as_ref().is_some_and(|p| p.id == id))
                         else {
                             return false;
                         };
                         if let Ok(mut live) = received.try_lock() {
+                            let pending = tab.thread.pending.as_mut().unwrap();
                             if let Some(permission) = live.permission.take() {
+                                tab.thread.output = None;
                                 pending.permission = Some(permission);
                                 pending.preview.clear();
                                 pending.bytes = 0;
@@ -530,6 +533,7 @@ impl Workspace {
                                     pending.preview.clone_from(&live.text);
                                 }
                                 pending.bytes = live.text.len();
+                                tab.thread.refresh_output(cx);
                                 cx.notify();
                             }
                         }
@@ -568,11 +572,13 @@ impl Workspace {
                             answer
                         };
                         tab.thread.record.push(&tab.path, prompt, summary);
+                        tab.thread.refresh_output(cx);
                         tab.thread.shown = 0;
                         let owner = tab.editor.entity_id();
                         workspace.save_thread(owner, cx);
                     }
                     Err(error) => {
+                        tab.thread.output = None;
                         tab.thread.error = error.to_string();
                         tab.thread.retry = Some((prompt, edit));
                     }
@@ -594,6 +600,7 @@ impl Workspace {
         if tab.thread.pending.as_ref().is_some_and(|p| p.id == id)
             && let Some(pending) = tab.thread.pending.take()
         {
+            tab.thread.output = None;
             tab.thread.retry = Some((pending.prompt, pending.edit));
             tab.thread.error = "Demande arrêtée".into();
             cx.notify();

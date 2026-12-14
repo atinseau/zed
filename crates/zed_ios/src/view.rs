@@ -17,6 +17,8 @@ mod repl_view;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path = "thread_search.rs"]
+pub(super) mod thread_search;
 #[path = "toolchain_view.rs"]
 mod toolchain_view;
 #[path = "tools_view.rs"]
@@ -540,6 +542,16 @@ impl Workspace {
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
             if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
+                if t.can_read() {
+                    for &(key, title) in thread_search::COMMANDS {
+                        if key.starts_with("agent::ScrollOutput")
+                            || key == "agent::ToggleSearch"
+                            || t.output.as_ref().is_some_and(|o| o.searching)
+                        {
+                            push(title, PanelAction::File(key));
+                        }
+                    }
+                }
                 if t.proposal.is_some() || t.deferred() {
                     push(
                         "Examiner les modifications de l’agent",
@@ -2284,6 +2296,9 @@ impl Workspace {
             "forward" => self.navigate_history(false, window, cx),
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
+            name if thread_search::COMMANDS.iter().any(|(key, _)| name == *key) => {
+                self.output_command(name, window, cx)
+            }
             name if name.starts_with("agent::") => self.review_command(name, window, cx),
             "agent-select-profile" | "agent-manage-profiles" => {
                 self.panel = Panel::Agent;
@@ -3590,11 +3605,19 @@ impl Render for Workspace {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.thread.proposal.is_some());
+        let thread = self.tabs.get(self.active).map(|t| &t.thread);
+        let output = thread.and_then(|t| t.output.as_ref());
+        let searching = output.is_some_and(|o| o.searching);
+        let reading = output.is_some();
+        let field_focused =
+            output.is_some_and(|o| o.searching && o.field.focus_handle(cx).is_focused(window));
+        let readable = thread.is_some_and(|t| t.can_read());
         let agent_panel = show_panel
             && self.form.is_none()
             && self.panel == Panel::Agent
             && (!wide
-                || (reviewing && self.agent_focus.is_focused(window))
+                || field_focused
+                || ((readable || reviewing) && self.agent_focus.is_focused(window))
                 || self
                     .tabs
                     .get(self.active)
@@ -3618,10 +3641,11 @@ impl Render for Workspace {
                 window.focus(&self.git_focus, cx);
             }
         } else if agent_panel {
-            if !self.agent_focus.is_focused(window) {
+            if !field_focused && !self.agent_focus.is_focused(window) {
                 window.focus(&self.agent_focus, cx);
             }
-        } else if self.agent_focus.is_focused(window)
+        } else if field_focused
+            || self.agent_focus.is_focused(window)
             || self.git_focus.is_focused(window)
             || self.debug_focus.is_focused(window)
             || (!environment && self.environment_focus.is_focused(window))
@@ -3662,8 +3686,13 @@ impl Render for Workspace {
                 .get(self.active)
                 .and_then(|t| t.thread.pending.as_ref()?.permission.as_ref());
             center = center.child(panel.when(agent_panel, |p| {
-                p.track_focus(&self.agent_focus)
-                    .key_context(if reviewing {
+                p.when(readable, |p| thread_search::listen(p, cx, searching))
+                    .track_focus(&self.agent_focus)
+                    .key_context(if searching {
+                        "DuoAgent DuoThreadSearch"
+                    } else if reading {
+                        "DuoAgent DuoTranscript"
+                    } else if reviewing {
                         "DuoAgent DuoAgentDiff"
                     } else {
                         "DuoAgent"

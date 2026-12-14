@@ -506,12 +506,11 @@ impl Workspace {
     }
 
     pub(super) fn agent_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
-        if self.composer.is_some() && let Some(tab) = self.tabs.get(self.active) {
+        if let Some(session)=&self.composer && let Some(tab) = self.tabs.get(self.active) {
             // The background is inert while a message is open. Leave the last
             // exchange in view instead of showing non-interactive buttons.
             let t = &tab.thread;
-            let mut preview = div().flex_1().min_h_0().overflow_hidden().py_2()
-                .child(note(tab.path.clone(), MUTED));
+            let mut preview = div().flex_1().min_h_0().overflow_hidden().py_2();
             if let Some(p) = &t.pending {
                 let status = if p.permission.is_some() {
                     "Accès demandé · fermez la saisie pour répondre"
@@ -521,10 +520,10 @@ impl Workspace {
                     &p.preview
                 };
                 preview = preview.child(note(p.prompt.clone(), BLUE)).child(note(status.to_owned(), TEXT));
-            } else if let Some((question, answer)) = t.record.turns.last() {
+            } else if session.sources.history && let Some((question, answer)) = t.record.turns.last() {
                 preview = preview.child(note(question.clone(), BLUE)).child(note(answer.clone(), TEXT));
             } else {
-                for other in self.tabs.iter().filter(|other| t.attachments.contains(&other.editor.entity_id())) {
+                for other in session.sources.files.iter().skip(1) {
                     preview = preview.child(note(other.path.clone(), MUTED));
                 }
             }

@@ -58,6 +58,8 @@ use language::Buffer;
 use std::collections::VecDeque;
 use theme::ActiveTheme;
 
+#[path = "context_picker.rs"]
+mod context_picker;
 #[path = "composer.rs"]
 mod composer;
 #[path = "blame.rs"]
@@ -3381,6 +3383,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
     view::preview::embedded::bind(cx);
     agent_queue::bind(cx);
     composer::bind(cx);
+    context_picker::bind(cx);
     view::thread_search::bind(cx);
 
     if modal {

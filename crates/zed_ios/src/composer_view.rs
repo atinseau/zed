@@ -13,10 +13,6 @@ impl Workspace {
             Form::Follow(_) => "Ajouter",
             _ => "Envoyer",
         };
-        let count = self
-            .tabs
-            .get(self.active)
-            .map_or(1, |t| t.thread.attachments.len() + 1);
         let limit = crate::thread_store::MAX_PROMPT;
         let size = self.input.read(cx).buffer().read(cx).len(cx).0;
         let mut toolbar = row()
@@ -58,14 +54,9 @@ impl Workspace {
         let details = if size > limit {
             format!("Trop long · {size} / {limit} octets")
         } else {
-            let name = self.tabs.get(self.active).map_or("", |t| t.tab_title());
-            let extra = if count > 1 {
-                format!(" + {}", count - 1)
-            } else {
-                String::new()
-            };
+            let summary = session.map_or_else(String::new, |s| s.sources.summary());
             format!(
-                "{name}{extra} et historique · {} · {}",
+                "{summary} · {} · {}",
                 self.settings.model(),
                 self.settings.endpoint()
             )
@@ -108,15 +99,28 @@ impl Workspace {
             body = body.flex_none()
         }
         body.child(
-            div()
-                .id("composer-context")
+            row()
                 .flex_none()
-                .overflow_x_scroll()
-                .whitespace_nowrap()
-                .pb_1()
-                .text_size(px(11.))
-                .text_color(rgb(if size > limit { 0xff9990 } else { MUTED }))
-                .child(details),
+                .child(button(
+                    cx,
+                    "pick-context",
+                    "paperclip",
+                    "Contexte",
+                    BLUE,
+                    |w, win, cx| w.open_context(false, win, cx),
+                ))
+                .child(
+                    div()
+                        .id("composer-context")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .whitespace_nowrap()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(if size > limit { 0xff9990 } else { MUTED }))
+                        .child(details),
+                ),
         )
         .child(input)
         .child(toolbar.child(div().flex_1()).child(button(

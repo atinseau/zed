@@ -42,6 +42,7 @@ pub(super) struct Thread {
     pub review_menu: bool,
     pub confirm_forget: bool,
     pub pending: Option<Pending>,
+    pub retry_sources: Option<crate::agent_context::Sources>,
     pub retry: Option<(String, bool)>,
     pub attachments: Vec<gpui::EntityId>,
     pub picking: bool,
@@ -49,6 +50,7 @@ pub(super) struct Thread {
 }
 
 pub(super) struct Pending {
+    pub sources: crate::agent_context::Sources,
     pub stamp: [u8; 32],
     pub queued: Option<crate::message_queue::Entry>,
     pub id: uuid::Uuid,
@@ -151,7 +153,9 @@ fn run_request(
         messages.push(json!({"role":"user","content":prompt}));
         messages.push(json!({"role":"assistant","content":answer}));
     }
-    let content = if let [file] = input.documents.as_slice() {
+    let content = if input.documents.is_empty() {
+        input.prompt.clone()
+    } else if let [file] = input.documents.as_slice() {
         format!("File {}:\n{}\n\n{}", file.path, file.text, input.prompt)
     } else {
         format!(
@@ -380,51 +384,8 @@ impl Workspace {
 
     #[cfg(target_env = "sim")]
     fn agent_inputs(&self, edit: bool, cx: &App) -> Result<(Vec<Input>, Vec<gpui::EntityId>)> {
-        self.inputs_at(self.active, edit, cx)
+        self.resolve_sources(self.active, edit, &self.default_sources(self.active), cx)
     }
-    pub(super) fn inputs_at(
-        &self,
-        index: usize,
-        edit: bool,
-        cx: &App,
-    ) -> Result<(Vec<Input>, Vec<gpui::EntityId>)> {
-        let owner = self.tabs.get(index).context("Ouvrez un fichier")?;
-        let mut targets = vec![owner.editor.entity_id()];
-        targets.extend_from_slice(&owner.thread.attachments);
-        let mut documents = Vec::new();
-        let mut size = 0;
-        for (id, target) in targets.iter().enumerate() {
-            ensure!(!targets[..id].contains(target), "Fichier joint en double");
-            let tab = self
-                .tabs
-                .iter()
-                .find(|t| t.editor.entity_id() == *target)
-                .context("Fichier joint fermé")?;
-            ensure!(
-                tab.draft_title.is_none(),
-                "Enregistrez le Markdown avant de le partager avec l’agent"
-            );
-            let editor = tab.editor.read(cx);
-            ensure!(
-                !edit || !editor.read_only(cx),
-                "{} en lecture seule",
-                tab.path
-            );
-            let text = editor.text(cx);
-            size += text.len();
-            ensure!(
-                size <= MAX_BYTES,
-                "Sélection trop longue pour l’agent (32 Kio au total)"
-            );
-            documents.push(Input {
-                id,
-                path: tab.path.clone(),
-                text,
-            });
-        }
-        Ok((documents, targets))
-    }
-
     pub(super) fn ask_agent(
         &mut self,
         prompt: String,
@@ -443,8 +404,18 @@ impl Workspace {
     ) -> Result<()> {
         crate::thread_store::validate_prompt(&prompt)?;
         let (profile, allowed) = self.policy_at(index, edit)?;
-        let (documents, targets) = self.inputs_at(index, edit, cx)?;
-        let stamp = self.agent_stamp(&profile, &allowed, &documents, &targets)?;
+        let sources = match how {
+            agent_queue::Dispatch::Queued(key) => self
+                .tabs
+                .get(index)
+                .and_then(|t| t.thread.queue.get(key))
+                .context("Message indisponible")?
+                .sources
+                .clone(),
+            _ => self.active_sources(index),
+        };
+        let (documents, targets) = self.resolve_sources(index, edit, &sources, cx)?;
+        let stamp = self.agent_stamp(&profile, &allowed, &documents, &targets, &sources)?;
         let namespace = self.agent_scope();
         let tab = self.tabs.get_mut(index).context("Ouvrez un fichier")?;
         ensure!(
@@ -505,7 +476,11 @@ impl Workspace {
             model: self.settings.model().to_owned(),
             documents,
             prompt: prompt.clone(),
-            turns: tab.thread.record.context(),
+            turns: if sources.history {
+                tab.thread.record.context()
+            } else {
+                Vec::new()
+            },
             edit,
         };
         tab.thread.activity.clear();
@@ -518,6 +493,7 @@ impl Workspace {
         tab.thread.attachments.clear();
         tab.thread.error.clear();
         tab.thread.retry = None;
+        tab.thread.retry_sources = None;
         let (cancel, stop) = oneshot::channel();
         tab.thread.output = None;
         if let agent_queue::Dispatch::Queued(key) = how {
@@ -528,6 +504,7 @@ impl Workspace {
         // callbacks also check the request UUID before touching this thread.
         tab.thread.pending = Some(Pending {
             stamp,
+            sources,
             queued,
             id,
             prompt: prompt.clone(),
@@ -634,6 +611,8 @@ impl Workspace {
                         tab.thread.output = None;
                         tab.thread.error = error.to_string();
                         tab.thread.retry = pending.queued.is_none().then_some((prompt, edit));
+                        tab.thread.retry_sources =
+                            tab.thread.retry.as_ref().map(|_| pending.sources);
                         tab.thread.queue.failed(pending.queued);
                     }
                 }
@@ -657,6 +636,7 @@ impl Workspace {
             tab.thread.output = None;
             tab.thread.queue.pause("Arrêt manuel");
             tab.thread.retry = Some((pending.prompt, pending.edit));
+            tab.thread.retry_sources = Some(pending.sources);
             tab.thread.error = "Demande arrêtée".into();
             cx.notify();
         }
@@ -674,6 +654,11 @@ impl Workspace {
             return;
         };
         self.present_with_text(Form::Prompt(edit), Some(prompt), window, cx);
+        if let Some(source) = self.tabs[self.active].thread.retry_sources.clone()
+            && let Some(s) = self.composer.as_mut()
+        {
+            s.sources = source;
+        }
     }
 
     pub(super) fn update_review(

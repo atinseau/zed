@@ -61,6 +61,7 @@ impl Workspace {
         allowed: &Allowed,
         documents: &[Input],
         targets: &[gpui::EntityId],
+        sources: &crate::agent_context::Sources,
     ) -> Result<[u8; 32]> {
         let context = serde_json::to_string(&(
             self.agent_scope().ok(),
@@ -69,21 +70,30 @@ impl Workspace {
             profile,
             allowed.schemas(),
             documents,
+            sources,
             format!("{targets:?}"),
         ))?;
         Ok(crate::project_search::hash(&context))
     }
 
-    fn queue_stamp(&self, edit: bool, cx: &App) -> Result<[u8; 32]> {
+    fn queue_stamp(
+        &self,
+        edit: bool,
+        sources: &crate::agent_context::Sources,
+        cx: &App,
+    ) -> Result<[u8; 32]> {
         let (profile, allowed) = self.profile_policy(edit)?;
-        let (docs, targets) = self.inputs_at(self.active, edit, cx)?;
-        self.agent_stamp(&profile, &allowed, &docs, &targets)
+        let (docs, targets) = self.resolve_sources(self.active, edit, sources, cx)?;
+        self.agent_stamp(&profile, &allowed, &docs, &targets, sources)
     }
 
     pub(super) fn steer_for_tool(&self, cx: &App) -> Option<(Uuid, String)> {
         let t = &self.tabs.get(self.active)?.thread;
         let p = t.pending.as_ref()?;
-        if self.form.is_some() || p.edit || p.stamp != self.queue_stamp(false, cx).ok()? {
+        if self.form.is_some()
+            || p.edit
+            || p.stamp != self.queue_stamp(false, &p.sources, cx).ok()?
+        {
             return None;
         }
         let entry = t.queue.steering(None, p.stamp, &p.prompt)?;
@@ -220,9 +230,10 @@ impl Workspace {
                         < crate::thread_store::MAX_TURNS,
                 "Limite de 100 échanges"
             );
-            let stamp = self.queue_stamp(edit, cx)?;
+            let sources = self.active_sources(self.active);
+            let stamp = self.queue_stamp(edit, &sources, cx)?;
             let q = &mut self.tabs[self.active].thread.queue;
-            q.set(message, text, edit, stamp)?;
+            q.set(message, text, edit, stamp, sources)?;
             if message.is_some() {
                 q.paused = None;
             }

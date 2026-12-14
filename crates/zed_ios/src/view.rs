@@ -17,6 +17,8 @@ mod repl_view;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path = "context_view.rs"]
+mod context_view;
 #[path = "composer_view.rs"]
 mod composer_view;
 #[path = "queue_view.rs"]
@@ -549,6 +551,8 @@ impl Workspace {
             push("Agent", PanelAction::Navigate(Panel::Agent));
             push("Conversations", PanelAction::Heading);
             if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread) {
+                push("Agent · Ajouter la sélection au fil",PanelAction::File("agent::AddSelectionToThread"));
+                push("Agent · Choisir le contexte",PanelAction::File("agent::OpenAddContextMenu"));
                 if t.pending.is_some() || t.queue.first().is_some() {
                     push("Agent · Ajouter une question à la file",PanelAction::File("queue-add"));
                     if self.profile_policy(true).is_ok() {
@@ -2329,6 +2333,8 @@ impl Workspace {
             name if thread_search::COMMANDS.iter().any(|(key, _)| name == *key) => {
                 self.output_command(name, window, cx)
             }
+            "agent::AddSelectionToThread" => self.open_context(true,window,cx),
+            "agent::OpenAddContextMenu" => self.open_context(false,window,cx),
             name if name.starts_with("agent::") => self.review_command(name, window, cx),
             "agent-select-profile" | "agent-manage-profiles" => {
                 self.panel = Panel::Agent;
@@ -3536,13 +3542,13 @@ impl Render for Workspace {
                 cx,
                 "cancel-form",
                 "",
-                if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
+                if self.picking_context() { "Terminé" } else if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
                     "Fermer"
                 } else {
                     "Annuler"
                 },
                 BLUE,
-                |workspace, window, cx| workspace.dismiss(window, cx),
+                |workspace, window, cx| if workspace.picking_context(){ workspace.open_context(false,window,cx) }else{workspace.dismiss(window, cx)},
             ));
         }
         if let Some(tab) = self.tabs.get(self.active)
@@ -3650,7 +3656,9 @@ impl Render for Workspace {
             && self.form.is_none()
             && matches!(self.panel, Panel::Debug | Panel::Repl);
         let environment = show_panel && self.form.is_none() && self.panel == Panel::Environments;
-        if environment && !wide {
+        if self.picking_context() {
+            window.focus(&self.agent_focus, cx);
+        } else if environment && !wide {
             if !self.environment_focus.is_focused(window) {
                 window.focus(&self.environment_focus, cx)
             }
@@ -3835,7 +3843,7 @@ impl Render for Workspace {
             )
         );
         let message_full = self.composer.as_ref().is_some_and(|s|s.expanded || compact);
-        if !closing && !filtering && let Some(form) = &self.form {
+        if !closing && !filtering && !self.picking_context() && let Some(form) = &self.form {
             surface = surface.child(if form.composing() {
                 self.composer_view(form, compact, cx)
             } else {
@@ -3863,7 +3871,9 @@ impl Render for Workspace {
                     .occlude(),
             );
         }
-        if !message_full {
+        if self.picking_context() {
+            surface = surface.child(self.context_view(cx));
+        } else if !message_full {
             surface = surface.child(center);
         }
 
@@ -3912,7 +3922,15 @@ impl Render for Workspace {
                             }
                         },
                     ))
-                    .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
+                    .capture_action(cx.listener(|w, _: &zed_actions::agent::AddSelectionToThread, win, cx| {
+                cx.stop_propagation();
+                w.open_context(true, win, cx)
+            }))
+            .capture_action(cx.listener(|w, _: &context_picker::OpenAddContextMenu, win, cx| {
+                cx.stop_propagation();
+                w.open_context(false, win, cx)
+            }))
+            .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
                         if w.form.is_none() {
                             cx.stop_propagation();
                             w.thread_command("thread-new", window, cx)
@@ -4683,6 +4701,11 @@ impl Render for Workspace {
             }))
             .capture_key_down(
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                    if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
+                        cx.stop_propagation();
+                        workspace.open_context(false, window, cx);
+                        return;
+                    }
                     if matches!(workspace.form, Some(Form::Trash(..) | Form::TrashList(_))) {
                         if event.keystroke.key == "escape" {
                             workspace.dismiss(window, cx)
@@ -4951,6 +4974,8 @@ impl PanelAction {
             Self::File("replace-project") => Some("⇧⌘H"),
             Self::File("back") => Some("⌃−"),
             Self::File("forward") => Some("⌃⇧−"),
+            Self::File("agent::AddSelectionToThread") => Some("⌘>"),
+            Self::File("agent::OpenAddContextMenu") => Some("⌃;"),
             Self::File("agent::OpenAgentDiff") => Some("⌃⇧R"),
             Self::File("agent::Keep") => Some("⌘Y"),
             Self::File("agent::Reject") => Some("⌥⌘Z"),

@@ -13,12 +13,16 @@ struct Destination {
     private: bool,
 }
 pub(super) struct Draft {
+    sources: crate::agent_context::Sources,
     destination: Destination,
     editor: Entity<Editor>,
 }
 pub(super) struct Session {
     destination: Destination,
     pub expanded: bool,
+    pub edit: bool,
+    pub picking: bool,
+    pub sources: crate::agent_context::Sources,
     pub draft_slot: Option<usize>,
 }
 impl Form {
@@ -54,7 +58,12 @@ impl Workspace {
         } else {
             None
         };
+        let edit = matches!(form, Form::Prompt(true)) || matches!(form,Form::Follow(c) if c.edit);
+        let sources = self.composer_sources(form);
         self.composer = self.destination().map(|destination| Session {
+            sources,
+            edit,
+            picking: false,
             destination,
             expanded: false,
             draft_slot: slot,
@@ -67,6 +76,9 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|s| s.destination == draft.destination)
         {
+            if let Some(s) = self.composer.as_mut() {
+                s.sources = draft.sources;
+            }
             draft.editor.update(cx, |e, cx| {
                 e.set_mode(compact_mode());
                 e.set_placeholder_text(hint, window, cx);
@@ -91,6 +103,9 @@ impl Workspace {
     }
 
     pub(super) fn check_composer(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.picking_context() {
+            return false;
+        }
         if self
             .composer
             .as_ref()
@@ -122,6 +137,7 @@ impl Workspace {
         };
         self.tabs[self.active].thread.drafts[slot] = Some(Draft {
             destination: session.destination,
+            sources: session.sources,
             editor: self.input.clone(),
         });
         self.dismiss(window, cx);

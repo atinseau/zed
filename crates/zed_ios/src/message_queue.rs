@@ -11,6 +11,7 @@ pub struct Entry {
     pub edit: bool,
     pub steer: bool,
     pub stamp: [u8; 32],
+    pub sources: crate::agent_context::Sources,
 }
 
 #[derive(Default)]
@@ -50,6 +51,7 @@ impl Queue {
         text: String,
         edit: bool,
         stamp: [u8; 32],
+        sources: crate::agent_context::Sources,
     ) -> Result<()> {
         crate::thread_store::validate_prompt(&text)?;
         if let Some(id) = id {
@@ -60,6 +62,7 @@ impl Queue {
                 .ok_or_else(|| anyhow::anyhow!("Message retiré de la file"))?;
             item.text = text;
             item.stamp = stamp;
+            item.sources = sources;
         } else {
             ensure!(
                 self.entries.len() < crate::thread_store::MAX_TURNS,
@@ -72,6 +75,7 @@ impl Queue {
                 edit,
                 steer: false,
                 stamp,
+                sources,
             });
             self.next += 1;
             self.paused = None;
@@ -112,7 +116,8 @@ mod tests {
     fn pair() -> Queue {
         let mut q = Queue::default();
         for s in ["un", "deux"] {
-            q.set(None, s.into(), false, [7; 32]).unwrap()
+            q.set(None, s.into(), false, [7; 32], Default::default())
+                .unwrap()
         }
         q
     }
@@ -121,10 +126,26 @@ mod tests {
         let mut q = pair();
         let id = q.first().unwrap().id;
         assert!(q.candidate(Some(id)).is_none());
-        q.set(Some(id), "révision".into(), false, [8; 32]).unwrap();
+        q.set(
+            Some(id),
+            "révision".into(),
+            false,
+            [8; 32],
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(q.candidate(None).unwrap().text, "révision");
         q.remove(id);
-        assert!(q.set(Some(id), "périmé".into(), false, [7; 32]).is_err());
+        assert!(
+            q.set(
+                Some(id),
+                "périmé".into(),
+                false,
+                [7; 32],
+                Default::default()
+            )
+            .is_err()
+        );
         assert_eq!(q.first().unwrap().text, "deux");
     }
     #[test]
@@ -136,7 +157,8 @@ mod tests {
         q.failed(Some(first));
         assert_eq!(q.entries.len(), 2);
         assert!(q.candidate(None).is_none());
-        q.set(None, "trois".into(), false, [7; 32]).unwrap();
+        q.set(None, "trois".into(), false, [7; 32], Default::default())
+            .unwrap();
         assert_eq!(q.candidate(None).unwrap().text, "un");
         q.pause("Arrêt");
         assert!(q.candidate(None).is_none());
@@ -146,7 +168,8 @@ mod tests {
         let mut q = pair();
         let second = q.entries[1].clone();
         q.remove(second.id);
-        q.set(None, "trois".into(), false, [7; 32]).unwrap();
+        q.set(None, "trois".into(), false, [7; 32], Default::default())
+            .unwrap();
         q.failed(Some(second));
         assert_eq!(
             q.entries

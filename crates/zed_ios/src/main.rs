@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "ios", test))]
+mod agent_context;
+#[cfg(any(target_os = "ios", test))]
 mod agent_review;
 #[cfg(any(target_os = "ios", test))]
 mod agent_search;

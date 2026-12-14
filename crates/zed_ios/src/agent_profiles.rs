@@ -307,6 +307,7 @@ impl Workspace {
                 tab.thread.record.profile = id;
                 tab.thread.explore = read;
                 tab.thread.retry = None;
+                tab.thread.retry_sources = None;
                 tab.thread.error.clear();
                 self.save_thread(owner, cx);
                 None

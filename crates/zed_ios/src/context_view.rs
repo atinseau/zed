@@ -24,12 +24,10 @@ impl Sources {
         if let Some(snapshot) = &self.diagnostics {
             label = format!("{} · {label}", snapshot.label());
         }
-        if !self.threads.is_empty() {
-            label = format!(
-                "{} fil{} · {label}",
-                self.threads.len(),
-                if self.threads.len() > 1 { "s" } else { "" }
-            );
+        match self.threads.as_slice() {
+            [] => {}
+            [thread] => label = format!("Fil · {} · {label}", thread.title),
+            threads => label = format!("{} fils · {label}", threads.len()),
         }
         label.push_str(if self.history {
             " · Historique inclus"
@@ -431,28 +429,34 @@ impl Workspace {
 impl Workspace {
     fn mention_page(&self, picker: &thread_mention::Picker, cx: &Cx) -> gpui::Div {
         let listing = matches!(picker.page, MentionPage::List(_));
-        let mut bar = row()
-            .child(control(
-                cx,
-                if matches!(picker.page, MentionPage::Summarizing { .. }) {
-                    "Arrêter"
-                } else {
-                    "Retour"
-                },
-                TEXT,
-                move |w, win, cx| {
-                    w.mention_action(
-                        if listing {
-                            MentionAction::Close
-                        } else {
-                            MentionAction::Return
-                        },
-                        win,
-                        cx,
-                    )
-                },
-            ))
-            .child(div().flex_1());
+        let mut bar = if picker.continuing() {
+            row()
+                .child(label("Nouveau fil").text_color(rgb(MUTED)))
+                .min_h(px(40.))
+        } else {
+            row()
+                .child(control(
+                    cx,
+                    if matches!(picker.page, MentionPage::Summarizing { .. }) {
+                        "Arrêter"
+                    } else {
+                        "Retour"
+                    },
+                    TEXT,
+                    move |w, win, cx| {
+                        w.mention_action(
+                            if listing {
+                                MentionAction::Close
+                            } else {
+                                MentionAction::Return
+                            },
+                            win,
+                            cx,
+                        )
+                    },
+                ))
+                .child(div().flex_1())
+        };
         bar = match &picker.page {
             MentionPage::List(_) => bar.child(control(
                 cx,
@@ -467,9 +471,16 @@ impl Workspace {
             MentionPage::Source(_) => bar.child(control(cx, "Résumer", BLUE, |w, win, cx| {
                 w.mention_action(MentionAction::Generate, win, cx)
             })),
-            MentionPage::Preview(_) => bar.child(control(cx, "Joindre", BLUE, |w, win, cx| {
-                w.mention_action(MentionAction::Attach, win, cx)
-            })),
+            MentionPage::Preview(_) => bar.child(control(
+                cx,
+                if picker.continuing() {
+                    "Créer le fil"
+                } else {
+                    "Joindre"
+                },
+                BLUE,
+                |w, win, cx| w.mention_action(MentionAction::Attach, win, cx),
+            )),
             _ => bar,
         };
         let mut body = div().child(bar);
@@ -569,6 +580,7 @@ impl Workspace {
                 body
             }
             MentionPage::Preview(summary) => body
+                .when(picker.continuing(),|body|body.child(caption("Le fil actuel restera dans l’historique. Le nouveau message contiendra uniquement ce résumé et votre question.",MUTED)))
                 .child(caption(
                     format!("Résumé · {} octets · lecture seule", summary.text.len()),
                     BLUE,

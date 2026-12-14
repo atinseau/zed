@@ -248,20 +248,28 @@ impl Workspace {
                 let history = div().child(command(cx, "thread-history", "clock", "", BLUE));
                 #[cfg(target_env = "sim")]
                 let history = workspace_smoke::locate_history(history);
-                header = header
-                    .child(history)
-                    .child(command(cx, "thread-new", "plus", "", BLUE))
-                    .child(
-                        button(
-                            cx,
-                            "thread-options",
-                            "ellipsis",
-                            "",
-                            if t.options { BLUE } else { TEXT },
-                            |w, win, cx| w.toggle_thread_options(win,cx),
-                        )
-                        .h(px(44.)),
-                    );
+                let new_menu =
+                    div()
+                        .flex_none()
+                        .child(command(cx, "thread-new-menu", "plus", "", BLUE));
+                #[cfg(target_env = "sim")]
+                let new_menu =
+                    workspace_smoke::agent_diagnostics_smoke::locate("new-menu", new_menu);
+                header = header.child(history).child(new_menu).child(
+                    button(
+                        cx,
+                        "thread-options",
+                        "ellipsis",
+                        "",
+                        if t.menu == Some(agent::ThreadMenu::Options) {
+                            BLUE
+                        } else {
+                            TEXT
+                        },
+                        |w, win, cx| w.toggle_thread_options(win, cx),
+                    )
+                    .h(px(44.)),
+                );
             }
         }
         header
@@ -279,8 +287,32 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .p_2();
+        if thread.menu == Some(agent::ThreadMenu::New) {
+            let mut list = list.child(command(cx, "thread-new", "plus", "Nouveau fil", BLUE));
+            if thread.can_continue() {
+                let next = div().child(command(
+                    cx,
+                    "thread-summary",
+                    "thread",
+                    "Continuer avec un résumé",
+                    TEXT,
+                ));
+                #[cfg(target_env = "sim")]
+                let next =
+                    workspace_smoke::agent_diagnostics_smoke::locate("continue-thread", next);
+                list = list.child(next);
+            }
+            return panel.child(list.child(command(cx,"thread-private","thread","Fil temporaire",TEXT))
+                .child(note("Un fil temporaire reste en mémoire tant que l’onglet et le fil restent ouverts. Le serveur du modèle peut conserver les messages reçus.",MUTED)));
+        }
         if !thread.private {
-            list = list.child(command(cx, "thread-import", "download", "Importer un fil Zed…", BLUE));
+            list = list.child(command(
+                cx,
+                "thread-import",
+                "download",
+                "Importer un fil Zed…",
+                BLUE,
+            ));
         }
         if !thread.record.turns.is_empty() {
             if !thread.private {
@@ -322,7 +354,13 @@ impl Workspace {
             let markdown = workspace_smoke::thread_markdown_smoke::locate(markdown);
             list = list.child(markdown);
             list = list
-                .child(command(cx, "thread-copy", "copy", "Copier le fil pour Zed", BLUE))
+                .child(command(
+                    cx,
+                    "thread-copy",
+                    "copy",
+                    "Copier le fil pour Zed",
+                    BLUE,
+                ))
                 .child(command(cx, "thread-json", "copy", "Copier en JSON", TEXT));
             if !thread.private {
                 list = list.child(command(
@@ -347,8 +385,6 @@ impl Workspace {
                 .h(px(44.)),
             );
         }
-        list=list.child(command(cx,"thread-private","thread","Nouveau fil temporaire",BLUE))
-            .child(note("Un fil temporaire reste en mémoire tant que l’onglet et le fil restent ouverts. Le serveur du modèle peut conserver les messages reçus.",MUTED));
         panel.child(list)
     }
 }

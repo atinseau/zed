@@ -437,7 +437,7 @@ impl Workspace {
                     }
                 });
             let thread = &mut self.tabs[self.active].thread;
-            thread.options = false;
+            thread.menu = None;
             thread.output = Some(Output {
                 docs,
                 roles,

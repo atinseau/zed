@@ -24,7 +24,7 @@ pub(super) async fn run(
     let (source, turns) = view.update_in(cx, |w, win, cx| {
         let tab = &mut w.tabs[w.active];
         tab.thread.output = None;
-        tab.thread.options = true;
+        tab.thread.menu = Some(agent::ThreadMenu::Options);
         win.dismiss_virtual_keyboard();
         cx.notify();
         (tab.editor.clone(), tab.thread.record.turns.clone())

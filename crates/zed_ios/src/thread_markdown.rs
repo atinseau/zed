@@ -34,7 +34,7 @@ impl Workspace {
         } else {
             t.record.title.clone()
         };
-        t.options = false;
+        t.menu = None;
         // Keep the original text, selection, search and conversation on the
         // source tab. No project operation or clipboard change on open.
         language::LineEnding::normalize(&mut text);

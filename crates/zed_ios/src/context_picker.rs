@@ -173,6 +173,11 @@ impl Workspace {
         if self.busy || self.tabs.is_empty() || self.form.as_ref().is_some_and(|f| !f.composing()) {
             return;
         }
+        if self.continuing_thread() {
+            self.dismiss(window, cx);
+            self.show_review(window, cx);
+            return;
+        }
         let source = if quote {
             match self.tabs[self.active].source(true, cx) {
                 Ok(s) => Some(s),

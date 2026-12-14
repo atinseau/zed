@@ -54,14 +54,16 @@ async fn transfer(view: &View, mode: &str, id: Uuid, cx: &mut Cx) -> Result<()> 
     picker_keystroke(view, "cmd-alt-m", cx).await?;
     settle(view, cx).await?;
     ensure!(
-        view.read_with(cx, |w, _| w.tabs[w.active].thread.options)?,
+        view.read_with(cx, |w, _| w.tabs[w.active].thread.menu
+            == Some(agent::ThreadMenu::Options))?,
         "menu"
     );
     capture("tx", mode, id, "options", cx).await?;
     picker_keystroke(view, "cmd-alt-m", cx).await?;
     settle(view, cx).await?;
     ensure!(
-        view.read_with(cx, |w, _| !w.tabs[w.active].thread.options)?,
+        view.read_with(cx, |w, _| w.tabs[w.active].thread.menu
+            != Some(agent::ThreadMenu::Options))?,
         "menu still open"
     );
     for expected in ["ask", "minimal", "write"] {

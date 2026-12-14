@@ -369,7 +369,7 @@ impl Workspace {
             }
         };
         let t = &mut self.tabs[self.active].thread;
-        t.options = false;
+        t.menu = None;
         if let Some(Picker::Select(at)) = &picker {
             t.profile_scroll.scroll_to_item(*at);
         }

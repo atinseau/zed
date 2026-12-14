@@ -17,6 +17,12 @@ struct Live {
     permission: Option<Permission>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadMenu {
+    New,
+    Options,
+}
+
 #[derive(Default)]
 pub(super) struct Thread {
     pub queue: crate::message_queue::Queue,
@@ -25,7 +31,7 @@ pub(super) struct Thread {
     pub record: crate::thread_store::Record,
     pub library: Option<thread_history::Library>,
     pub private: bool,
-    pub options: bool,
+    pub menu: Option<ThreadMenu>,
     pub explore: bool,
     pub profiles: Option<agent_profiles::Picker>,
     pub profile_scroll: gpui::ScrollHandle,
@@ -895,7 +901,7 @@ impl Workspace {
         let (_, remaining) = proposal.review.counts();
         let (kept, total) = proposal.review.progress();
         thread.review_menu = false;
-        thread.options = false;
+        thread.menu = None;
         thread.rejected = None;
         if remaining > 0 {
             thread.proposal = Some(proposal);

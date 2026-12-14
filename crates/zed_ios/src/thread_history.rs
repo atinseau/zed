@@ -7,6 +7,7 @@ actions!(
     agent,
     [
         NewThread,
+        ToggleNewThreadMenu,
         RenameSelectedThread,
         ArchiveSelectedThread,
         RemoveSelectedThread,
@@ -188,7 +189,7 @@ impl Workspace {
             );
         }
         let token = Uuid::new_v4();
-        tab.thread.options = false;
+        tab.thread.menu = None;
         tab.thread.library = Some(Library {
             token,
             filter: filter.clone(),
@@ -294,7 +295,7 @@ impl Workspace {
             }
             Edit::Remove => {}
         }
-        thread.options = false;
+        thread.menu = None;
         thread.writing += 1;
         let key = record.id.clone();
         let job = self.history_queue.run(scope, cx, move |db| {
@@ -348,6 +349,19 @@ impl Workspace {
         if self.form.is_some() {
             return;
         }
+        if command == "thread-new-menu" {
+            return self.toggle_thread_menu(agent::ThreadMenu::New, window, cx);
+        }
+        if command == "thread-summary" {
+            let Some(id) = self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.thread.record.id.clone())
+            else {
+                return;
+            };
+            return self.continue_thread(id, window, cx);
+        }
         if command == "thread-import" {
             return self.import_clipboard(window, cx);
         }
@@ -381,7 +395,7 @@ impl Workspace {
                     | "thread-history"
             )
         {
-            thread.options = false;
+            thread.menu = None;
             thread.queue.expanded = true;
             return self.message(
                 "Terminez ou videz la file avant de changer de conversation.",
@@ -393,7 +407,7 @@ impl Workspace {
             return self.message("Réessayez l’enregistrement dans Agent.", true, cx);
         }
         thread.output = None;
-        thread.options = false;
+        thread.menu = None;
         thread.confirm_forget = false;
         let record = &thread.record;
         let id = record.id.clone();

@@ -42,7 +42,7 @@ fn seed(db: Store) -> Result<()> {
     Ok(())
 }
 
-async fn ready(view: &View, step: &str, cx: &mut Cx) -> Result<()> {
+pub(super) async fn ready(view: &View, step: &str, cx: &mut Cx) -> Result<()> {
     for _ in 0..150 {
         if view.read_with(cx, |w, _| -> Result<bool> {
             let picker = w.mentions().context("missing picker")?;

@@ -6369,7 +6369,7 @@ async fn tool_buttons(
     })?;
     tap_control(view, &EXPLORE_TOOL, cx).await?;
     view.update(cx, |w, cx| -> Result<()> {
-        ensure!(w.tabs[0].thread.explore && !w.tabs[0].thread.options);
+        ensure!(w.tabs[0].thread.explore && w.tabs[0].thread.menu.is_none());
         w.ask_agent("Explore lib".into(), false, cx)
     })??;
     let (first, path, _) = wait_access(view, false, cx).await?;
@@ -7395,6 +7395,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-nt-") {
+        return new_thread_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-mt-") {
         return thread_mention_smoke::run(view, mode, id, cx).await;
@@ -9779,6 +9782,8 @@ pub(super) mod context_smoke;
 pub(super) mod agent_diagnostics_smoke;
 #[path = "thread_mention_smoke.rs"]
 mod thread_mention_smoke;
+#[path = "new_thread_smoke.rs"]
+mod new_thread_smoke;
 #[path = "queue_smoke.rs"]
 pub(super) mod queue_smoke;
 #[path = "thread_markdown_smoke.rs"]

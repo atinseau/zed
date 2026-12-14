@@ -35,6 +35,15 @@ impl agent::Thread {
 
 impl Workspace {
     pub(super) fn toggle_thread_options(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_thread_menu(agent::ThreadMenu::Options, win, cx)
+    }
+
+    pub(super) fn toggle_thread_menu(
+        &mut self,
+        menu: agent::ThreadMenu,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.form.is_some() {
             return;
         }
@@ -52,10 +61,10 @@ impl Workspace {
         {
             return;
         }
-        let open = self.panel != Panel::Agent || !t.options;
+        let open = self.panel != Panel::Agent || t.menu != Some(menu);
         t.profiles = None;
         t.output = None;
-        t.options = open;
+        t.menu = open.then_some(menu);
         self.panel = Panel::Agent;
         self.sidebar = true;
         self.compact_panel = true;

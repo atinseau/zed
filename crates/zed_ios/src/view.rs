@@ -233,6 +233,7 @@ impl Workspace {
                 filename.to_owned()
             };
         }
+        if self.continuing_thread(){return "Reprendre avec un résumé".into()}
         if let Some(form) = &self.form {
             return match form {
                 Form::Commit => "Commit Git".into(),
@@ -592,6 +593,9 @@ impl Workspace {
                         push(title,PanelAction::File(key));
                     }
                 }
+                if t.can_continue(){
+                    push("Agent · Continuer avec un résumé",PanelAction::File("thread-summary"));
+                }
                 if t.can_read() {
                     push("Agent · Ouvrir le fil en Markdown", PanelAction::File("thread-markdown"));
                     for &(key, title) in thread_search::COMMANDS {
@@ -623,6 +627,7 @@ impl Workspace {
                 "Gérer les profils de l’agent",
                 PanelAction::File("agent-manage-profiles"),
             );
+            push("Menu de création de fil",PanelAction::File("thread-new-menu"));
             push("Nouvelle conversation", PanelAction::File("thread-new"));
             push(
                 "Historique des conversations",
@@ -3687,7 +3692,7 @@ impl Render for Workspace {
                 cx,
                 "cancel-form",
                 "",
-                if self.picking_context() { "Terminé" } else if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
+                if self.continuing_thread() { "Annuler" } else if self.picking_context() { "Terminé" } else if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
                     "Fermer"
                 } else {
                     "Annuler"
@@ -3790,7 +3795,7 @@ impl Render for Workspace {
             && self.panel == Panel::Agent
             && (!wide
                 || field_focused
-                || thread.is_some_and(|t| t.profiles.is_some() || t.options)
+                || thread.is_some_and(|t| t.profiles.is_some() || t.menu.is_some())
                 || self.agent_focus.is_focused(window));
         let focus_git_panel = show_panel
             && (!wide || self.tabs.is_empty() || self.git_focus.is_focused(window))
@@ -3802,7 +3807,9 @@ impl Render for Workspace {
             && matches!(self.panel, Panel::Debug | Panel::Repl);
         let environment = show_panel && self.form.is_none() && self.panel == Panel::Environments;
         if self.picking_context() {
-            window.focus(&self.agent_focus, cx);
+            if !self.mentions().is_some_and(|p| matches!(p.page,thread_mention::Page::List(_)) && p.field.focus_handle(cx).is_focused(window)){
+                window.focus(&self.agent_focus, cx);
+            }
         } else if environment && !wide {
             if !self.environment_focus.is_focused(window) {
                 window.focus(&self.environment_focus, cx)
@@ -4114,14 +4121,24 @@ impl Render for Workspace {
                 cx.stop_propagation();
                 w.open_context(false, win, cx)
             }))
+            .capture_action(cx.listener(|w, action: &thread_mention::NewNativeAgentThreadFromSummary, window, cx| {
+                if w.form.is_none() {
+                    cx.stop_propagation();
+                    w.continue_thread(action.from_session_id.clone(),window,cx);
+                }else{cx.propagate()}
+            }))
+            .capture_action(cx.listener(|w, _: &thread_history::ToggleNewThreadMenu, window, cx| {
+                if w.form.is_none() {
+                    cx.stop_propagation();
+                    w.toggle_thread_menu(agent::ThreadMenu::New,window,cx);
+                }else{cx.propagate()}
+            }))
             .capture_action(cx.listener(|w, _: &thread_history::NewThread, window, cx| {
-                        if w.form.is_none() {
-                            cx.stop_propagation();
-                            w.thread_command("thread-new", window, cx)
-                        } else {
-                            cx.propagate()
-                        }
-                    }))
+                cx.stop_propagation();
+                if w.form.is_none() {
+                    w.thread_command("thread-new",window,cx)
+                }
+            }))
                     .capture_action(cx.listener(
                         |w, _: &thread_history::ToggleThreadHistory, window, cx| {
                             if w.form.is_none() {
@@ -4990,6 +5007,12 @@ impl Render for Workspace {
             }))
             .capture_key_down(
                 cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                    if workspace.form.is_none() && workspace.panel==Panel::Agent && event.keystroke.key=="escape"
+                        && workspace.tabs.get(workspace.active).is_some_and(|tab|tab.thread.menu==Some(agent::ThreadMenu::New)){
+                        cx.stop_propagation();
+                        workspace.toggle_thread_menu(agent::ThreadMenu::New,window,cx);
+                        return;
+                    }
                     if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
                         cx.stop_propagation();
                         if let Some(picker)=workspace.mentions(){
@@ -5208,6 +5231,8 @@ impl PanelAction {
             Self::File("branches") => "git::Switch".into(),
             Self::File("rename-branch") => "git::RenameBranch".into(),
             Self::File("copy-branch") => "git::CopyBranchName".into(),
+            Self::File("thread-new-menu") => "agent::ToggleNewThreadMenu".into(),
+            Self::File("thread-summary") => "agent::NewNativeAgentThreadFromSummary".into(),
             Self::File("thread-new") => "agent::NewThread".into(),
             Self::File("thread-history") => "agents_sidebar::ToggleThreadHistory".into(),
             Self::File("thread-filter") => "agents_sidebar::FocusSidebarFilter".into(),
@@ -5276,6 +5301,7 @@ impl PanelAction {
         match self {
             Self::Navigate(Panel::Extensions) => Some("⇧⌘X"),
             Self::File("agent-cycle-profile") => Some("⇧⇥"),
+            Self::File("thread-new-menu") => Some("⌥⇧⌘N"),
             Self::File("thread-options") => Some("⌥⌘M"),
             Self::File("language_selector::Toggle") => Some("⌘K M"),
             Self::File("recents") => Some("⌥⌘O"),

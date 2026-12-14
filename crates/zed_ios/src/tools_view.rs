@@ -621,6 +621,10 @@ impl Workspace {
                     &p.preview
                 };
                 preview = preview.child(note(p.prompt.clone(), BLUE)).child(note(status.to_owned(), TEXT));
+            } else if !session.sources.threads.is_empty() {
+                for summary in &session.sources.threads{
+                    preview=preview.child(note(summary.text.clone(),TEXT));
+                }
             } else if session.sources.history && let Some((question, answer)) = t.record.turns.last() {
                 preview = preview.child(note(question.clone(), BLUE)).child(note(answer.clone(), TEXT));
             } else {
@@ -652,7 +656,7 @@ impl Workspace {
         let mut panel = panel.child(self.thread_header(header, cx));
         if let Some(t) = self.tabs.get(self.active).map(|tab| &tab.thread)
             && !matches!(self.form, Some(Form::Follow(_)))
-            && t.proposal.is_none() && !t.options
+            && t.proposal.is_none() && t.menu.is_none()
             && (t.pending.is_some() || t.queue.first().is_some())
         {
             panel = panel.child(self.queue_bar(t, cx));
@@ -677,7 +681,7 @@ impl Workspace {
                     thread.record.turns.last().map(|(prompt, _)| prompt),
                     cx,
                 );
-            } else if thread.options {
+            } else if thread.menu.is_some() {
                 return self.thread_options(panel, thread, cx);
             } else if let Some(pending) = &thread.pending {
                 let id = pending.id;
@@ -889,6 +893,21 @@ impl Workspace {
                 #[cfg(target_env = "sim")]
                 let controls = workspace_smoke::checkpoint_smoke::mark(controls, false);
                 list = list.child(saved.child(controls));
+            } else if thread.writing == 0
+                && thread.record.turns.len() >= crate::thread_store::MAX_TURNS
+                && thread.drafts.iter().all(Option::is_none)
+                && thread.attachments.is_empty()
+                && thread.retry.is_none()
+            {
+                list=list.child(note("Limite de 100 échanges atteinte",ORANGE));
+                if thread.can_continue(){
+                    let next=div().flex_none().child(button(cx,"limit-summary","thread","Continuer avec un résumé",BLUE,|w,win,cx|w.thread_command("thread-summary",win,cx)).h(px(44.)));
+                    #[cfg(target_env="sim")]
+                    let next=workspace_smoke::agent_diagnostics_smoke::locate("limit-summary",next);
+                    panel=panel.child(next);
+                }else{
+                    list=list.child(note("Ouvrez un nouveau fil avec +. Le fil temporaire sera fermé.",MUTED));
+                }
             } else if thread.writing == 0 {
                 let owner = tab.editor.entity_id();
                 if thread.private {

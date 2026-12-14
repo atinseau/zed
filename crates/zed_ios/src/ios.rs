@@ -3113,6 +3113,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("shift-alt-z", zed_actions::agent::RejectAll, Some("DuoAgentDiff")),
         KeyBinding::new("shift-alt-u", zed_actions::agent::UndoLastReject, Some("DuoAgent")),
         KeyBinding::new("cmd-i",agent_profiles::ToggleProfileSelector,Some("DuoAgent")),
+        KeyBinding::new("cmd-alt-shift-n", thread_history::ToggleNewThreadMenu, Some("DuoAgent")),
         KeyBinding::new("cmd-alt-m", thread_history::ToggleOptionsMenu, Some("DuoAgent")),
         KeyBinding::new("shift-tab", thread_history::CycleModeSelector, Some("DuoAgent")),
         KeyBinding::new("cmd-alt-p",agent_profiles::ManageProfiles::default(),Some("DuoAgent")),
@@ -3349,6 +3350,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-p", finder::ToggleFileFinder::default(), None),
         KeyBinding::new("ctrl-g", editor::actions::ToggleGoToLine, None),
         KeyBinding::new("cmd-n", NewFile, None),
+        // The panel-specific binding must win over the workspace fallback.
+        KeyBinding::new("cmd-n", thread_history::NewThread, Some("DuoAgent")),
         KeyBinding::new("cmd-shift-o", zed_actions::outline::ToggleOutline, None),
         KeyBinding::new("f2", editor::actions::Rename, None),
         KeyBinding::new("f12", editor::actions::GoToDefinition::default(), None),

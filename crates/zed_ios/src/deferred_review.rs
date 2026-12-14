@@ -37,7 +37,7 @@ impl Workspace {
             t.rejected = None;
             t.review_menu = false;
             t.confirm_forget = false;
-            t.options = false;
+            t.menu = None;
             t.explore = false;
             t.attachments.clear();
             let owner = tab.editor.entity_id();
@@ -69,7 +69,7 @@ impl Workspace {
             || t.writing != 0
             || t.library.is_some()
             || t.failed
-            || t.options
+            || t.menu.is_some()
             || t.confirm_forget != confirm
         {
             return;
@@ -233,7 +233,7 @@ impl Workspace {
                         targets: entities,
                     });
                     t.review_menu = false;
-                    t.options = false;
+                    t.menu = None;
                     t.explore = false;
                     t.attachments.clear();
                     w.notice.clear();

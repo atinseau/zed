@@ -144,7 +144,7 @@ impl Workspace {
             && t.library.is_none()
         {
             t.explore = !t.explore;
-            t.options = false;
+            t.menu = None;
             cx.notify();
         }
     }

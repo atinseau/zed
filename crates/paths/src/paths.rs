@@ -53,7 +53,7 @@ static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved data directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/Library/Application Support/Zed`.
+/// On macOS and iOS, this is `~/Library/Application Support/Zed`.
 /// On Linux/FreeBSD, this is `$XDG_DATA_HOME/zed`.
 /// On Windows, this is `%LOCALAPPDATA%\Zed`.
 static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -61,6 +61,7 @@ static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The resolved config directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
 /// On macOS, this is `~/.config/zed`.
+/// On iOS, this is `~/Library/Application Support/Zed/config`.
 /// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/zed`.
 /// On Windows, this is `%APPDATA%\Zed`.
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -134,6 +135,9 @@ pub fn config_dir() -> &'static PathBuf {
                 dirs::config_dir().expect("failed to determine XDG_CONFIG_HOME directory")
             }
             .join(APP_NAME_LOWERCASE)
+        } else if cfg!(target_os = "ios") {
+            // An iOS app can only write to its own container, where it has no `~/.config`.
+            data_dir().join("config")
         } else {
             home_dir().join(".config").join(APP_NAME_LOWERCASE)
         }
@@ -145,7 +149,7 @@ pub fn data_dir() -> &'static PathBuf {
     CURRENT_DATA_DIR.get_or_init(|| {
         if let Some(custom_dir) = CUSTOM_DATA_DIR.get() {
             custom_dir.clone()
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
             home_dir()
                 .join("Library/Application Support")
                 .join(APP_NAME)
@@ -181,7 +185,7 @@ pub fn state_dir() -> &'static PathBuf {
             }
             .join(APP_NAME_LOWERCASE);
         } else {
-            // Windows
+            // Windows, and iOS where this is `~/Library/Application Support/Zed`
             return dirs::data_local_dir()
                 .expect("failed to determine LocalAppData directory")
                 .join(APP_NAME);
@@ -193,7 +197,7 @@ pub fn state_dir() -> &'static PathBuf {
 pub fn temp_dir() -> &'static PathBuf {
     static TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
     TEMP_DIR.get_or_init(|| {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
             return dirs::cache_dir()
                 .expect("failed to determine cachesDirectory directory")
                 .join(APP_NAME);
@@ -228,12 +232,22 @@ pub fn hang_traces_dir() -> &'static PathBuf {
 pub fn logs_dir() -> &'static PathBuf {
     static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
     LOGS_DIR.get_or_init(|| {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
             home_dir().join("Library/Logs").join(APP_NAME)
         } else {
             data_dir().join("logs")
         }
     })
+}
+
+/// Returns the app's `Documents` directory on iOS.
+///
+/// The Files app shows this directory as the app's folder on the device, so it holds
+/// the local projects of the app.
+#[cfg(target_os = "ios")]
+pub fn documents_dir() -> &'static PathBuf {
+    static DOCUMENTS_DIR: OnceLock<PathBuf> = OnceLock::new();
+    DOCUMENTS_DIR.get_or_init(|| home_dir().join("Documents"))
 }
 
 /// Returns the path to the Zed server directory on this SSH host.

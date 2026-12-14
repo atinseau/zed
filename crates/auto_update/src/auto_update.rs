@@ -265,6 +265,9 @@ impl Global for GlobalAutoUpdate {}
 
 pub fn init(client: Arc<Client>, cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        // An iOS app cannot replace its own bundle. TestFlight and the App
+        // Store update it.
+        #[cfg(not(target_os = "ios"))]
         workspace.register_action(|_, action, window, cx| check(action, window, cx));
 
         workspace.register_action(|_, action, _, cx| {
@@ -273,13 +276,15 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     })
     .detach();
 
+    // On iOS, the updater only downloads `remote_server` binaries.
     let version = release_channel::AppVersion::global(cx);
     let auto_updater = cx.new(|cx| {
         let updater = AutoUpdater::new(version, client, cx);
 
-        let poll_for_updates = ReleaseChannel::try_global(cx)
-            .map(|channel| channel.poll_for_updates())
-            .unwrap_or(false);
+        let poll_for_updates = cfg!(not(target_os = "ios"))
+            && ReleaseChannel::try_global(cx)
+                .map(|channel| channel.poll_for_updates())
+                .unwrap_or(false);
 
         if option_env!("ZED_UPDATE_EXPLANATION").is_none()
             && env::var("ZED_UPDATE_EXPLANATION").is_err()

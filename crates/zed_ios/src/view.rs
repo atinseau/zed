@@ -4696,8 +4696,11 @@ impl Render for Workspace {
                         && !workspace.file_menu_open
                         && !workspace.menu_open
                         && workspace.panel == Panel::Agent
-                        && !workspace.wide_layout(window)
-                        && workspace.compact_panel
+                        && (if workspace.wide_layout(window) {
+                            workspace.sidebar && workspace.agent_focus.is_focused(window)
+                        } else {
+                            workspace.compact_panel
+                        })
                         && let Some(id) = workspace
                             .tabs
                             .get(workspace.active)

@@ -137,6 +137,35 @@ pub(super) async fn run(view: &View, stage: &str, id: Uuid, cx: &mut Cx) -> Resu
     start(view, "Stop", id, cx).await?;
     add(view, "Retirer", false, cx).await?;
     add(view, "Vider", false, cx).await?;
+    let wide = view.update_in(cx, |w, win, cx| {
+        if !w.wide_layout(win) {
+            return false;
+        }
+        win.focus(&w.tabs[w.active].editor.focus_handle(cx), cx);
+        cx.notify();
+        true
+    })?;
+    if wide {
+        pause(cx, 180).await;
+        view.update_in(cx, |w, win, cx| -> Result<()> {
+            ensure!(
+                w.tabs[w.active].editor.focus_handle(cx).is_focused(win),
+                "editor focus"
+            );
+            Ok(())
+        })??;
+        let _ = dispatch_key(view, "escape", cx).await?;
+        pause(cx, 130).await;
+        view.update_in(cx, |w, win, cx| -> Result<()> {
+            ensure!(
+                w.tabs[w.active].thread.pending.is_some(),
+                "editor Escape stopped Agent"
+            );
+            w.show_review(win, cx);
+            Ok(())
+        })??;
+        eprintln!("ZED_COMPOSER_EDITOR_ESCAPE_OK");
+    }
     key(view, "escape", cx).await?;
     view.read_with(cx, |w, _| -> Result<()> {
         let t = &w.tabs[w.active].thread;

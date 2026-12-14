@@ -163,7 +163,9 @@ pub use workspace_settings::{
     RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
     closing_last_window_quits_app, observe_accessible_mode,
 };
-use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
+#[cfg(not(target_os = "ios"))]
+use zed_actions::auto_update::Check;
+use zed_actions::{Spawn, feedback::FileBugReport, theme::ToggleMode};
 
 use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 use crate::{
@@ -10219,6 +10221,10 @@ impl WorkspaceError for db::FileDbFailure {
 
     fn primary_action(&self) -> ErrorAction {
         match self {
+            // The App Store updates Zed on iOS, where Zed has no update check.
+            #[cfg(target_os = "ios")]
+            Self::NewerVersion => ErrorAction::dismiss(),
+            #[cfg(not(target_os = "ios"))]
             Self::NewerVersion => ErrorAction::new("Check for Updates", Check),
             Self::Other => {
                 ErrorAction::new("File an Issue", FileBugReport).with_icon(IconName::Plus)

@@ -1,7 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
-use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
+use crate::{DraggedDock, Event, ModalLayer, Pane, RailSide, WorkspaceSettings, rail_side};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use client::proto;
@@ -388,7 +388,17 @@ struct PanelEntry {
 
 pub struct PanelButtons {
     dock: Entity<Dock>,
+    placement: PanelButtonsPlacement,
     _settings_subscription: Subscription,
+}
+
+/// Where [`PanelButtons`] show the buttons of a dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelButtonsPlacement {
+    /// In the status bar, unless the window has a rail.
+    StatusBar,
+    /// In the rail of the window, see [`rail_side`].
+    Rail,
 }
 
 pub(crate) const PANEL_SIZE_STATE_KEY: &str = "dock_panel_size";
@@ -1418,10 +1428,19 @@ impl Render for Dock {
 
 impl PanelButtons {
     pub fn new(dock: Entity<Dock>, cx: &mut Context<Self>) -> Self {
+        Self::with_placement(dock, PanelButtonsPlacement::StatusBar, cx)
+    }
+
+    pub fn with_placement(
+        dock: Entity<Dock>,
+        placement: PanelButtonsPlacement,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&dock, |_, _, cx| cx.notify()).detach();
         let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| cx.notify());
         Self {
             dock,
+            placement,
             _settings_subscription: settings_subscription,
         }
     }
@@ -1429,14 +1448,35 @@ impl PanelButtons {
 
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rail_side = rail_side(window);
+        let axis = match (self.placement, rail_side) {
+            (PanelButtonsPlacement::StatusBar, None) => Axis::Horizontal,
+            (PanelButtonsPlacement::Rail, Some(rail_side)) => rail_side.axis(),
+            (PanelButtonsPlacement::StatusBar, Some(_)) | (PanelButtonsPlacement::Rail, None) => {
+                return div().into_any_element();
+            }
+        };
+        let in_rail = self.placement == PanelButtonsPlacement::Rail;
+        // Rail buttons are touch targets on a phone.
+        let (button_size, icon_size) = if in_rail {
+            (ButtonSize::Large, IconSize::Medium)
+        } else {
+            (ButtonSize::Default, IconSize::Small)
+        };
+
         let dock = self.dock.read(cx);
         let active_index = dock.active_panel_index;
         let is_open = dock.is_open;
         let dock_position = dock.position;
 
-        let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
+        let (menu_anchor, menu_attach) = match (rail_side.filter(|_| in_rail), dock.position) {
+            (Some(RailSide::Left), _) => (Anchor::BottomLeft, Anchor::BottomRight),
+            (Some(RailSide::Right), _) => (Anchor::BottomRight, Anchor::BottomLeft),
+            (Some(RailSide::Top), _) => (Anchor::TopLeft, Anchor::BottomLeft),
+            (None, DockPosition::Left) => (Anchor::BottomLeft, Anchor::TopLeft),
+            (None, DockPosition::Bottom | DockPosition::Right) => {
+                (Anchor::BottomRight, Anchor::TopRight)
+            }
         };
 
         let dock_entity = self.dock.clone();
@@ -1574,7 +1614,8 @@ impl Render for PanelButtons {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
                             let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Small)
+                                .size(button_size)
+                                .icon_size(icon_size)
                                 .toggle_state(is_active_button)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
@@ -1608,19 +1649,32 @@ impl Render for PanelButtons {
         }
 
         let has_buttons = !buttons.is_empty();
+        let divider = || {
+            match axis {
+                Axis::Horizontal => Divider::vertical(),
+                Axis::Vertical => Divider::horizontal(),
+            }
+            .color(DividerColor::Border)
+        };
 
-        h_flex()
+        // The status bar shows the left dock at its start and the others at its end, while the
+        // rail shows the left, bottom and right docks in a row, so only the latter two need a
+        // divider there.
+        let (leading_divider, trailing_divider) = match dock.position {
+            DockPosition::Left => (false, !in_rail),
+            DockPosition::Bottom | DockPosition::Right => (true, false),
+        };
+        div()
+            .flex()
+            .when(axis == Axis::Vertical, |this| this.flex_col())
+            .items_center()
             .gap_1()
-            .when(
-                has_buttons
-                    && (dock.position == DockPosition::Bottom
-                        || dock.position == DockPosition::Right),
-                |this| this.child(Divider::vertical().color(DividerColor::Border)),
-            )
+            .when(has_buttons && leading_divider, |this| this.child(divider()))
             .children(buttons)
-            .when(has_buttons && dock.position == DockPosition::Left, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
+            .when(has_buttons && trailing_divider, |this| {
+                this.child(divider())
             })
+            .into_any_element()
     }
 }
 

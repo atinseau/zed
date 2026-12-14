@@ -30,6 +30,7 @@ use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
     client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    rail_side,
 };
 
 actions!(
@@ -2408,6 +2409,7 @@ impl Render for MultiWorkspace {
                         .clone()
                         .map(|popup| deferred(popup).with_priority(3)),
                 ),
+            rail_side(window).map(|side| workspace.read(cx).render_rail(side, window)),
             rounded_corners,
             window,
             cx,

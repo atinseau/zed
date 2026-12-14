@@ -48,7 +48,9 @@ use client::{
     proto::{self, ErrorCode, PanelId, PeerId},
 };
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
-use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
+use dock::{
+    Dock, DockPosition, PanelButtons, PanelButtonsPlacement, PanelHandle, RESIZE_HANDLE_SIZE,
+};
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -1716,6 +1718,8 @@ pub struct Workspace {
     last_active_center_pane: Option<WeakEntity<Pane>>,
     last_active_view_id: Option<proto::ViewId>,
     status_bar: Entity<StatusBar>,
+    rail_items: Vec<AnyView>,
+    rail_panel_buttons: Vec<AnyView>,
     pub(crate) modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
     titlebar_item: Option<AnyView>,
@@ -2142,6 +2146,14 @@ impl Workspace {
             status_bar.add_right_item(bottom_dock_buttons, window, cx);
             status_bar
         });
+        let rail_panel_buttons = [&left_dock, &bottom_dock, &right_dock]
+            .into_iter()
+            .map(|dock| {
+                AnyView::from(cx.new(|cx| {
+                    PanelButtons::with_placement(dock.clone(), PanelButtonsPlacement::Rail, cx)
+                }))
+            })
+            .collect();
 
         let session_id = app_state.session.read(cx).id().to_owned();
 
@@ -2253,6 +2265,8 @@ impl Workspace {
             last_active_center_pane: Some(center_pane.downgrade()),
             last_active_view_id: None,
             status_bar,
+            rail_items: Vec::new(),
+            rail_panel_buttons,
             modal_layer,
             toast_layer,
             titlebar_item: None,
@@ -3210,6 +3224,33 @@ impl Workspace {
 
     pub fn status_bar(&self) -> &Entity<StatusBar> {
         &self.status_bar
+    }
+
+    /// Adds an item to the rail of the window, before the panel buttons. See [`rail_side`].
+    pub fn add_rail_item(&mut self, item: impl Into<AnyView>, cx: &mut Context<Self>) {
+        self.rail_items.push(item.into());
+        cx.notify();
+    }
+
+    /// Lays out the rail items and the panel buttons along a rail on `side`, away from the
+    /// system status bar, which iOS draws at the top of a side and at the right of the top.
+    pub(crate) fn render_rail(&self, side: RailSide, window: &Window) -> AnyElement {
+        let safe_area = window.insets().safe_area;
+        let items = self
+            .rail_items
+            .iter()
+            .chain(&self.rail_panel_buttons)
+            .cloned();
+        match side.axis() {
+            Axis::Vertical => v_flex().justify_end().pb(safe_area.bottom + px(8.)),
+            Axis::Horizontal => h_flex().pl(safe_area.left + px(16.)),
+        }
+        .size_full()
+        .items_center()
+        .gap_2()
+        .debug_selector(|| "workspace-rail".into())
+        .children(items)
+        .into_any_element()
     }
 
     pub fn set_sidebar_focus_handle(&mut self, handle: Option<FocusHandle>) {
@@ -13023,6 +13064,7 @@ pub fn client_side_decorations(
 ) -> Stateful<Div> {
     client_side_decorations_with_rounded_corners(
         element,
+        None,
         Corners {
             top_left: true,
             top_right: true,
@@ -13034,15 +13076,76 @@ pub fn client_side_decorations(
     )
 }
 
+/// The thinnest reserved edge of a window that holds a rail. The safe area insets of iPhones,
+/// around the camera housing and the home indicator, are at most 62 points thick and leave
+/// room for the system status bar only. The side of an iPhone Duo is 84 points thick.
+const MIN_RAIL_THICKNESS: Pixels = px(72.);
+
+/// The edge of a window where the system reserves a strip wide enough for a column or a row
+/// of buttons, the rail. The workspace shows the panel buttons there instead of in the
+/// status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailSide {
+    Left,
+    Right,
+    Top,
+}
+
+impl RailSide {
+    pub fn axis(self) -> Axis {
+        match self {
+            RailSide::Left | RailSide::Right => Axis::Vertical,
+            RailSide::Top => Axis::Horizontal,
+        }
+    }
+}
+
+/// Returns the thickest edge of the safe area of `window` that holds a rail, if any. The
+/// bottom edge is left to the home indicator. Desktop windows have no safe area insets.
+pub fn rail_side(window: &Window) -> Option<RailSide> {
+    let safe_area = window.insets().safe_area;
+    [
+        (RailSide::Left, safe_area.left),
+        (RailSide::Right, safe_area.right),
+        (RailSide::Top, safe_area.top),
+    ]
+    .into_iter()
+    .filter(|(_, thickness)| *thickness >= MIN_RAIL_THICKNESS)
+    .fold(
+        None,
+        |thickest: Option<(RailSide, Pixels)>, (side, thickness)| match thickest {
+            Some((_, thickest_thickness)) if thickest_thickness >= thickness => thickest,
+            _ => Some((side, thickness)),
+        },
+    )
+    .map(|(side, _)| side)
+}
+
 /// Keeps the window content out of the areas that the system reserves, such as the
 /// status bar, the camera housing and the home indicator on iOS. The reserved areas
-/// show the title bar background. Desktop windows have no safe area insets.
-fn inset_by_safe_area(content: impl IntoElement, window: &Window, cx: &App) -> AnyElement {
+/// show the title bar background, and the edge given by [`rail_side`] shows `rail`.
+/// Desktop windows have no safe area insets.
+fn inset_by_safe_area(
+    content: impl IntoElement,
+    rail: Option<AnyElement>,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let safe_area = window.insets().safe_area;
     if safe_area == Edges::default() {
         return content.into_any_element();
     }
+    let rail = rail.zip(rail_side(window)).map(|(rail, side)| {
+        let strip = div().absolute().top_0();
+        match side {
+            RailSide::Left => strip.left_0().h_full().w(safe_area.left),
+            RailSide::Right => strip.right_0().h_full().w(safe_area.right),
+            RailSide::Top => strip.left_0().w_full().h(safe_area.top),
+        }
+        .child(rail)
+    });
     div()
+        .relative()
         .size_full()
         .bg(cx.theme().colors().title_bar_background)
         .pt(safe_area.top)
@@ -13050,6 +13153,7 @@ fn inset_by_safe_area(content: impl IntoElement, window: &Window, cx: &App) -> A
         .pb(safe_area.bottom)
         .pl(safe_area.left)
         .child(content)
+        .children(rail)
         .into_any_element()
 }
 
@@ -13086,6 +13190,7 @@ pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
 
 pub(crate) fn client_side_decorations_with_rounded_corners(
     element: impl IntoElement,
+    rail: Option<AnyElement>,
     rounded_corners: Corners<bool>,
     window: &mut Window,
     cx: &mut App,
@@ -13198,7 +13303,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                     cx.stop_propagation();
                 })
                 .size_full()
-                .child(inset_by_safe_area(element, window, cx)),
+                .child(inset_by_safe_area(element, rail, window, cx)),
         )
         .map(|div| match decorations {
             Decorations::Server => div,
@@ -15283,6 +15388,56 @@ mod tests {
         assert!(!workspace.read_with(cx, |workspace, _| workspace.removing));
         let remaining_windows = cx.update(|_window, cx| cx.windows().len());
         assert_eq!(remaining_windows, 1);
+    }
+
+    #[gpui::test]
+    async fn test_rail_shows_in_a_wide_reserved_edge(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+
+        let mut rail_bounds_with_safe_area = |safe_area: Edges<Pixels>| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("workspace-rail")
+        };
+
+        // The status bar and the home indicator of an iPhone leave no room for a rail.
+        assert_eq!(
+            rail_bounds_with_safe_area(Edges {
+                top: px(62.),
+                bottom: px(34.),
+                ..Default::default()
+            }),
+            None
+        );
+
+        // The side of an iPhone Duo does.
+        let rail = rail_bounds_with_safe_area(Edges {
+            right: px(84.),
+            bottom: px(20.),
+            ..Default::default()
+        })
+        .expect("rail bounds");
+        assert_eq!(rail.origin.x, px(466. - 84.));
+        assert_eq!(rail.size, gpui::size(px(84.), px(678.)));
+
+        let rail = rail_bounds_with_safe_area(Edges {
+            top: px(78.),
+            bottom: px(20.),
+            ..Default::default()
+        })
+        .expect("rail bounds");
+        assert_eq!(rail.origin, gpui::point(px(0.), px(0.)));
+        assert_eq!(rail.size, gpui::size(px(466.), px(78.)));
     }
 
     #[gpui::test]

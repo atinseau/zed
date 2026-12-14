@@ -3,8 +3,8 @@ use std::{cell::RefCell, rc::Rc};
 use gpui::{
     Anchor, AnyElement, App, Bounds, DismissEvent, DispatchPhase, Element, ElementId, Entity,
     Focusable as _, GlobalElementId, Hitbox, HitboxBehavior, InteractiveElement, IntoElement,
-    LayoutId, ManagedView, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Window,
-    anchored, deferred, div, px,
+    LayoutId, LongPressEvent, ManagedView, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, TouchPhase, Window, anchored, deferred, div, px,
 };
 
 pub struct RightClickMenu<M: ManagedView> {
@@ -242,15 +242,8 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                 let position = element_state.position.clone();
                 let child_bounds = prepaint_state.child_bounds;
 
-                let hitbox_id = prepaint_state.hitbox.id;
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble
-                        && event.button == MouseButton::Right
-                        && hitbox_id.is_hovered(window)
-                    {
-                        cx.stop_propagation();
-                        window.prevent_default();
-
+                let deploy_menu = Rc::new(
+                    move |pointer_position: Point<Pixels>, window: &mut Window, cx: &mut App| {
                         let Some(new_menu) = (builder)(window, cx) else {
                             return;
                         };
@@ -283,19 +276,120 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                             });
                         });
                         *menu.borrow_mut() = Some(new_menu);
-                        *position.borrow_mut() = if let Some(child_bounds) = child_bounds {
-                            if let Some(attach) = attach {
-                                child_bounds.corner(attach)
-                            } else {
-                                window.mouse_position()
-                            }
-                        } else {
-                            window.mouse_position()
+                        *position.borrow_mut() = match (child_bounds, attach) {
+                            (Some(child_bounds), Some(attach)) => child_bounds.corner(attach),
+                            _ => pointer_position,
                         };
                         window.refresh();
+                    },
+                );
+
+                let hitbox_id = prepaint_state.hitbox.id;
+                window.on_mouse_event({
+                    let deploy_menu = deploy_menu.clone();
+                    move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Right
+                            && hitbox_id.is_hovered(window)
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            deploy_menu(window.mouse_position(), window, cx);
+                        }
+                    }
+                });
+
+                // A long press opens the menu on touch screens, where there is no right click.
+                window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.phase == TouchPhase::Started
+                        && !window.default_prevented()
+                        && hitbox_id.is_hovered(window)
+                    {
+                        // Claims the touch, so that lifting the finger does not tap.
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        deploy_menu(event.start_position, window, cx);
                     }
                 });
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext as _, Context, EventEmitter, FocusHandle, Focusable, Render, Styled as _,
+        TestAppContext, VisualTestContext, point, size,
+    };
+
+    use super::*;
+
+    struct TestMenu {
+        focus_handle: FocusHandle,
+    }
+
+    impl EventEmitter<DismissEvent> for TestMenu {}
+
+    impl Focusable for TestMenu {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for TestMenu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus_handle)
+                .debug_selector(|| "MENU".into())
+                .w(px(200.))
+                .h(px(100.))
+        }
+    }
+
+    struct RightClickMenuTestView;
+
+    impl Render for RightClickMenuTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                right_click_menu("menu")
+                    .trigger(|_, _, _| div().w(px(100.)).h(px(40.)))
+                    .menu(|_, cx| {
+                        cx.new(|cx| TestMenu {
+                            focus_handle: cx.focus_handle(),
+                        })
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn long_press_opens_the_menu_where_the_touch_started(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| RightClickMenuTestView);
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let outside = point(px(300.), px(300.));
+        cx.simulate_event(LongPressEvent {
+            phase: TouchPhase::Started,
+            start_position: outside,
+            position: outside,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("MENU").is_none());
+
+        let inside = point(px(30.), px(20.));
+        cx.simulate_event(LongPressEvent {
+            phase: TouchPhase::Started,
+            start_position: inside,
+            position: inside,
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let menu = cx.debug_bounds("MENU").expect("menu bounds");
+        assert_eq!(menu.origin, inside);
     }
 }

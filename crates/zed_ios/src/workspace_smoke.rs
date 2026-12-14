@@ -7436,6 +7436,9 @@ async fn run_resume_stage(
     if let Some(mode) = stage.strip_prefix("tree-ad-") {
         return agent_diagnostics_smoke::run(view, mode, id, cx).await;
     }
+    if let Some(mode) = stage.strip_prefix("tree-dc-") {
+        return directory_smoke::run(view, mode, id, cx).await;
+    }
     if let Some(mode) = stage.strip_prefix("tree-ct-") {
         return context_smoke::run(view, mode, id, cx).await;
     }
@@ -9807,6 +9810,8 @@ pub(super) mod profile_smoke;
 mod repl_smoke;
 #[path = "review_smoke.rs"]
 pub(super) mod review_smoke;
+#[path = "directory_smoke.rs"]
+mod directory_smoke;
 #[path = "context_smoke.rs"]
 pub(super) mod context_smoke;
 #[path = "thinking_smoke.rs"]

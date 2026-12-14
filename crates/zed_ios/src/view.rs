@@ -5218,7 +5218,15 @@ impl Render for Workspace {
                     }
                     if workspace.picking_context() && matches!(event.keystroke.key.as_str(), "escape" | "enter") {
                         cx.stop_propagation();
-                        if let Some(picker)=workspace.mentions(){
+                        if workspace.directory_picker().is_some() {
+                            if event.keystroke.key == "escape" {
+                                window.focus(&workspace.agent_focus, cx);
+                                window.dismiss_virtual_keyboard();
+                                workspace.close_directory(cx);
+                            } else {
+                                workspace.filter_directories(window, cx);
+                            }
+                        } else if let Some(picker)=workspace.mentions(){
                             use thread_mention::{Action,Page};
                             let action=match (&picker.page,event.keystroke.key.as_str()){
                                 (Page::List(_),"enter")=>Action::Search,

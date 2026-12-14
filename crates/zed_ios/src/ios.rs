@@ -60,6 +60,8 @@ use language::Buffer;
 use std::collections::VecDeque;
 use theme::ActiveTheme;
 
+#[path = "directory_context.rs"]
+mod directory_context;
 #[path = "context_picker.rs"]
 mod context_picker;
 #[path = "diagnostic_context.rs"]

@@ -27,6 +27,9 @@ pub struct Query {
 enum SearchMode {
     Text(Regex),
     Paths,
+    Directory {
+        include_text: bool,
+    },
     #[cfg(target_os = "ios")]
     Sources {
         html: bool,
@@ -163,6 +166,19 @@ impl Plan {
         }
     }
 
+    pub fn directory(
+        directory: String,
+        include_text: bool,
+        buffers: BTreeMap<String, String>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        let mut plan = Self::file_names(false, cancelled);
+        plan.mode = SearchMode::Directory { include_text };
+        plan.query.directory = directory;
+        plan.buffers = buffers;
+        plan
+    }
+
     pub fn for_agent(mut self, filter: crate::agent_search::Filter) -> Self {
         self.agent_filter = Some(filter);
         self
@@ -176,6 +192,9 @@ impl Plan {
             if !below(path, root) && !(folder && (path == root || below(root, path))) {
                 return false;
             }
+        }
+        if matches!(self.mode, SearchMode::Directory { .. }) {
+            return crate::agent_tools::permitted(path);
         }
         if let Some(filter) = &self.agent_filter {
             return crate::agent_tools::permitted(path) && (folder || filter.matches(path));
@@ -218,7 +237,19 @@ impl Plan {
                 report.sources.push((path.to_owned(), text.to_owned()));
                 return Ok(());
             }
-            SearchMode::Paths => anyhow::bail!("Recherche par nom sans lecture de fichier"),
+            SearchMode::Directory { include_text: true } => {
+                report.source_bytes += path.len() + text.len();
+                ensure!(
+                    report.source_bytes <= crate::agent_review::MAX_BYTES,
+                    "Dossier supérieur à 32 Kio · choisissez un sous-dossier ou le chemin seul"
+                );
+                report.sources.push((path.to_owned(), text.to_owned()));
+                return Ok(());
+            }
+            SearchMode::Directory {
+                include_text: false,
+            }
+            | SearchMode::Paths => anyhow::bail!("Recherche par nom sans lecture de fichier"),
         };
         let mut cursor = 0;
         let mut line = 1;
@@ -367,8 +398,13 @@ impl Plan {
                         report.skipped += 1;
                         continue;
                     }
-                    if matches!(self.mode, SearchMode::Paths)
-                        && self.agent_filter.as_ref().is_some_and(|f| f.matches(&path))
+                    if matches!(
+                        self.mode,
+                        SearchMode::Directory {
+                            include_text: false
+                        }
+                    ) || (matches!(self.mode, SearchMode::Paths)
+                        && self.agent_filter.as_ref().is_some_and(|f| f.matches(&path)))
                     {
                         report.paths.push(format!("{path}/"));
                     }
@@ -386,7 +422,13 @@ impl Plan {
                         report.truncated = true;
                         break 'scan;
                     }
-                } else if matches!(self.mode, SearchMode::Paths) {
+                } else if matches!(
+                    self.mode,
+                    SearchMode::Paths
+                        | SearchMode::Directory {
+                            include_text: false
+                        }
+                ) {
                     report.paths.push(path);
                     continue;
                 }
@@ -415,6 +457,39 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_context_uses_literal_scope_and_limits() -> Result<()> {
+        let plan = Plan::directory(
+            "src/[a]".into(),
+            true,
+            Default::default(),
+            Default::default(),
+        );
+        assert!(plan.accepts("src", true));
+        assert!(plan.accepts("src/[a]/one.py", false));
+        for path in [
+            "src/a/one.py",
+            "src/[a]2/one.py",
+            "src/[a]/.env",
+            "src/[a]/key.pem",
+            "src/[a]/../elsewhere",
+        ] {
+            assert!(!plan.accepts(path, false));
+        }
+        let mut report = Report::default();
+        plan.collect("src/[a]/one.py", "🦀", &mut report)?;
+        assert_eq!(report.sources, [("src/[a]/one.py".into(), "🦀".into())]);
+        assert!(
+            plan.collect(
+                "src/[a]/two.py",
+                &"X".repeat(crate::agent_review::MAX_BYTES),
+                &mut report
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn directory_is_a_literal_subtree() -> Result<()> {
         let q = Query {

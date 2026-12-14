@@ -7,6 +7,8 @@ use std::ops::Range;
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Sources {
     pub files: Vec<Source>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<DirectoryAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -14,6 +16,94 @@ pub struct Sources {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadAttachment>,
     pub history: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DirectoryAttachment {
+    pub scope: String,
+    pub path: String,
+    pub files: Option<Vec<DirectoryFile>>,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DirectoryFile {
+    pub path: String,
+    pub text: String,
+}
+
+impl DirectoryAttachment {
+    pub fn new(
+        scope: String,
+        path: String,
+        files: Option<Vec<(String, String)>>,
+        skipped: usize,
+    ) -> Result<Self> {
+        ensure!(
+            path.is_empty() || crate::agent_tools::permitted(&path),
+            "Dossier hors projet"
+        );
+        let files = if let Some(mut files) = files {
+            ensure!(
+                !files.is_empty(),
+                "Aucun fichier texte visible dans ce dossier"
+            );
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut selected: Vec<DirectoryFile> = Vec::new();
+            for (file, text) in files {
+                ensure!(
+                    crate::agent_tools::permitted(&file)
+                        && (path.is_empty()
+                            || file.strip_prefix(&path).is_some_and(|s| s.starts_with('/')))
+                        && selected.last().is_none_or(|last| last.path != file),
+                    "Fichier hors dossier ou en double"
+                );
+                selected.push(DirectoryFile { path: file, text });
+            }
+            Some(selected)
+        } else {
+            None
+        };
+        let attachment = Self {
+            scope,
+            path,
+            files,
+            skipped,
+        };
+        ensure!(
+            attachment.bytes() <= crate::agent_review::MAX_BYTES,
+            "Dossier supérieur à 32 Kio · choisissez un sous-dossier ou le chemin seul"
+        );
+        Ok(attachment)
+    }
+
+    pub fn relative(&self) -> String {
+        if self.path.is_empty() {
+            "./".to_owned()
+        } else {
+            format!("{}/", self.path)
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.relative().len()
+            + self
+                .files
+                .iter()
+                .flatten()
+                .map(|file| file.path.len() + file.text.len())
+                .sum::<usize>()
+    }
+
+    pub fn resource(&self) -> serde_json::Value {
+        // Only project-relative names cross the provider boundary. The scope
+        // is local to the queue and can contain private connection details.
+        let mut resource = serde_json::json!({"directory": self.relative()});
+        if let Some(files) = &self.files {
+            resource["files"] = serde_json::json!(files);
+        }
+        resource
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -397,7 +487,11 @@ impl ThreadAttachment {
 }
 impl Sources {
     pub fn extra_bytes(&self) -> usize {
-        self.threads.iter().map(|t| t.text.len()).sum::<usize>()
+        self.directories
+            .iter()
+            .map(DirectoryAttachment::bytes)
+            .sum::<usize>()
+            + self.threads.iter().map(|t| t.text.len()).sum::<usize>()
             + self.diagnostics.as_ref().map_or(0, |d| d.text.len())
             + self.branch.as_ref().map_or(0, |patch| patch.text.len())
     }
@@ -440,5 +534,36 @@ fn mention_scope_deduplication_and_size() -> Result<()> {
     assert!(sources.check_threads("here", "one").is_err());
     sources.threads.push(attachment);
     assert!(sources.check_threads("here", "two").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn directory_snapshot_is_scoped_sorted_and_private() -> Result<()> {
+    let make = |files| DirectoryAttachment::new("hidden-scope".into(), "src".into(), files, 0);
+    let link = make(None)?;
+    assert_eq!(link.resource(), serde_json::json!({"directory":"src/"}));
+    let full = make(Some(vec![
+        ("src/z".into(), "🦀".into()),
+        ("src/a".into(), "x".into()),
+    ]))?;
+    assert_eq!(
+        full.resource(),
+        serde_json::json!({"directory":"src/", "files":[{"path":"src/a","text":"x"},{"path":"src/z","text":"🦀"}]})
+    );
+    let mut sources = Sources::default();
+    sources.directories.push(full);
+    assert_eq!(sources.extra_bytes(), "src/src/axsrc/z🦀".len());
+    for name in ["src2/other", "src/.env", "src/../file", "src/secret.key"] {
+        assert!(make(Some(vec![(name.into(), "x".into())])).is_err());
+    }
+    assert!(
+        make(Some(vec![(
+            "src/a".into(),
+            "x".repeat(crate::agent_review::MAX_BYTES)
+        )]))
+        .is_err()
+    );
+    assert!(make(Some(vec![("src/a".into(), "a".into()); 2])).is_err());
     Ok(())
 }

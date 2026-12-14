@@ -64,6 +64,7 @@ impl Workspace {
             .collect();
         Sources {
             files,
+            directories: Vec::new(),
             diagnostics: None,
             branch: None,
             threads: Vec::new(),
@@ -115,9 +116,27 @@ impl Workspace {
             size <= MAX_BYTES,
             "Pièces jointes trop longues (32 Kio au total)"
         );
+        if !sources.directories.is_empty() {
+            let scope = self.agent_scope()?;
+            for (index, directory) in sources.directories.iter().enumerate() {
+                ensure!(
+                    scope == directory.scope,
+                    "Projet modifié · retirez le dossier"
+                );
+                ensure!(
+                    !sources.directories[..index]
+                        .iter()
+                        .any(|d| d.path == directory.path),
+                    "Dossier déjà joint"
+                );
+            }
+        }
         if let Some(patch) = &sources.branch {
             ensure!(!edit, "Détachez le diff avant de modifier des fichiers");
-            ensure!(patch.scope == self.agent_scope()?, "Destination modifiée · retirez le diff");
+            ensure!(
+                patch.scope == self.agent_scope()?,
+                "Destination modifiée · retirez le diff"
+            );
         }
         if !sources.threads.is_empty() {
             sources.check_threads(&self.agent_scope()?, &owner.thread.record.id)?;
@@ -225,6 +244,7 @@ impl Workspace {
         }
         session.diagnostic_picker = Default::default();
         session.mentions = None;
+        session.directory = None;
         if session.picking {
             window.focus(&self.agent_focus, cx);
             window.dismiss_virtual_keyboard();

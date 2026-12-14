@@ -31,6 +31,11 @@ impl Sources {
                 format!("{} · {label}", patch.label())
             };
         }
+        match self.directories.as_slice() {
+            [] => {}
+            [folder] => label = format!("{} · {label}", folder.label()),
+            folders => label = format!("{} dossiers · {label}", folders.len()),
+        }
         match self.threads.as_slice() {
             [] => {}
             [thread] => label = format!("Fil · {} · {label}", thread.title),
@@ -78,6 +83,7 @@ impl Workspace {
             .child(div().flex_1());
         if !session.edit
             && (!sources.files.is_empty()
+                || !sources.directories.is_empty()
                 || sources.threads.len()
                     + usize::from(sources.diagnostics.is_some())
                     + usize::from(sources.branch.is_some())
@@ -93,6 +99,7 @@ impl Workspace {
                     if let Some(s) = w.composer.as_mut() {
                         s.sources.files.clear();
                         s.sources.threads.clear();
+                        s.sources.directories.clear();
                         s.sources.diagnostics = None;
                         s.sources.branch = None;
                         cx.notify()
@@ -111,6 +118,9 @@ impl Workspace {
             .overflow_y_scroll()
             .px_3()
             .bg(rgb(PANEL));
+        if let Some(picker) = &session.directory {
+            return self.directory_view(picker, cx);
+        }
         if let Some(picker) = &session.mentions {
             let step = match picker.page {
                 MentionPage::List(_) => 0,
@@ -148,7 +158,38 @@ impl Workspace {
                     w.load_branch_context(true, win, cx)
                 }));
         }
-        list = list.child(actions);
+        list = list.child(actions.flex_wrap().child(control(
+            cx,
+            "@Dossier",
+            BLUE,
+            |w, win, cx| w.load_directory(false, win, cx),
+        )));
+        for (index, folder) in sources.directories.iter().enumerate() {
+            let path = folder.path.clone();
+            let remove = div().child(button(
+                cx,
+                ("remove-directory", index),
+                "close",
+                "",
+                TEXT,
+                move |w, _, cx| {
+                    if let Some(session) = &mut w.composer {
+                        session.sources.directories.retain(|d| d.path != path);
+                        cx.notify();
+                    }
+                },
+            ));
+            #[cfg(target_env = "sim")]
+            let remove =
+                workspace_smoke::agent_diagnostics_smoke::locate("remove-directory", remove);
+            list = list.child(
+                row()
+                    .gap_1()
+                    .child(icon("folder", BLUE))
+                    .child(label(folder.label()))
+                    .child(remove),
+            );
+        }
         if let Some(patch) = &sources.branch {
             list = list
                 .child(
@@ -354,6 +395,11 @@ impl Workspace {
             .child(caption(self.settings.endpoint().to_owned(), MUTED));
         if let Some(snapshot) = &sources.diagnostics {
             list = list.child(caption(snapshot.text.clone(), TEXT));
+        }
+        for directory in &sources.directories {
+            if directory.files.is_some() {
+                list = list.child(directory_preview(directory));
+            }
         }
         for thread in &sources.threads {
             list = list.child(caption(thread.text.clone(), TEXT));
@@ -650,5 +696,219 @@ impl Workspace {
                 ))
                 .child(caption(summary.text.clone(), TEXT)),
         }
+    }
+}
+
+impl crate::agent_context::DirectoryAttachment {
+    fn label(&self) -> String {
+        match &self.files {
+            Some(files) if files.len() == 1 => format!("{} · 1 fichier", self.relative()),
+            Some(files) => format!("{} · {} fichiers", self.relative(), files.len()),
+            None => format!("{} · chemin seul", self.relative()),
+        }
+    }
+}
+
+fn directory_preview(folder: &crate::agent_context::DirectoryAttachment) -> gpui::Div {
+    let mut list = div().pt_2().child(caption(
+        format!("{} · {} octets", folder.label(), folder.bytes()),
+        BLUE,
+    ));
+    if folder.skipped > 0 {
+        list = list.child(caption(
+            format!(
+                "{} entrée(s) illisible(s) ou binaire(s) exclue(s)",
+                folder.skipped
+            ),
+            0xffc475,
+        ));
+    }
+    for file in folder.files.iter().flatten() {
+        list = list.child(caption(file.path.clone(), MUTED).pt_2()).child(
+            caption(file.text.clone(), TEXT)
+                .pl_2()
+                .border_l_2()
+                .border_color(rgb(BLUE)),
+        );
+    }
+    list
+}
+
+impl Workspace {
+    fn directory_view(
+        &self,
+        picker: &directory_context::Picker,
+        cx: &Cx,
+    ) -> gpui::Stateful<gpui::Div> {
+        use directory_context::PAGE;
+        let mut list = div()
+            .id((
+                "agent-directories",
+                picker.page + usize::from(picker.preview.is_some()) * 10000,
+            ))
+            .track_focus(&self.agent_focus)
+            .key_context("DuoAgent")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .bg(rgb(PANEL))
+            .child(
+                row()
+                    .child(control(cx, "Retour", TEXT, |w, win, cx| {
+                        win.focus(&w.agent_focus, cx);
+                        win.dismiss_virtual_keyboard();
+                        w.close_directory(cx)
+                    }))
+                    .child(div().flex_1())
+                    .child(control(cx, "Actualiser", BLUE, |w, win, cx| {
+                        w.load_directory(false, win, cx)
+                    })),
+            );
+        if picker.loading.is_some() {
+            return list.child(caption("Lecture du projet…", MUTED));
+        }
+        let parent = picker
+            .path
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent)
+            .to_owned();
+        let path = if picker.path.is_empty() {
+            "Racine du projet".to_owned()
+        } else {
+            format!("{}/", picker.path)
+        };
+        let mut heading = row();
+        if !picker.path.is_empty() {
+            heading = heading.child(button(
+                cx,
+                "parent-directory",
+                "arrow_up",
+                "",
+                BLUE,
+                move |w, win, cx| {
+                    w.visit_directory(parent.clone(), win, cx);
+                },
+            ));
+        }
+        list = list.child(
+            heading
+                .child(icon("folder", BLUE))
+                .gap_2()
+                .child(caption(path, TEXT).pt_2().min_w_0()),
+        );
+        if !picker.error.is_empty() {
+            list = list.child(caption(picker.error.clone(), 0xff9990));
+        }
+        if let Some(preview) = &picker.preview {
+            return list
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(control(cx, "Joindre la copie", BLUE, |w, _, cx| {
+                            w.attach_directory(true, cx)
+                        }))
+                        .child(control(cx, "Annuler la copie", TEXT, |w, _, cx| {
+                            w.update_directory(
+                                |picker| {
+                                    picker.preview = None;
+                                    picker.error.clear();
+                                },
+                                cx,
+                            )
+                        })),
+                )
+                .child(caption(
+                    "Seuls les textes ci-dessous seront joints au message. La copie reste figée.",
+                    MUTED,
+                ))
+                .child(directory_preview(preview));
+        }
+        if !picker.searching {
+            list = list.child(row().flex_wrap()
+                .child(control(cx, "Chemin seul", BLUE, |w, _, cx| w.attach_directory(false, cx)))
+                .child(control(cx, "Voir le contenu", BLUE, |w, win, cx| w.load_directory(true, win, cx))))
+                .child(caption("La copie inclut les brouillons et les sous-dossiers. Les fichiers masqués, protégés ou ignorés sont exclus.", MUTED));
+        }
+        list = list.child(
+            row()
+                .child(form_field(cx.theme()).child(picker.field.clone()))
+                .child(control(cx, "Chercher", BLUE, |w, win, cx| {
+                    w.filter_directories(win, cx)
+                })),
+        );
+        if picker.searching {
+            let origin = picker.path.clone();
+            list = list.child(
+                row()
+                    .child(label(if picker.children.is_empty() {
+                        "Aucun résultat"
+                    } else {
+                        "Dans tout le projet"
+                    }))
+                    .child(control(cx, "Effacer", BLUE, move |w, win, cx| {
+                        w.visit_directory(origin.clone(), win, cx)
+                    })),
+            );
+        }
+        if picker.partial {
+            list = list.child(caption(
+                "Liste partielle · certaines entrées sont indisponibles",
+                0xffc475,
+            ));
+        }
+        for (index, (name, count)) in picker
+            .children
+            .iter()
+            .enumerate()
+            .skip(picker.page * PAGE)
+            .take(PAGE)
+        {
+            let path = name.clone();
+            let item = div().child(
+                row()
+                    .id(("context-directory", index))
+                    .h(px(45.))
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .active(|style| style.bg(rgb(SELECT)))
+                    .child(icon("folder", BLUE))
+                    .child(label(if picker.searching {
+                        name.clone()
+                    } else {
+                        name.rsplit('/').next().unwrap_or(name).to_owned()
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(count.to_string()),
+                    )
+                    .child(icon("chevron_right", MUTED))
+                    .on_click(
+                        cx.listener(move |w, _, win, cx| w.visit_directory(path.clone(), win, cx)),
+                    ),
+            );
+            #[cfg(target_env = "sim")]
+            let item = if index % PAGE == 0 {
+                workspace_smoke::agent_diagnostics_smoke::locate("first-directory", item)
+            } else {
+                item
+            };
+            list = list.child(item);
+        }
+        let mut paging = row();
+        if picker.page > 0 {
+            paging = paging.child(control(cx, "Précédents", BLUE, |w, _, cx| {
+                w.update_directory(|picker| picker.page = picker.page.saturating_sub(1), cx)
+            }));
+        }
+        if (picker.page + 1) * PAGE < picker.children.len() {
+            paging = paging.child(control(cx, "Suivants", BLUE, |w, _, cx| {
+                w.update_directory(|picker| picker.page += 1, cx)
+            }));
+        }
+        list.child(paging)
     }
 }

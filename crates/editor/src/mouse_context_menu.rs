@@ -463,4 +463,29 @@ mod tests {
 
         assert!(cx.debug_bounds("MENU_ITEM-Copy").is_some());
     }
+
+    #[gpui::test]
+    async fn test_long_press_deploys_mouse_context_menu(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state(indoc! {"
+            fn teˇst() {
+                do_work();
+            }
+        "});
+        let position = cx.pixel_position(indoc! {"
+            fn test() {
+                do_wˇork();
+            }
+        "});
+        cx.editor(|editor, _window, _app| assert!(editor.mouse_context_menu.is_none()));
+
+        cx.simulate_event(gpui::LongPressEvent {
+            phase: gpui::TouchPhase::Started,
+            start_position: position,
+            position,
+        });
+        cx.editor(|editor, _window, _app| assert!(editor.mouse_context_menu.is_some()));
+    }
 }

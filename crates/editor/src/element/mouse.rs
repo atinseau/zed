@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use collections::HashMap;
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    ParentElement, Pixels, PressureStage, ScrollDelta, ScrollEvent, Window, anchored, deferred,
-    point, px,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, LongPressEvent,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, PressureStage, ScrollDelta, ScrollEvent, TouchPhase, Window,
+    anchored, deferred, point, px,
 };
 use multi_buffer::MultiBufferRow;
 use project::DisableAiSettings;
@@ -392,6 +392,45 @@ impl EditorElement {
                         }),
                         _ => {}
                     };
+                }
+            }
+        });
+
+        // A long press opens the context menu on touch screens, where there is no right click.
+        window.on_mouse_event({
+            let position_map = layout.position_map.clone();
+            let editor = self.editor.clone();
+
+            move |event: &LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.phase == TouchPhase::Started
+                    && !window.default_prevented()
+                {
+                    editor.update(cx, |editor, cx| {
+                        let position = event.start_position;
+                        let deployed = if position_map.gutter_hitbox.is_hovered(window) {
+                            Self::deploy_gutter_context_menu(
+                                editor,
+                                position,
+                                &position_map,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            Self::deploy_text_context_menu(
+                                editor,
+                                position,
+                                &position_map,
+                                window,
+                                cx,
+                            )
+                        };
+                        if deployed {
+                            // Claims the touch, so that lifting the finger does not tap.
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    });
                 }
             }
         });
@@ -800,38 +839,65 @@ impl EditorElement {
         cx: &mut Context<Editor>,
     ) {
         if position_map.gutter_hitbox.is_hovered(window) {
-            let gutter_right_padding = editor.gutter_dimensions.right_padding;
-            let hitbox = &position_map.gutter_hitbox;
-
-            if event.position.x <= hitbox.bounds.right() - gutter_right_padding
-                // Don't show the gutter_context_menu in collab notes
-                && editor.project.is_some()
-            {
-                let point_for_position = position_map.point_for_position(event.position);
-                editor.set_gutter_context_menu(
-                    point_for_position.nearest_valid.row(),
-                    None,
-                    event.position,
-                    window,
-                    cx,
-                );
-            }
+            Self::deploy_gutter_context_menu(editor, event.position, position_map, window, cx);
             return;
         }
 
+        if Self::deploy_text_context_menu(editor, event.position, position_map, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Opens the context menu of the gutter row at `position`, and returns whether it did.
+    fn deploy_gutter_context_menu(
+        editor: &mut Editor,
+        position: Point<Pixels>,
+        position_map: &PositionMap,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> bool {
+        let gutter_right_padding = editor.gutter_dimensions.right_padding;
+        let hitbox = &position_map.gutter_hitbox;
+
+        if position.x > hitbox.bounds.right() - gutter_right_padding
+            // Don't show the gutter_context_menu in collab notes
+            || editor.project.is_none()
+        {
+            return false;
+        }
+
+        let point_for_position = position_map.point_for_position(position);
+        editor.set_gutter_context_menu(
+            point_for_position.nearest_valid.row(),
+            None,
+            position,
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Opens the context menu of the text at `position`, and returns whether it did.
+    fn deploy_text_context_menu(
+        editor: &mut Editor,
+        position: Point<Pixels>,
+        position_map: &PositionMap,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> bool {
         if !position_map.text_hitbox.is_hovered(window) {
-            return;
+            return false;
         }
 
-        let point_for_position = position_map.point_for_position(event.position);
+        let point_for_position = position_map.point_for_position(position);
         mouse_context_menu::deploy_context_menu(
             editor,
-            Some(event.position),
+            Some(position),
             point_for_position.nearest_valid,
             window,
             cx,
         );
-        cx.stop_propagation();
+        true
     }
 
     fn mouse_middle_down(

@@ -98,13 +98,15 @@ use uuid::Uuid;
 use vim_mode_setting::VimModeSetting;
 use workspace::notifications::{NotificationId, dismiss_app_notification, show_app_notification};
 
+use workspace::Pane;
 use workspace::{
-    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, OpenPathPromptMode, Panel, Toast,
-    Workspace, WorkspaceSettings, create_and_open_local_file,
+    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, OpenPathPromptMode, Panel, Workspace,
+    WorkspaceSettings, create_and_open_local_file,
     notifications::simple_message_notification::MessageNotification, open_new,
 };
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
-use workspace::{Pane, notifications::DetachAndPromptErr};
+#[cfg(not(target_os = "ios"))]
+use workspace::{Toast, notifications::DetachAndPromptErr};
 use zed_actions::{
     About, GetMerch, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProjectTasks,
     OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
@@ -1283,32 +1285,6 @@ fn register_actions(
                 }
             }
         })
-        .register_action(|_, _: &install_cli::RegisterZedScheme, window, cx| {
-            cx.spawn_in(window, async move |workspace, cx| {
-                install_cli::register_zed_scheme(cx).await?;
-                workspace.update_in(cx, |workspace, _, cx| {
-                    struct RegisterZedScheme;
-
-                    workspace.show_toast(
-                        Toast::new(
-                            NotificationId::unique::<RegisterZedScheme>(),
-                            format!(
-                                "zed:// links will now open in {}.",
-                                ReleaseChannel::global(cx).display_name()
-                            ),
-                        ),
-                        cx,
-                    )
-                })?;
-                Ok(())
-            })
-            .detach_and_prompt_err(
-                "Error registering zed:// scheme",
-                window,
-                cx,
-                |_, _, _| None,
-            );
-        })
         .register_action(open_project_settings_file)
         .register_action(open_project_tasks_file)
         .register_action(open_worktree_setup_tasks_file)
@@ -1391,7 +1367,36 @@ fn register_actions(
             }
         });
 
-    #[cfg(not(target_os = "windows"))]
+    // iOS apps declare their URL schemes in Info.plist.
+    #[cfg(not(target_os = "ios"))]
+    workspace.register_action(|_, _: &install_cli::RegisterZedScheme, window, cx| {
+        cx.spawn_in(window, async move |workspace, cx| {
+            install_cli::register_zed_scheme(cx).await?;
+            workspace.update_in(cx, |workspace, _, cx| {
+                struct RegisterZedScheme;
+
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<RegisterZedScheme>(),
+                        format!(
+                            "zed:// links will now open in {}.",
+                            ReleaseChannel::global(cx).display_name()
+                        ),
+                    ),
+                    cx,
+                )
+            })?;
+            Ok(())
+        })
+        .detach_and_prompt_err(
+            "Error registering zed:// scheme",
+            window,
+            cx,
+            |_, _, _| None,
+        );
+    });
+
+    #[cfg(not(any(target_os = "windows", target_os = "ios")))]
     workspace.register_action(install_cli);
 
     if workspace.project().read(cx).is_via_remote_server() {
@@ -1770,7 +1775,7 @@ fn open_about_window(cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "ios")))]
 fn install_cli(
     _: &mut Workspace,
     _: &install_cli::InstallCliBinary,

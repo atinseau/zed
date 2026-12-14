@@ -139,7 +139,6 @@ http_client.workspace = true
 image_viewer.workspace = true
 input_latency_ui.workspace = true
 inspector_ui.workspace = true
-install_cli.workspace = true
 journal.workspace = true
 json_schema_store.workspace = true
 keymap_editor.workspace = true
@@ -236,6 +235,9 @@ nix = { workspace = true, features = ["user"] }
 # `crash-handler` have no iOS backend.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 crashes.workspace = true
+# An iOS app cannot install a command in /usr/local/bin, and it declares its
+# URL schemes in Info.plist.
+install_cli.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 etw_tracing.workspace = true

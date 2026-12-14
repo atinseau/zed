@@ -1,3 +1,13 @@
+// iOS connects to SSH hosts with `super::russh`, which shares the setup of the host with this
+// module, and leaves out the code that runs the `ssh` binary.
+#![cfg_attr(
+    target_os = "ios",
+    allow(
+        dead_code,
+        reason = "iOS apps cannot start the ssh binary, and use the russh transport instead"
+    )
+)]
+
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
     command::{

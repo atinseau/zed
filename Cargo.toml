@@ -752,6 +752,17 @@ reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc76
     "stream",
 ], package = "zed-reqwest", version = "0.12.15-zed" }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
+russh = { version = "0.66.1", default-features = false, features = [
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+    "ring",
+] }
+russh-sftp = "4.0.0"
 jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
 ] }
@@ -807,6 +818,7 @@ time = { version = "0.3", features = [
 tiny_http = "0.12"
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["std", "serde", "parse"] }
 toml_edit = { version = "0.22", default-features = false, features = ["parse"] }
 tower-http = "0.4.4"

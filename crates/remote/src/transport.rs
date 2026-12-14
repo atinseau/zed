@@ -17,6 +17,8 @@ use util::command::Child;
 pub mod docker;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
+#[cfg(any(target_os = "ios", feature = "russh"))]
+pub mod russh;
 pub mod ssh;
 pub mod wsl;
 

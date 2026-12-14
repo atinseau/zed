@@ -1,5 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use crate::transport::mock::ConnectGuard;
+#[cfg(not(target_os = "ios"))]
+use crate::transport::ssh::SshRemoteConnection;
 use crate::{
     RemoteConnectionIdentity, SshConnectionOptions,
     command::RemoteCommand,
@@ -7,7 +9,6 @@ use crate::{
     proxy::ProxyLaunchError,
     transport::{
         docker::{DockerConnectionOptions, DockerExecConnection},
-        ssh::SshRemoteConnection,
         wsl::{WslConnectionOptions, WslRemoteConnection},
     },
 };
@@ -1491,6 +1492,16 @@ impl ConnectionPool {
                 let delegate = delegate.clone();
                 async move |cx| {
                     let connection = match opts.clone() {
+                        // iOS apps cannot start the `ssh` binary, so the SSH connection runs in Zed.
+                        #[cfg(target_os = "ios")]
+                        RemoteConnectionOptions::Ssh(opts) => {
+                            crate::transport::russh::RusshRemoteConnection::new(
+                                opts, known_os, delegate, cx,
+                            )
+                            .await
+                            .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
+                        }
+                        #[cfg(not(target_os = "ios"))]
                         RemoteConnectionOptions::Ssh(opts) => {
                             SshRemoteConnection::new(opts, known_os, delegate, cx)
                                 .await

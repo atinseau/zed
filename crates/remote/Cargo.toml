@@ -16,6 +16,8 @@ doctest = false
 [features]
 default = []
 build-remote-server-binary = []
+# The in-process SSH transport, which iOS always uses. Other platforms build it for its tests.
+russh = ["dep:gpui_tokio", "dep:russh", "dep:russh-sftp", "dep:tokio", "dep:tokio-util"]
 test-support = ["fs/test-support"]
 
 [dependencies]
@@ -27,11 +29,14 @@ collections.workspace = true
 fs = { workspace = true, optional = true }
 futures.workspace = true
 gpui.workspace = true
+gpui_tokio = { workspace = true, optional = true }
 log = { workspace = true, features = ["kv_unstable_std"] }
 parking_lot.workspace = true
 paths.workspace = true
 release_channel.workspace = true
 rpc = { workspace = true, features = ["gpui"] }
+russh = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
 schemars.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -41,9 +46,18 @@ smol.workspace = true
 telemetry.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "net", "rt", "time"] }
+tokio-util = { workspace = true, optional = true, features = ["compat"] }
 util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 which.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_tokio.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "time"] }
+tokio-util = { workspace = true, features = ["compat"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

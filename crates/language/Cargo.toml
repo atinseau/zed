@@ -77,11 +77,14 @@ tree-sitter = { workspace = true, features = ["wasm"] }
 unicase.workspace = true
 util.workspace = true
 watch.workspace = true
+# Tree-sitter reexports Wasmtime without the `anyhow` feature, which converts the
+# errors of Wasmtime into the `anyhow` errors of `wasmtime_config` and `WASM_ENGINE`.
+wasmtime.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
 
 # The engine of WebAssembly grammars targets Pulley on iOS, where apps cannot
-# create executable memory. Tree-sitter reexports Wasmtime without this feature.
+# create executable memory.
 [target.'cfg(target_os = "ios")'.dependencies]
 wasmtime = { workspace = true, features = ["pulley"] }
 

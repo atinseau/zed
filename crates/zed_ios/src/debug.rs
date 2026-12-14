@@ -1,73 +1,24 @@
 //! Zed launch scenarios. The paired Mac owns the adapter and the child process.
 use super::*;
 use editor::ToOffset;
-use futures::{SinkExt, StreamExt, channel::mpsc};
+use futures::{StreamExt, channel::mpsc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::mpsc as controls,
-};
-
-pub(crate) struct Request {
-    data: Vec<u8>,
-    events: mpsc::Sender<Event>,
-    commands: controls::Receiver<Value>,
-}
-
-async fn send(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= 65536, "Requête LLDB trop longue");
-    writer.write_u32(data.len() as u32).await?;
-    writer.write_all(data).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-impl Request {
-    pub(crate) async fn exchange(
-        mut self,
-        stream: impl AsyncRead + AsyncWrite + Unpin,
-    ) -> Result<Reply> {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let write = async {
-            send(&mut writer, &self.data).await?;
-            while let Some(cmd) = self.commands.recv().await {
-                send(&mut writer, &serde_json::to_vec(&cmd)?).await?;
-            }
-            anyhow::Ok(Reply::DebugComplete)
-        };
-        let read = async {
-            loop {
-                let size = reader
-                    .read_u32()
-                    .await
-                    .context("Connexion LLDB interrompue")? as usize;
-                ensure!((1..=1048576).contains(&size), "Réponse LLDB incorrecte");
-                let mut bytes = vec![0; size];
-                reader.read_exact(&mut bytes).await?;
-                let event: Event = serde_json::from_slice(&bytes)?;
-                let done = matches!(
-                    event,
-                    Event::Stopped | Event::Finished { .. } | Event::Error { .. }
-                );
-                self.events.send(event).await?;
-                if done {
-                    return anyhow::Ok(Reply::DebugComplete);
-                }
-            }
-        };
-        tokio::select! {
-            result=write=>result,
-            result=read=>result,
-            _=tokio::time::sleep(std::time::Duration::from_secs(1810))=>anyhow::bail!("Délai LLDB dépassé")
-        }
+use tokio::sync::mpsc as controls;
+pub(crate) type Request = super::session_wire::Request<Event>;
+impl super::session_wire::Message for Event {
+    fn complete(&self) -> bool {
+        matches!(
+            self,
+            Self::Stopped | Self::Finished { .. } | Self::Error { .. }
+        )
     }
 }
 
 #[derive(Deserialize)]
-pub(super) struct Variable {
+pub(crate) struct Variable {
     pub name: String,
     pub value: String,
     #[serde(rename = "type")]
@@ -89,23 +40,23 @@ pub(super) struct Thread {
     pub name: String,
 }
 #[derive(Deserialize)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub epoch: u64,
     pub thread: u64,
     pub frame: u64,
-    pub frames: Vec<Frame>,
-    pub threads: Vec<Thread>,
+    pub(super) frames: Vec<Frame>,
+    pub(super) threads: Vec<Thread>,
     pub variables: Vec<Variable>,
     pub reason: String,
 }
 impl Snapshot {
-    pub fn location(&self) -> Option<&Frame> {
+    pub(super) fn location(&self) -> Option<&Frame> {
         self.frames.iter().find(|f| f.id == self.frame)
     }
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-enum Event {
+pub(crate) enum Event {
     Pending,
     Running,
     Snapshot(Snapshot),
@@ -453,7 +404,7 @@ impl Workspace {
                 events,
                 commands,
             };
-            let Reply::DebugComplete =
+            let Reply::SessionComplete =
                 storage::paired_request(&remote, ssh::PairedRequest::Debug(request))?
             else {
                 anyhow::bail!("Profil Ce Mac non vérifié")

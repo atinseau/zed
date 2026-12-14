@@ -21,6 +21,10 @@ mod predictions;
 pub(crate) mod recents;
 #[path = "remote_session.rs"]
 pub(crate) mod remote_session;
+#[path = "repl.rs"]
+pub(crate) mod repl;
+#[path = "session_wire.rs"]
+pub(crate) mod session_wire;
 #[path = "tab_session.rs"]
 pub(crate) mod tab_session;
 use zed_actions::debugger;
@@ -208,6 +212,7 @@ impl Document {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Environments,
+    Repl,
     Debug,
     Tasks,
     Search,
@@ -396,6 +401,7 @@ struct Workspace {
     previous_drafts: Vec<std::path::PathBuf>,
     environments: toolchains::Selector,
     environment_focus: gpui::FocusHandle,
+    repl: repl::State,
     debug: debug::State,
     debug_focus: gpui::FocusHandle,
     jobs: tasks::Jobs,
@@ -486,6 +492,7 @@ impl Workspace {
             position_task: None,
             environments: toolchains::Selector::default(),
             environment_focus: cx.focus_handle(),
+            repl: repl::State::default(),
             debug: debug::State::default(),
             debug_focus: cx.focus_handle(),
             jobs: tasks::Jobs::default(),
@@ -1603,7 +1610,7 @@ impl Workspace {
                         }
                     }
                     Ok(
-                        Reply::Toolchains(_) | Reply::DebugComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
+                        Reply::Toolchains(_) | Reply::SessionComplete | Reply::TaskComplete | Reply::Tabs(_) | Reply::Git(_) | Reply::Navigation(_) | Reply::Matches(_),
                     ) => this.message("Réponse inattendue", true, cx),
                     Ok(Reply::Saved) => {
                         if let Some(item) = identity {
@@ -2495,6 +2502,15 @@ impl Workspace {
         self.tree_selection = None;
         self.tree_menu = false;
         self.environments = toolchains::Selector::default();
+        for cell in self
+            .repl
+            .pending
+            .iter_mut()
+            .chain(self.repl.history.iter_mut())
+        {
+            cell.remove(cx)
+        }
+        self.repl = repl::State::default();
         self.debug = debug::State::default();
         self.jobs = tasks::Jobs::default();
         self.project = Some(session.project);
@@ -2872,6 +2888,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),
         KeyBinding::new("ctrl-alt-p", zed_actions::toolchain::Select, Some("Editor || DuoToolchain")),
         KeyBinding::new("cmd-shift-a", zed_actions::toolchain::AddToolchain, Some("DuoToolchain")),
+        KeyBinding::new("ctrl-shift-enter", zed_actions::repl::Run, Some("Editor || DuoRepl")),
+        KeyBinding::new("ctrl-alt-enter", zed_actions::repl::RunInPlace, Some("Editor || DuoRepl")),
         KeyBinding::new("f4", debugger::Start, Some("Editor || DuoDebug")),
         KeyBinding::new("f5", debugger::Continue, Some("Editor || DuoDebug")),
         KeyBinding::new("shift-f5", debugger::Stop, Some("Editor || DuoDebug")),

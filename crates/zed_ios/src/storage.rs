@@ -760,13 +760,23 @@ pub enum Reply {
     Git(source_control::Report),
     Navigation(crate::ios::semantic::Report),
     TaskComplete,
-    DebugComplete,
+    SessionComplete,
     Toolchains(Vec<crate::ios::toolchains::Selection>),
 }
 
 pub fn tasks_enabled(server: &Remote) -> bool {
     paired().is_some_and(|pair| {
         pair.tasks
+            && server
+                .paired_project
+                .as_ref()
+                .is_some_and(|p| p.id == pair.project_id)
+    })
+}
+
+pub fn repl_enabled(server: &Remote) -> bool {
+    paired().is_some_and(|pair| {
+        pair.repl
             && server
                 .paired_project
                 .as_ref()
@@ -978,6 +988,8 @@ pub struct Pairing {
     pub tasks: bool,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default)]
+    pub repl: bool,
     pub server: Remote,
     pub pin: String,
     pub expires: u64,

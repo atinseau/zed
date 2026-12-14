@@ -817,6 +817,31 @@ actions!(
     [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
 );
 
+pub mod repl {
+    use gpui::actions;
+    actions!(
+        repl,
+        [
+            /// Runs the current cell and advances to the next one.
+            Run,
+            /// Runs the current cell without advancing.
+            RunInPlace,
+            /// Clears all outputs in the REPL.
+            ClearOutputs,
+            /// Clears the output of the cell at the current cursor position.
+            ClearCurrentOutput,
+            /// Opens the REPL sessions panel.
+            Sessions,
+            /// Interrupts the currently running kernel.
+            Interrupt,
+            /// Shuts down the current kernel.
+            Shutdown,
+            /// Restarts the current kernel.
+            Restart
+        ]
+    );
+}
+
 pub mod toolchain {
     use gpui::actions;
     actions!(

@@ -9,6 +9,8 @@ pub(super) mod panes;
 pub(super) mod picture;
 #[path = "preview.rs"]
 pub(super) mod preview;
+#[path = "repl_view.rs"]
+mod repl_view;
 #[path = "snippets_view.rs"]
 mod snippets_view;
 #[path = "task_view.rs"]
@@ -373,6 +375,7 @@ impl Workspace {
             ) || matches!(
                 self.panel,
                 Panel::Environments
+                    | Panel::Repl
                     | Panel::Debug
                     | Panel::Tasks
                     | Panel::Git
@@ -462,6 +465,7 @@ impl Workspace {
                             | "snippets"
                             | "check"
                             | "tasks"
+                            | "repl"
                             | "debug"
                             | "toolchain"
                             | "go-line"
@@ -666,6 +670,7 @@ impl Workspace {
         }
         match self.panel {
             Panel::Environments => return self.environment_panel(panel, header, cx),
+            Panel::Repl => return self.repl_panel(panel, header, cx),
             Panel::Debug => return self.debug_panel(panel, header, cx),
             Panel::Tasks => return self.task_panel(panel, header, cx),
             Panel::Search => return self.project_find_panel(panel, header, cx),
@@ -1437,6 +1442,7 @@ impl Workspace {
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
                         Panel::Environments
+                        | Panel::Repl
                         | Panel::Debug
                         | Panel::Tasks
                         | Panel::Actions
@@ -1885,6 +1891,7 @@ impl Workspace {
             commands.push(("conflicts", "git_branch", "Conflits de fusion…"));
         }
         if self.python_file() {
+            commands.push(("repl", "terminal", "Jupyter…"));
             commands.push(("toolchain", "terminal", "Environnement Python…"));
         }
         commands.push(("debug", "debug", "Déboguer…"));
@@ -2233,6 +2240,7 @@ impl Workspace {
             "outline" => self.open_symbols(false, window, cx),
             "project-symbols" => self.open_symbols(true, window, cx),
             "toolchain" => self.open_toolchains(None, window, cx),
+            "repl" => self.open_repl(window, cx),
             "debug" => self.open_debug(window, cx),
             "tasks" => self.open_jobs(&zed_actions::Spawn::modal(), window, cx),
             "rerun" => self.rerun_job(&zed_actions::Rerun::default(), window, cx),
@@ -3522,8 +3530,10 @@ impl Render for Workspace {
                 .get(self.active)
                 .is_some_and(|tab| tab.thread.pending.is_some());
         let compact_git = show_panel && !wide && self.form.is_none() && self.panel == Panel::Git;
-        let compact_debug =
-            show_panel && !wide && self.form.is_none() && self.panel == Panel::Debug;
+        let compact_debug = show_panel
+            && !wide
+            && self.form.is_none()
+            && matches!(self.panel, Panel::Debug | Panel::Repl);
         let environment = show_panel && self.form.is_none() && self.panel == Panel::Environments;
         if environment && !wide {
             if !self.environment_focus.is_focused(window) {
@@ -3567,7 +3577,12 @@ impl Render for Workspace {
                         }))
                 })
                 .when(compact_debug, |p| {
-                    p.track_focus(&self.debug_focus).key_context("DuoDebug")
+                    p.track_focus(&self.debug_focus)
+                        .key_context(if self.panel == Panel::Repl {
+                            "DuoRepl"
+                        } else {
+                            "DuoDebug"
+                        })
                 })
                 .when(compact_git, |p| {
                     p.track_focus(&self.git_focus).key_context("DuoGit")
@@ -4417,6 +4432,7 @@ impl Render for Workspace {
                     }
                 },
             ))
+            .map(|root| repl_view::bind(root, cx))
             .map(|root| debug_view::bind(root, cx))
             .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {
                 if w.form.is_none() {
@@ -4637,6 +4653,7 @@ impl PanelAction {
             Self::File("thread-copy") => "agent::CopyThreadToClipboard".into(),
             Self::File("thread-delete") => "agent::RemoveSelectedThread".into(),
             Self::File("toolchain") => "toolchain::Select".into(),
+            Self::File("repl") => "repl::Sessions".into(),
             Self::File("debug") => "debugger::Start".into(),
             Self::File("tasks") => "task::Spawn".into(),
             Self::File("rerun") => "task::Rerun".into(),

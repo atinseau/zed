@@ -187,6 +187,7 @@ async fn create(
 pub enum PairedRequest {
     Toolchains(serde_json::Value),
     Debug(crate::ios::debug::Request),
+    Repl(crate::ios::repl::Request),
     Tasks(crate::ios::tasks::Request),
     Trash(storage::TrashRequest),
     Git(crate::source_control::Request),
@@ -252,6 +253,7 @@ async fn request(
             Some(PairedRequest::Trash(_)) => "zed-trash",
             Some(PairedRequest::Git(_)) => "zed-git",
             Some(PairedRequest::Toolchains(_)) => "zed-toolchains",
+            Some(PairedRequest::Repl(_)) => "zed-repl",
             Some(PairedRequest::Debug(_)) => "zed-debug",
             Some(PairedRequest::Tasks(_)) => "zed-tasks",
             Some(PairedRequest::Navigation(_)) => "zed-navigation",
@@ -264,11 +266,15 @@ async fn request(
     .context("Délai SSH dépassé")??;
     let result = if let Some(PairedRequest::Debug(request)) = service {
         request.exchange(stream).await
+    } else if let Some(PairedRequest::Repl(request)) = service {
+        request.exchange(stream).await
     } else if let Some(PairedRequest::Tasks(request)) = service {
         request.exchange(stream).await
     } else if let Some(request) = service {
         let (data, limit, service_name) = match &request {
-            PairedRequest::Tasks(_) | PairedRequest::Debug(_) => unreachable!(),
+            PairedRequest::Tasks(_) | PairedRequest::Debug(_) | PairedRequest::Repl(_) => {
+                unreachable!()
+            }
             PairedRequest::Trash(q) => (serde_json::to_vec(q)?, 16384, "Corbeille"),
             PairedRequest::Git(q) => (serde_json::to_vec(q)?, 16384, "Git"),
             PairedRequest::Toolchains(q) => (serde_json::to_vec(q)?, 8192, "Environnements"),
@@ -290,7 +296,9 @@ async fn request(
             let mut data = vec![0; size];
             stream.read_exact(&mut data).await?;
             let result = match request {
-                PairedRequest::Tasks(_) | PairedRequest::Debug(_) => unreachable!(),
+                PairedRequest::Tasks(_) | PairedRequest::Debug(_) | PairedRequest::Repl(_) => {
+                    unreachable!()
+                }
                 PairedRequest::Trash(_) => {
                     serde_json::from_slice::<Result<_, String>>(&data)?.map(Reply::Trash)
                 }

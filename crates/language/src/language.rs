@@ -7,6 +7,8 @@
 //!
 //! Notably we do *not* assign a single language to a single file; in real world a single file can consist of multiple programming languages - HTML is a good example of that - and `language` crate tends to reflect that status quo in its API.
 mod available_languages;
+mod code_cells;
+pub use code_cells::code_cells;
 mod buffer;
 mod diagnostic;
 mod diagnostic_set;

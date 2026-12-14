@@ -38,25 +38,13 @@ fn refresh_python_kernelspecs_for_buffer(
     });
 }
 
+pub use zed_actions::repl::{
+    ClearCurrentOutput, ClearOutputs, Interrupt, Restart, Run, RunInPlace, Sessions, Shutdown,
+};
+
 actions!(
     repl,
     [
-        /// Runs the current cell and advances to the next one.
-        Run,
-        /// Runs the current cell without advancing.
-        RunInPlace,
-        /// Clears all outputs in the REPL.
-        ClearOutputs,
-        /// Clears the output of the cell at the current cursor position.
-        ClearCurrentOutput,
-        /// Opens the REPL sessions panel.
-        Sessions,
-        /// Interrupts the currently running kernel.
-        Interrupt,
-        /// Shuts down the current kernel.
-        Shutdown,
-        /// Restarts the current kernel.
-        Restart,
         /// Refreshes the list of available kernelspecs.
         RefreshKernelspecs
     ]

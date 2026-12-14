@@ -535,6 +535,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Report> {
         );
         let head = current.head.context("Aucun commit dans ce dépôt")?;
         current.log = Some(history::browse(&repo, head, query)?);
+        ensure!(serde_json::to_vec(&current)?.len() < LIMIT as usize - 256, "Historique trop volumineux");
         return Ok(current);
     }
     ensure!(
@@ -1018,6 +1019,45 @@ mod tests {
         );
         assert_eq!(index, fs::read(p.0.join(".git/index"))?);
         assert_eq!(fs::read_to_string(target)?, "brouillon\n");
+        Ok(())
+    }
+
+    #[test]
+    fn graph_locates_named_commits_and_peels_tags_without_resolving_input() -> Result<()> {
+        use history::Query;
+        let p = Project::new()?;
+        p.run(Init, &Report::default())?;
+        let repo = Repository::open(&p.0)?;
+        let sig = signature(&repo)?;
+        let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+        let root = repo.commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])?;
+        let mut head = root;
+        for i in 0..history::PAGE+1 {
+            head = repo.commit(Some("HEAD"), &sig, &sig, &format!("c{i}"), &tree, &[&repo.find_commit(head)?])?;
+        }
+        let first = repo.find_commit(root)?;
+        repo.tag("release/1",first.as_object(),&sig,"stable",false)?;
+        repo.tag_lightweight("alpha",first.as_object(),false)?;
+        let other = repo.commit(None,&sig,&sig,"remote",&tree,&[])?;
+        repo.reference("refs/remotes/origin/other",other,false,"branch")?;
+        let hidden = repo.commit(None,&sig,&sig,"dangling",&tree,&[])?;
+        let status=p.run(Status,&Report::default())?;
+        let find = |anchor: String| p.run(History(Query {anchor:Some(anchor),..Default::default()}), &status)?.log.context("page");
+        let page = find(root.to_string().to_uppercase())?;
+        assert!(page.query.all_refs && page.query.anchor.is_none() && page.query.page == 1);
+        let cursor = page.query.cursor.context("cursor")?;
+        let entry = page.entries.get(cursor).context("target")?;
+        assert_eq!(entry.id,root.to_string());
+        assert_eq!(entry.tags, ["alpha","release/1"]);
+        let remote=find(other.to_string())?;
+        assert_eq!(remote.entries.get(remote.query.cursor.context("cursor")?).context("remote")?.id,other.to_string());
+        for bad in ["HEAD~1".into(), "00000000".into(), hidden.to_string(), tree.id().to_string()] {
+            assert!(find(bad).is_err());
+        }
+        assert!(p.run(History(Query {cursor:Some(history::PAGE),..Default::default()}),&status).is_err());
+        let partial = p.run(History(Query {page:1,cursor:Some(23),..Default::default()}),&status)?.log.context("last")?;
+        assert_eq!(partial.query.cursor,Some(1));
+        assert_eq!(repo.head()?.target(),Some(head));
         Ok(())
     }
 

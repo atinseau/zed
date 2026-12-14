@@ -8,6 +8,8 @@ use crate::git_listing::{Group, Row, Section, basename};
 pub(super) mod branch_view;
 #[path = "comparison_view.rs"]
 pub(in crate::ios) mod comparison_view;
+#[path = "git_graph.rs"]
+pub(in crate::ios) mod git_graph;
 #[path = "git_log_view.rs"]
 pub(super) mod git_log_view;
 #[path = "sync_view.rs"]

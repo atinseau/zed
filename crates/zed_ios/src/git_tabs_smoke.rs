@@ -63,7 +63,7 @@ pub(super) async fn touch(
     settle(view, cx).await
 }
 
-async fn action(view: &View, command: impl gpui::Action, cx: &mut Cx) -> Result<()> {
+pub(super) async fn action(view: &View, command: impl gpui::Action, cx: &mut Cx) -> Result<()> {
     view.update_in(cx, |w, win, cx| -> Result<()> {
         let focus = win.focused(cx).context("No Git focus")?;
         ensure!(

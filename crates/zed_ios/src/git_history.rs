@@ -1,7 +1,7 @@
 use super::*;
 use git2::{Commit, Delta, ObjectType, Oid, Tree};
 
-const PAGE: usize = 24;
+pub const PAGE: usize = 24;
 const FILES: usize = 48;
 const SCAN: usize = 4096;
 
@@ -10,6 +10,12 @@ const SCAN: usize = 4096;
 pub struct Query {
     pub path: Option<String>,
     pub filter: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_refs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<usize>,
     pub page: usize,
     pub selected: Option<String>,
     pub parent: usize,
@@ -34,6 +40,8 @@ pub struct Entry {
     pub timestamp: i64,
     pub parents: Vec<String>,
     pub graph: Option<GraphRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 // In topological order every pending edge ends at a later row. Carry it
@@ -147,6 +155,7 @@ fn describe(commit: &Commit, graph: Option<GraphRow>) -> Result<Entry> {
     let author = commit.author();
     Ok(Entry {
         graph,
+        tags: Vec::new(),
         id: commit.id().to_string(),
         subject: clip(commit.summary_bytes().unwrap_or_default(), 160),
         author: clip(author.name_bytes(), 100),
@@ -220,7 +229,57 @@ fn detail(repo: &Repository, commit: &Commit, query: &Query) -> Result<Detail> {
     })
 }
 
-pub(super) fn browse(repo: &Repository, head: Oid, query: Query) -> Result<Page> {
+// Follow named project refs only. An OpenAtCommit target is compared with
+// revwalk output, never passed to revparse or used to seed the walk.
+fn graph_refs(
+    repo: &Repository,
+    walk: &mut git2::Revwalk<'_>,
+    all: bool,
+) -> Result<std::collections::HashMap<Oid, Vec<String>>> {
+    let mut tags = std::collections::HashMap::<Oid, Vec<String>>::new();
+    for reference in repo.references()? {
+        let reference = reference?;
+        let Ok(name) = reference.name() else {
+            continue;
+        };
+        let tag = name.strip_prefix("refs/tags/");
+        if tag.is_none()
+            && !(all && (name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")))
+        {
+            continue;
+        }
+        let Ok(commit) = reference.peel_to_commit() else {
+            continue;
+        };
+        if all {
+            walk.push(commit.id())?;
+        }
+        if let Some(tag) = tag {
+            tags.entry(commit.id()).or_default().push(tag.to_owned());
+        }
+    }
+    Ok(tags)
+}
+
+pub(super) fn browse(repo: &Repository, head: Oid, mut query: Query) -> Result<Page> {
+    let anchor = query.anchor.take();
+    if let Some(id) = &anchor {
+        ensure!(
+            query.path.is_none()
+                && query.filter.is_empty()
+                && query.page == 0
+                && query.selected.is_none()
+                && query.cursor.is_none()
+                && id.len() == 40
+                && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Cible du graphe invalide"
+        );
+        query.all_refs = true;
+    }
+    ensure!(
+        query.cursor.is_none_or(|i| i < PAGE),
+        "Position de commit invalide"
+    );
     if let Some(path) = query.path.as_deref() {
         ensure!(valid_path(path), "Chemin d’historique invalide");
     }
@@ -238,6 +297,8 @@ pub(super) fn browse(repo: &Repository, head: Oid, query: Query) -> Result<Page>
     let mut walk = repo.revwalk()?;
     walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
     walk.push(head)?;
+    let mut tags = graph_refs(repo, &mut walk, query.all_refs)?;
+    let mut located = anchor.is_none();
     let mut entries = Vec::new();
     let mut more = false;
     let mut limited = false;
@@ -285,10 +346,26 @@ pub(super) fn browse(repo: &Repository, head: Oid, query: Query) -> Result<Page>
             continue;
         }
         if entries.len() == PAGE {
-            more = true;
-            break;
+            if located {
+                more = true;
+                break;
+            }
+            entries.clear();
+            query.page += 1;
         }
-        let item = describe(&commit, graph)?;
+        let mut item = describe(&commit, graph)?;
+        if let Some(names) = tags.remove(&commit.id()) {
+            item.tags = names;
+            item.tags.sort();
+        }
+        if anchor
+            .as_ref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&item.id))
+            || query.selected.as_ref() == Some(&item.id)
+        {
+            located = true;
+            query.cursor = Some(entries.len());
+        }
         // Never resolve an arbitrary client-supplied object id. Only commits
         // reached from this project's checked HEAD and page can be inspected.
         if query.selected.as_ref() == Some(&item.id) {
@@ -296,7 +373,14 @@ pub(super) fn browse(repo: &Repository, head: Oid, query: Query) -> Result<Page>
         }
         entries.push(item);
     }
+    ensure!(
+        located,
+        "Commit absent du graphe ou au-delà des 4 096 premiers commits"
+    );
     ensure!(query.page == 0 || !entries.is_empty(), "Page absente");
+    query.cursor = query
+        .cursor
+        .and_then(|i| Some(i.min(entries.len().checked_sub(1)?)));
     ensure!(
         query.selected.is_none() || selected.is_some(),
         "Commit absent de cette page"

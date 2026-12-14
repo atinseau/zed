@@ -73,6 +73,7 @@ fn pages(query: &Query, more: bool, cx: &Cx) -> gpui::Div {
             prev.part -= 1;
         } else {
             prev.page -= 1;
+            prev.cursor = None;
         }
         bar = bar.child(
             button(cx, "git-newer", "arrow_left", "", BLUE, move |w, _, cx| {
@@ -93,6 +94,7 @@ fn pages(query: &Query, more: bool, cx: &Cx) -> gpui::Div {
             next.part += 1;
         } else {
             next.page += 1;
+            next.cursor = None;
         }
         bar = bar.child(
             button(cx, "git-older", "arrow_right", "", BLUE, move |w, _, cx| {
@@ -155,12 +157,7 @@ impl Workspace {
     }
 
     pub(in crate::ios) fn copy_git_sha(&mut self, cx: &mut Cx) {
-        let Some(id) = self
-            .git_report
-            .as_ref()
-            .and_then(|r| r.log.as_ref())
-            .and_then(|log| log.query.selected.clone())
-        else {
+        let Some(id) = self.graph_entry().map(|e| e.id.clone()) else {
             cx.propagate();
             return;
         };
@@ -176,6 +173,10 @@ impl Workspace {
             return;
         };
         let Some(page) = &mut report.log else { return };
+        if self.graph.picking.take().is_some() {
+            cx.notify();
+            return;
+        }
         if let Some(detail) = &mut page.detail {
             if detail.patch.take().is_some() {
                 page.query.file = None;
@@ -184,9 +185,14 @@ impl Workspace {
                 page.query = Query {
                     path: page.query.path.clone(),
                     page: page.query.page,
+                    cursor: page.query.cursor,
+                    all_refs: page.query.all_refs,
                     filter: page.query.filter.clone(),
                     ..Default::default()
                 };
+                self.graph
+                    .list
+                    .scroll_to_item(page.query.cursor.unwrap_or(0));
             }
         } else {
             report.log = None;
@@ -202,6 +208,11 @@ impl Workspace {
         cx: &Cx,
     ) -> gpui::Div {
         let q = &page.query;
+        if self.graph.picking.is_some()
+            && let Some(entry) = self.graph_entry()
+        {
+            return panel.child(self.graph.picker(entry, cx));
+        }
         let title = if q.file.is_some() {
             "Diff du commit"
         } else if q.selected.is_some() {
@@ -283,8 +294,52 @@ impl Workspace {
                             .child(changes(diff)),
                     );
             }
+            let sha = item.id.clone();
+            let graph = div().child(
+                button(
+                    cx,
+                    "log-graph",
+                    "git_graph",
+                    "Graphe",
+                    BLUE,
+                    move |_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(git_graph::OpenAtCommit { sha: sha.clone() }),
+                            cx,
+                        );
+                    },
+                )
+                .h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let graph = workspace_smoke::git_graph_smoke::locate(graph, "graph");
+            let mut actions = row().px_1().child(graph);
+            if let Some(first) = item.tags.first() {
+                let name = if item.tags.len() > 1 {
+                    format!("{} tags", item.tags.len())
+                } else {
+                    first.clone()
+                };
+                let copy = div().min_w_0().flex_1().child(
+                    row()
+                        .id("log-tag")
+                        .h(px(44.))
+                        .gap_1()
+                        .px_2()
+                        .child(icon("copy", BLUE))
+                        .child(label(name).text_color(rgb(BLUE)))
+                        .on_click(|_, win, cx| {
+                            win.dispatch_action(Box::new(git_graph::CopyCommitTag), cx)
+                        }),
+                );
+                #[cfg(target_env = "sim")]
+                let copy = workspace_smoke::git_graph_smoke::locate(copy, "copy");
+                actions = actions.child(copy);
+            }
+            panel = panel.child(actions.flex_none());
             let mut list = div()
                 .id(("log-detail", q.part))
+                .track_scroll(&self.graph.detail)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -323,8 +378,72 @@ impl Workspace {
                     MUTED,
                 ));
             }
-            list = list.child(note(format!("Fichiers modifiés · {}", detail.total), BLUE));
-            for (i, file) in detail.files.iter().enumerate() {
+            let toggle = div().child(
+                button(
+                    cx,
+                    "log-files-layout",
+                    "list_tree",
+                    if self.graph.tree { "Liste" } else { "Arbre" },
+                    BLUE,
+                    |_, win, cx| {
+                        win.dispatch_action(Box::new(git_graph::ToggleChangedFilesView), cx)
+                    },
+                )
+                .h(px(44.)),
+            );
+            #[cfg(target_env = "sim")]
+            let toggle = workspace_smoke::git_graph_smoke::locate(toggle, "tree");
+            list = list.child(
+                row()
+                    .pl_3()
+                    .pr_1()
+                    .child(
+                        label(format!("Fichiers modifiés · {}", detail.total))
+                            .text_size(px(12.))
+                            .text_color(rgb(BLUE)),
+                    )
+                    .child(toggle),
+            );
+            for (position, row_kind) in self.graph.rows(detail).into_iter().enumerate() {
+                let i = match row_kind {
+                    Row::Heading(..) => continue,
+                    Row::Directory(key) => {
+                        let collapsed = self.graph.folders.collapsed.contains(&key);
+                        let directory = div().child(
+                            row()
+                                .id(("log-folder", position))
+                                .h(px(44.))
+                                .gap_1()
+                                .pl(indent(&key.path))
+                                .child(icon(
+                                    if collapsed {
+                                        "chevron_right"
+                                    } else {
+                                        "chevron_down"
+                                    },
+                                    MUTED,
+                                ))
+                                .child(icon(if collapsed { "folder" } else { "folder_open" }, BLUE))
+                                .child(label(basename(&key.path).to_owned()))
+                                .on_click(cx.listener(move |w, _, _, cx| {
+                                    w.graph.folders.toggle(key.clone());
+                                    cx.notify();
+                                })),
+                        );
+                        #[cfg(target_env = "sim")]
+                        let directory = if position == 0 {
+                            workspace_smoke::git_graph_smoke::locate(directory, "folder")
+                        } else {
+                            directory
+                        };
+                        list = list.child(directory);
+                        continue;
+                    }
+                    Row::File { index, .. } => index,
+                };
+                let Some(file) = detail.files.get(i) else {
+                    continue;
+                };
                 let next = Query {
                     file: Some(file.path.clone()),
                     ..q.clone()
@@ -334,6 +453,7 @@ impl Workspace {
                     .id(("log-delta", i))
                     .gap_2()
                     .px_3()
+                    .when(self.graph.tree, |r| r.pl(indent(&file.path) + px(20.)))
                     .min_h(px(48.))
                     .border_t_1()
                     .border_color(rgb(LINE))
@@ -353,7 +473,11 @@ impl Workspace {
                             .flex_1()
                             .whitespace_normal()
                             .text_size(px(12.))
-                            .child(file.path.clone()),
+                            .child(if self.graph.tree {
+                                basename(&file.path).to_owned()
+                            } else {
+                                file.path.clone()
+                            }),
                     )
                     .child(icon("chevron_right", MUTED))
                     .on_click(cx.listener(move |w, _, _, cx| {
@@ -385,7 +509,19 @@ impl Workspace {
             .pl_3()
             .pr_1()
             .min_h(px(44.))
-            .child(label(q.path.as_deref().unwrap_or(branch).to_owned()).text_color(rgb(BLUE)))
+            .child(
+                label(
+                    q.path
+                        .as_deref()
+                        .unwrap_or(if q.all_refs {
+                            "Toutes les refs"
+                        } else {
+                            branch
+                        })
+                        .to_owned(),
+                )
+                .text_color(rgb(BLUE)),
+            )
             .when(
                 filtered
                     || self
@@ -413,6 +549,7 @@ impl Workspace {
         if !q.filter.is_empty() {
             let query = Query {
                 path: q.path.clone(),
+                all_refs: q.all_refs,
                 ..Default::default()
             };
             panel = panel.child(
@@ -426,6 +563,7 @@ impl Workspace {
         }
         let mut list = div()
             .id(("log-page", q.page))
+            .track_scroll(&self.graph.list)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
@@ -452,10 +590,14 @@ impl Workspace {
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
                 .child(div().text_color(rgb(BLUE)).child(short(&e.id)))
-                .child(label(e.author.clone()))
+                .child(
+                    label(e.tags.first().cloned().unwrap_or_else(|| e.author.clone()))
+                        .when(!e.tags.is_empty(), |l| l.text_color(rgb(ORANGE))),
+                )
                 .child(date);
             let mut entry = row()
                 .id(("log-entry", i))
+                .when(i == q.cursor.unwrap_or(0), |r| r.bg(rgb(SELECT)))
                 .h(px(64.))
                 .pr_2()
                 .hover(|d| d.bg(rgb(SELECT)));

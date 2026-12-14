@@ -128,6 +128,7 @@ impl Workspace {
         self.git_options = false;
         self.git_tabs = Default::default();
         self.review.received(None);
+        self.graph = Default::default();
         self.git_selection = Default::default();
         self.git_scroll = Default::default();
     }

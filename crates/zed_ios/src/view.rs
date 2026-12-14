@@ -37,7 +37,7 @@ pub(super) mod git_panel;
 pub(super) mod git_documents;
 #[path = "tools_view.rs"]
 mod tools_view;
-pub(super) use tools_view::comparison_view;
+pub(super) use tools_view::{comparison_view, git_graph};
 use panes::Menu;
 const PANEL: u32 = 0x252930;
 const TITLE: u32 = 0x30353e;
@@ -3850,7 +3850,9 @@ impl Render for Workspace {
                             win.dismiss_virtual_keyboard();
                         }));
                     let p = git_tabs::listen(p, cx);
-                    if self.git_report.as_ref().is_some_and(|r| r.comparison.is_some()) {
+                    if let Some(page) = self.git_report.as_ref().and_then(|r| r.log.as_ref()) {
+                        git_graph::listen(p, page, self.graph.picking.is_some(), cx)
+                    } else if self.git_report.as_ref().is_some_and(|r| r.comparison.is_some()) {
                         comparison_view::listen(p, cx).key_context("DuoGit comparison")
                     } else if self.git_changes_visible() {
                         git_panel::listen(p, cx).key_context(if self.git_options { "DuoGit" } else { "DuoGit changes" })
@@ -3998,6 +4000,8 @@ impl Render for Workspace {
         if !closing && !filtering && !self.picking_context() && let Some(form) = &self.form {
             surface = surface.child(if form.composing() {
                 self.composer_view(form, compact, cx)
+            } else if matches!(form, Form::GitFilter) {
+                git_graph::search_keys(self.form_view(form, cx), cx)
             } else {
                 self.form_view(form, cx)
             });
@@ -4937,6 +4941,12 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .when(self.git_supported() && self.form.is_none(), |root| {
+                root.capture_action(cx.listener(|w, action: &git_graph::OpenAtCommit, window, cx| {
+                    cx.stop_propagation();
+                    w.graph_at(action.sha.clone(), window, cx);
+                }))
+            })
             .map(|root| repl_view::bind(root, cx))
             .map(|root| debug_view::bind(root, cx))
             .capture_action(cx.listener(|w, action: &zed_actions::Spawn, window, cx| {

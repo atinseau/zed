@@ -440,6 +440,7 @@ struct Workspace {
     git_options: bool,
     git_tabs: view::git_tabs::Tabs,
     review: view::comparison_view::Review,
+    graph: view::git_graph::Graph,
     git_selection: crate::git_listing::Selection,
     git_scroll: gpui::ScrollHandle,
     language_items: Vec<language_tools::Item>,
@@ -538,6 +539,7 @@ impl Workspace {
             git_options: false,
             git_tabs: Default::default(),
             review: Default::default(),
+            graph: Default::default(),
             git_selection: Default::default(),
             git_scroll: Default::default(),
             profiles: Profiles::default(),
@@ -919,6 +921,7 @@ impl Workspace {
         ) {
             self.input = cx.new(|cx| Editor::single_line(window, cx));
         }
+        let focus_graph = matches!(self.form, Some(Form::GitFilter)) && self.panel == Panel::Git;
         let focus_tree = self.panel == Panel::Files
             && matches!(
                 self.form,
@@ -943,7 +946,9 @@ impl Workspace {
         self.input_events = None;
         if let Some(owner)=follow { self.advance_queue(owner,cx); }
         self.notice.clear();
-        if focus_tree {
+        if focus_graph {
+            window.focus(&self.git_focus, cx);
+        } else if focus_tree {
             window.focus(&self.tree_focus, cx);
         } else {
             self.focus(window, cx);
@@ -1024,19 +1029,16 @@ impl Workspace {
                     text.len() <= 256 && !text.chars().any(char::is_control),
                     "Filtre de 256 octets maximum"
                 );
-                let path = self
-                    .git_report
-                    .as_ref()
-                    .and_then(|r| r.log.as_ref())
-                    .context("Historique fermé")?
-                    .query
-                    .path
-                    .clone();
+                let previous = &self.git_report.as_ref().and_then(|r| r.log.as_ref())
+                    .context("Historique fermé")?.query;
+                let path = previous.path.clone();
+                let all_refs = previous.all_refs;
                 self.dismiss(window, cx);
                 window.dismiss_virtual_keyboard();
                 self.run_git(
                     GitCommand::History(source_control::history::Query {
                         path,
+                        all_refs,
                         filter: text,
                         ..Default::default()
                     }),
@@ -2436,7 +2438,7 @@ impl Workspace {
         self.git_error.clear();
         let preserve = matches!(
             command,
-            GitCommand::Transfer(_) | GitCommand::AddRemote { .. }
+            GitCommand::Transfer(_) | GitCommand::AddRemote { .. } | GitCommand::History(_)
         );
         let resolved = match &command {
             GitCommand::Resolve { path, .. } => Some(path.clone()),
@@ -2497,6 +2499,7 @@ impl Workspace {
                         }
                         this.git_tabs.received(this.git_report.as_ref(), &report);
                         this.review.received(report.comparison.as_ref());
+                        this.graph.received(report.log.as_ref());
                         this.git_report = Some(report);
                         if let Some(notice) = notice {
                             this.message(notice, false, cx);
@@ -3091,6 +3094,13 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("ctrl-g d", view::comparison_view::Diff, Some("Editor")),
         KeyBinding::new("cmd-ctrl-y", git::StageAll, Some("Editor")),
         KeyBinding::new("cmd-ctrl-shift-y", git::UnstageAll, Some("Editor")),
+        KeyBinding::new("tab", view::git_graph::FocusNextTabStop, Some("DuoGit && graph")),
+        KeyBinding::new("shift-tab", view::git_graph::FocusPreviousTabStop, Some("DuoGit && graph")),
+        KeyBinding::new("tab", view::git_graph::FocusNextTabStop, Some("GitGraphSearchBar > Editor")),
+        KeyBinding::new("shift-tab", view::git_graph::FocusPreviousTabStop, Some("GitGraphSearchBar > Editor")),
+        KeyBinding::new("ctrl-d", view::git_graph::ScrollDown, Some("DuoGit && graph")),
+        KeyBinding::new("ctrl-u", view::git_graph::ScrollUp, Some("DuoGit && graph")),
+        KeyBinding::new("enter", view::git_graph::OpenCommitView, Some("DuoGit && graph")),
         KeyBinding::new("cmd-1", view::git_tabs::ActivateChangesTab, Some("DuoGit")),
         KeyBinding::new("cmd-2", view::git_tabs::ActivateHistoryTab, Some("DuoGit")),
         KeyBinding::new("cmd-enter", git::Commit, Some("DuoGit")),

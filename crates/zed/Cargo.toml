@@ -231,6 +231,10 @@ ztracing.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true, features = ["user"] }
 
+# Zed chooses the style of the iOS status bar, which GPUI exposes only in this crate.
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform_ios.workspace = true
+
 # Crash reports on iOS come from MetricKit, and `minidump-writer` and
 # `crash-handler` have no iOS backend.
 [target.'cfg(not(target_os = "ios"))'.dependencies]

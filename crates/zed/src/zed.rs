@@ -2104,6 +2104,22 @@ fn init_app_appearance(cx: &mut App) {
     };
     apply(cx);
     cx.observe_global::<SettingsStore>(apply).detach();
+
+    // The iOS status bar is drawn over the title bar background, so its content follows the
+    // appearance of the theme. The theme also changes with the system appearance, without any
+    // change to the settings.
+    #[cfg(target_os = "ios")]
+    {
+        let apply_status_bar_style = |cx: &mut App| {
+            gpui_platform_ios::ios::set_status_bar_style(match cx.theme().appearance() {
+                theme::Appearance::Light => gpui_platform_ios::StatusBarContentStyle::Dark,
+                theme::Appearance::Dark => gpui_platform_ios::StatusBarContentStyle::Light,
+            });
+        };
+        apply_status_bar_style(cx);
+        cx.observe_global::<theme::GlobalTheme>(apply_status_bar_style)
+            .detach();
+    }
 }
 
 #[derive(Copy, Clone, Debug, settings::RegisterSetting)]

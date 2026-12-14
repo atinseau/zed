@@ -168,6 +168,8 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/project/src/manifest_tree/server_tree.rs` | A local project has no language server, as when `enable_language_server` is off, so the status bar reports no failure. Remote projects keep the language servers of the host. | An app cannot spawn processes. Language servers run on the remote host. |
 | `crates/project/src/lsp_store.rs` | Any other attempt to start a language server for a local worktree fails with "Language servers run on the remote host on iOS". | Same constraint. |
 | `crates/language`, `crates/languages` | `LspInstaller` download methods fail with the same error by default, and the rust-analyzer, ty, Ruff and Pyrefly adapters leave out their download code. | No language server binary can run on iOS, so none is downloaded. |
+| `crates/language`, `crates/extension_host`, `Cargo.toml` | Wasmtime compiles WebAssembly grammars and extensions to Pulley bytecode and interprets it, and reserves less address space for their memories. See [Extensions](#extensions). | iOS does not let apps create executable memory, so Cranelift cannot run its machine code. iOS also limits the address space of an app. |
+| `crates/extensions_ui` | The "Install Dev Extension" button is absent, and the `zed: install dev extension` and `zed: rebuild dev extension` actions are not registered. | Cargo, rustup and the Clang of the WASI SDK compile dev extensions, and an app cannot spawn processes. |
 | `crates/sandbox` | `Sandbox::can_create` and `Sandbox::wrap` return `SandboxError::UnsupportedPlatform`. | An app cannot spawn processes, so there is no command to sandbox. |
 | `crates/fs` | The `trash` crate is not a dependency. Moving a file to the trash fails with an explicit error, and "Delete" still removes it. File paths and exclusive renames use the same Darwin calls as macOS. | An iOS app has no system trash, and `trash` has no iOS backend. |
 | `crates/settings/src/vscode_import.rs` | Terminal settings are not imported from VS Code. | VS Code has no iOS terminal settings, and an iOS app has no local shell. |
@@ -200,6 +202,44 @@ With the default settings, this table shows where the project panel (240 points 
 | Unfolded, landscape | Fits | Fits |
 
 A dock closed for space stays open for the user. `Workspace::capture_dock_state` reports it open, so the saved session and a worktree switch keep it open, and the next launch in a posture where it fits shows it. Closing such a dock with a command, for example `workspace: close all docks`, saves it closed, and it no longer opens by itself.
+
+## Extensions
+
+Zed installs extensions from the extension store as on the desktop, with the `auto_install_extensions` setting, the Extensions page and `zed://extension/<id>` links. It installs, upgrades, downgrades and uninstalls themes, icon themes, languages, grammars and snippets in `~/Library/Application Support/Zed/extensions` inside the app container.
+
+### WebAssembly
+
+Grammars and extensions are WebAssembly modules that Wasmtime runs. Zed creates two kinds of Wasmtime engines:
+
+- `language` creates the engine of Tree-sitter. Each parser of Zed gets a `WasmStore` of this engine, which Tree-sitter passes to Wasmtime through `wasmtime-c-api`, and every WebAssembly grammar is loaded into it.
+- `extension_host` creates the engine of extensions, with the component model, epoch interruption and the incremental compilation cache.
+
+Both start from `language::wasmtime_config`, which takes a `language::WasmCodegen`. `WasmCodegen::current_platform` returns `Native` on the desktop, where Cranelift compiles WebAssembly to machine code, and `Pulley` on iOS, where Cranelift compiles it to the bytecode of Pulley, the interpreter of Wasmtime. Pulley runs without executable memory. `language` and `extension_host` enable the `pulley` feature of Wasmtime on iOS only.
+
+The Pulley configuration also reserves 10 MiB of address space for each linear memory, plus 1 MiB to grow into when a memory moves, which are the defaults of Wasmtime on 32-bit hosts. The default reservation of 64-bit hosts is 4 GiB, which only spares bounds checks with native code and copies when a memory grows. Zed creates a memory for each parser and each extension, and iOS limits the address space of an app.
+
+The `dev` profile compiles `pulley-interpreter` with `opt-level = 3`, like Wasmtime and Cranelift. Without it, Tree-sitter parses 30 to 50 times more slowly with Pulley than with native code in debug builds.
+
+Measured on an Apple M3 Max with the `dev` profile, Pulley costs this much compared to native code:
+
+| Work | Native | Pulley |
+| --- | --- | --- |
+| Compiling the `extension.wasm` of the HTML extension (302 KiB) | 129 ms | 109 ms |
+| Compiling the test extension (706 KiB) | 354 ms | 275 ms |
+| Loading the Gleam grammar | 95 ms | 116 ms |
+| Parsing 263 KiB of Gleam | 114 ms | 242 ms |
+| Loading the HTML grammar | 12 ms | 14 ms |
+| Parsing 378 KiB of HTML | 247 ms | 1403 ms |
+
+Compiling to Pulley is a little faster than compiling to ARM64. Parsing is 2 to 6 times slower, and grammars whose external scanner does most of the work, like HTML, pay the most. Zed parses in the background and reparses only the edited ranges.
+
+The tests run both configurations on the Mac, where the dev-dependencies enable the `pulley` feature. `test_wasmtime_config_creates_parser_stores` in `language` creates a parser store with each. `test_extension_store_with_test_extension` in `extension_host` installs `extensions/test-extension` with the extensions of each configuration, then parses Gleam with its grammar loaded in an engine of that configuration and compares the tree with the one of the language registry. The `extension_compilation_benchmark` benchmark loads the test extension with both.
+
+### Language servers and processes
+
+On iOS, local projects have no language servers, so Zed never asks an extension for the command of its language server there. In a remote project, the `remote_server` of the host installs the same extensions with `HeadlessExtensionStore` and starts their language servers on the host.
+
+The extension API calls that need a process or a desktop platform fail with an error that the extension receives, as when they fail on the desktop. On a device, `process:exec` capabilities cannot spawn their command. The Node.js functions fail because Zed has no Node.js for iOS, and `zed::current_platform` fails with "unsupported os". Extensions call them while preparing a language server, a debug adapter or a context server.
 
 ## Gaps in GPUI
 

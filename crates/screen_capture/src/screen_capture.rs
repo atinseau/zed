@@ -48,13 +48,14 @@ pub type PlatformScreenCaptureFrame =
     objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub type PlatformScreenCaptureFrame = scap::frame::Frame;
+/// Uninhabited: platforms without screen capture never produce a frame.
 #[cfg(not(any(
     target_os = "macos",
     target_os = "linux",
     target_os = "freebsd",
     target_os = "windows"
 )))]
-pub type PlatformScreenCaptureFrame = ();
+pub type PlatformScreenCaptureFrame = std::convert::Infallible;
 
 /// A frame of video captured from a screen.
 pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);

@@ -2097,6 +2097,17 @@ impl Workspace {
         state: &symbols::Picker,
         cx: &Cx,
     ) -> gpui::Div {
+        let diagnostics_view = state.lookup.as_ref().is_some_and(|l| l.method.diagnostic());
+        let project = state.lookup.as_ref().is_some_and(|l| l.method == Method::ProjectDiagnostics);
+        let panel = panel.when(diagnostics_view, |d| d.track_focus(&self.diagnostic_focus)
+            .on_action(cx.listener(|w, _: &diagnostics::ToggleWarnings, _, cx| {
+                w.include_warnings = !w.include_warnings;
+                w.filter_symbols(cx);
+            })))
+            .when(project, |d| d.key_context("ProjectDiagnostics")
+                .on_action(cx.listener(|w, _: &diagnostics::ToggleDiagnosticsRefresh, win, cx| {
+                    w.toggle_diagnostic_refresh(win, cx);
+                })));
         let header = header
             .pl_1()
             .h(px(46.))
@@ -2108,9 +2119,9 @@ impl Workspace {
                     "keyboard",
                     "",
                     MUTED,
-                    |w, window, cx| {
+                    move |w, window, cx| {
                         if w.input.focus_handle(cx).is_focused(window) {
-                            window.blur(cx);
+                            if diagnostics_view { window.focus(&w.diagnostic_focus, cx); } else { window.blur(cx); }
                             window.dismiss_virtual_keyboard();
                         } else {
                             window.focus(&w.input.focus_handle(cx), cx);
@@ -2140,6 +2151,34 @@ impl Workspace {
         } else {
             panel.child(header)
         };
+        if diagnostics_view {
+            let toggle = button(cx, "diagnostic-warnings",
+                if self.include_warnings { "check" } else { "" },
+                "Avertissements", if self.include_warnings { ORANGE } else { MUTED },
+                |w, win, cx| {
+                    win.focus(&w.diagnostic_focus,cx);
+                    win.dismiss_virtual_keyboard();
+                    win.dispatch_action(Box::new(diagnostics::ToggleWarnings),cx);
+                }).h(px(44.));
+            let toggle = div().child(toggle);
+            #[cfg(target_env = "sim")]
+            let toggle = workspace_smoke::project_diagnostics_smoke::locate(toggle, true);
+            let mut controls = row().px_1().text_size(px(12.)).flex_none()
+                .justify_between().child(toggle);
+            if project {
+                let refresh = div().child(button(cx, "project-refresh", "",
+                    if state.pending { "Arrêter" } else { "Actualiser" }, BLUE,
+                    |w, win, cx| {
+                        win.focus(&w.diagnostic_focus,cx);
+                        win.dismiss_virtual_keyboard();
+                        win.dispatch_action(Box::new(diagnostics::ToggleDiagnosticsRefresh),cx);
+                    }).h(px(44.)));
+                #[cfg(target_env = "sim")]
+                let refresh = workspace_smoke::project_diagnostics_smoke::locate(refresh, false);
+                controls = controls.child(refresh);
+            }
+            panel = panel.child(controls);
+        }
         if state.pending {
             return panel.child(note(
                 if state.lookup.is_some() {
@@ -2159,13 +2198,34 @@ impl Workspace {
             } else if report.server == "rust-analyzer" {
                 panel = panel.child(note("Modules locaux uniquement", MUTED))
             }
-            if lookup.method == Method::Diagnostics {
+            if lookup.method.diagnostic() {
+                if project {
+                    let files = report.checked.values().sum::<usize>();
+                    let (errors, warnings) = report.counts();
+                    let suffix = |n| if n > 1 { "s" } else { "" };
+                    let status = if self.include_warnings {
+                        format!("{warnings} avertissement{}", suffix(warnings))
+                    } else {
+                        "Erreurs seules".to_owned()
+                    };
+                    panel = panel.child(note(format!("{files} fichier{} · {errors} erreur{} · {status}",
+                        suffix(files), suffix(errors)), MUTED));
+                    if !report.description.is_empty() {
+                        panel = panel.child(note(report.description.clone(), ORANGE));
+                    }
+                }
                 if state.rows.is_empty() {
                     return panel.child(note(
-                        if state.input.is_empty() {
-                            "Aucun diagnostic signalé pour ce fichier"
-                        } else {
+                        if !state.input.is_empty() {
                             "Aucun diagnostic pour ce filtre"
+                        } else if !self.include_warnings && report.counts().1 > 0 {
+                            "Avertissements masqués"
+                        } else if project && report.checked.is_empty() {
+                            "Aucune source Rust, Python, TypeScript ou JavaScript analysée"
+                        } else if project {
+                            "Aucun problème signalé dans les fichiers analysés"
+                        } else {
+                            "Aucun diagnostic signalé pour ce fichier"
                         },
                         MUTED,
                     ));
@@ -2193,6 +2253,7 @@ impl Workspace {
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .when(index == state.selected, |el| el.bg(rgb(SELECT)))
+                        .when(project, |el| el.child(note(row.path.to_string(), BLUE)))
                         .child(note(format!("L. {} · {}", row.line, row.label), color))
                         .child(note(problem.message.clone(), TEXT))
                         .when_some(
@@ -2221,6 +2282,9 @@ impl Workspace {
                             div().w_full().child(entry)
                         };
                     list = list.child(entry);
+                }
+                if project {
+                    return panel.child(list);
                 }
                 return panel
                     .child(note(

@@ -137,7 +137,7 @@ enum Completion {
     Jump(finder::Position),
     Save(PendingSave, Option<language::LineEnding>),
     SaveDraft(Entity<Editor>, language::TextBufferSnapshot, AfterDraft),
-    Reveal(project_find::Destination),
+    Reveal(project_find::Destination, Option<Box<diagnostics::Pending>>),
 }
 struct PendingSave {
     editor: Entity<Editor>,
@@ -476,6 +476,9 @@ struct Workspace {
     alternate: Option<gpui::EntityId>,
     trash_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
+    diagnostic_focus: gpui::FocusHandle,
+    diagnostic_generation: usize,
+    include_warnings: bool,
     ending_focus: gpui::FocusHandle,
     tree_selection: Option<String>,
     tree_menu: bool,
@@ -573,6 +576,9 @@ impl Workspace {
             alternate: None,
             trash_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
+            diagnostic_focus: cx.focus_handle(),
+            diagnostic_generation: 0,
+            include_warnings: true,
             ending_focus: cx.focus_handle(),
             tree_selection: None,
             tree_menu: false,
@@ -867,8 +873,8 @@ impl Workspace {
                 && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
             if ending {
                 window.focus(&self.ending_focus, cx);
-            } else if lookup == Some(Method::Diagnostics) {
-                window.blur(cx);
+            } else if lookup.is_some_and(Method::diagnostic) {
+                window.focus(&self.diagnostic_focus, cx);
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
             }
@@ -1717,8 +1723,13 @@ impl Workspace {
                             this.reopened(*closed, window, cx);
                         } else if let Some(Completion::Jump(position)) = completion {
                             this.jump(position, window, cx);
-                        } else if let Some(Completion::Reveal(hit)) = completion {
+                        } else if let Some(Completion::Reveal(hit, annotations)) = completion {
                             this.reveal_hit(&hit, window, cx);
+                            if let Some(annotations) = annotations
+                                && let Err(error) = annotations.apply(this, cx)
+                            {
+                                this.message(error.to_string(), true, cx);
+                            }
                         } else if let Some(Completion::Markdown(mode,heading))=completion {
                             this.open_markdown(mode, &heading, window,cx);
                         }
@@ -3407,6 +3418,8 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         KeyBinding::new("cmd-t", workspace::ToggleProjectSymbols, None),
         KeyBinding::new("alt-cmd-o", zed_actions::OpenRecent::default(), None),
         KeyBinding::new("ctrl-r", zed_actions::OpenRecent::default(), None),
+        KeyBinding::new("cmd-shift-m", diagnostics::Deploy, Some("Editor")),
+        KeyBinding::new("ctrl-r", diagnostics::ToggleDiagnosticsRefresh, Some("ProjectDiagnostics")),
         KeyBinding::new(
             "cmd-k",
             recents::ToggleActionsMenu,

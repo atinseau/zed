@@ -251,6 +251,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_annotated_destination(hit, None, window, cx);
+    }
+
+    pub(super) fn open_annotated_destination(
+        &mut self,
+        hit: Destination,
+        annotations: Option<Box<diagnostics::Pending>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == hit.path) {
             if index == self.active {
                 self.record_location(cx);
@@ -262,7 +272,7 @@ impl Workspace {
                 project,
                 hit.path.clone(),
                 Operation::Read,
-                Some(Completion::Reveal(hit)),
+                Some(Completion::Reveal(hit, annotations)),
                 window,
                 cx,
             );

@@ -297,8 +297,8 @@ impl Workspace {
         if let Some(lookup) = &state.lookup {
             state.input = self.input.read(cx).text(cx);
             state.revision = state.revision.wrapping_add(1);
-            state.rows = lookup.rows(&state.input);
-            if lookup.method == Method::Diagnostics {
+            state.rows = lookup.rows(&state.input, self.include_warnings);
+            if lookup.method.diagnostic() {
                 self.action_scroll.scroll_to_item(0);
             }
             state.selected = 0;
@@ -405,7 +405,7 @@ impl Workspace {
         if state
             .lookup
             .as_ref()
-            .is_some_and(|l| l.method == Method::Diagnostics)
+            .is_some_and(|l| l.method.diagnostic())
         {
             self.action_scroll.scroll_to_item(state.selected);
         } else {
@@ -443,7 +443,16 @@ impl Workspace {
         } else {
             return;
         };
+        let annotations = if !self.tabs.iter().any(|tab| tab.path == dest.path) {
+            self.symbols.as_mut()
+                .and_then(|state| state.lookup.as_mut())
+                .filter(|lookup| lookup.method == Method::ProjectDiagnostics)
+                .and_then(|lookup| lookup.report.take())
+                .and_then(|report| diagnostics::Pending::new(report, &dest.path, self, cx))
+        } else {
+            None
+        };
         self.dismiss(window, cx);
-        self.open_destination(dest, window, cx);
+        self.open_annotated_destination(dest, annotations, window, cx);
     }
 }

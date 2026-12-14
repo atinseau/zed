@@ -21,6 +21,7 @@ pub(super) enum Method {
     Hover,
     Rename,
     Diagnostics,
+    ProjectDiagnostics,
     Completion,
     SignatureHelp,
     CodeAction,
@@ -45,6 +46,9 @@ impl Method {
         Self::Hover,
         Self::Rename,
     ];
+    pub fn diagnostic(self) -> bool {
+        matches!(self, Self::Diagnostics | Self::ProjectDiagnostics)
+    }
     pub fn command(self) -> &'static str {
         match self {
             Self::Definition => "editor::GoToDefinition",
@@ -52,6 +56,7 @@ impl Method {
             Self::TypeDefinition => "editor::GoToTypeDefinition",
             Self::Implementation => "editor::GoToImplementation",
             Self::Hover => "editor::Hover",
+            Self::ProjectDiagnostics => "diagnostics::Deploy",
             Self::Diagnostics => "diagnostics::DeployCurrentFile",
             Self::Completion => "editor::ShowCompletions",
             Self::SignatureHelp => "editor::ShowSignatureHelp",
@@ -69,6 +74,7 @@ impl Method {
             Self::TypeDefinition => "Définition du type",
             Self::Implementation => "Implémentations",
             Self::Hover => "Documentation",
+            Self::ProjectDiagnostics => "Diagnostics du projet",
             Self::Diagnostics => "Diagnostics du fichier",
             Self::Completion => "Compléter le code",
             Self::SignatureHelp => "Signature de la fonction",
@@ -86,6 +92,7 @@ impl Method {
             Self::TypeDefinition => "⌘F12",
             Self::Implementation => "⇧F12",
             Self::Hover => "⌘K ⌘I",
+            Self::ProjectDiagnostics => "⇧⌘M",
             Self::Diagnostics => "F8",
             Self::Completion => "⌃Espace",
             Self::SignatureHelp => "⌘I",
@@ -97,7 +104,10 @@ impl Method {
         }
     }
     pub fn from_command(command: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.command() == command)
+        Self::ALL
+            .into_iter()
+            .chain([Self::ProjectDiagnostics])
+            .find(|m| m.command() == command)
     }
 }
 
@@ -132,6 +142,8 @@ pub(crate) struct Report {
     pub server: String,
     pub partial: bool,
     pub description: String,
+    #[serde(default)]
+    pub checked: BTreeMap<String, usize>,
     hits: Vec<Hit>,
     #[serde(default)]
     suggestions: Vec<completion::Suggestion>,
@@ -153,7 +165,7 @@ pub(super) struct Lookup {
 impl Lookup {
     pub fn destination(&self, id: usize) -> Option<project_find::Destination> {
         let hit = self.report.as_ref()?.hits.get(id)?;
-        let end = if matches!(self.method, Method::References | Method::Diagnostics) {
+        let end = if self.method == Method::References || self.method.diagnostic() {
             hit.end
         } else {
             hit.start
@@ -165,7 +177,7 @@ impl Lookup {
         })
     }
 
-    pub fn rows(&self, filter: &str) -> Vec<symbols::Row> {
+    pub fn rows(&self, filter: &str, include_warnings: bool) -> Vec<symbols::Row> {
         let Some(report) = &self.report else {
             return Vec::new();
         };
@@ -175,6 +187,14 @@ impl Lookup {
             .iter()
             .enumerate()
             .filter(|(_, hit)| {
+                if !include_warnings
+                    && hit
+                        .diagnostic
+                        .as_ref()
+                        .is_some_and(|p| p.severity == lsp::DiagnosticSeverity::WARNING)
+                {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -249,6 +269,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.busy || self.form.is_some() {
+            return;
+        }
+        if method == Method::ProjectDiagnostics {
+            self.open_project_diagnostics(window, cx);
             return;
         }
         if matches!(method, Method::Formatting | Method::RangeFormatting) {

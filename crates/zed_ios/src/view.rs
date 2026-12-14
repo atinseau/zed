@@ -2059,6 +2059,9 @@ impl Workspace {
             commands.extend(self.pane_options());
             commands.extend(self.tab_options());
         }
+        if self.paired_diagnostics() {
+            commands.push(("diagnostics::Deploy", "code", "Diagnostics du projet"));
+        }
         if let Some(server) = self.navigation_server() {
             if let Some(tab) = self.tabs.get(self.active) {
                 if tab.editor.read(cx).has_editable_paired_hint()
@@ -4677,6 +4680,14 @@ impl Render for Workspace {
                     w.capture_navigation(Method::Implementation, window, cx)
                 },
             ))
+            .capture_action(cx.listener(|w, _: &diagnostics::Deploy, win, cx| {
+                if w.paired_diagnostics() && w.accepts_editor_commands(win,cx) {
+                    cx.stop_propagation();
+                    w.open_project_diagnostics(win,cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .capture_action(
                 cx.listener(|w, _: &diagnostics::DeployCurrentFile, window, cx| {
                     w.capture_navigation(Method::Diagnostics, window, cx)
@@ -5038,7 +5049,7 @@ impl Render for Workspace {
                                     | Form::Symbols
                             )
                         ) {
-                            if (!workspace.ending_focus.is_focused(window) && workspace.palette_target(window, cx) == 0)
+                            if (!workspace.diagnostic_focus.is_focused(window) && !workspace.ending_focus.is_focused(window) && workspace.palette_target(window, cx) == 0)
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
                                 return;

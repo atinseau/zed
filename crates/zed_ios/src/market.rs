@@ -1,7 +1,10 @@
 use super::*;
+#[path = "market_updates.rs"]
+mod updates;
 use cloud_api_types::{ExtensionMetadata, ExtensionProvides, GetExtensionsResponse};
 use extension::{ExtensionManifest, SchemaVersion};
 use futures::{AsyncReadExt, StreamExt};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -10,6 +13,7 @@ use std::{
     time::Duration,
 };
 use theme::{ActiveTheme, GlobalTheme, ThemeRegistry};
+pub(super) use updates::{CopyInstalledExtensionsIntoClipboard, ReloadExtensions};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const EXPANDED: u64 = 12 * 1024 * 1024;
@@ -38,8 +42,13 @@ pub(super) struct Market {
     pub expanded: Option<String>,
     pub shown: usize,
     pub snippets_only: bool,
+    pub management: bool,
+    pub category: Option<(&'static str, &'static str)>,
+    pub updates: BTreeMap<String, ExtensionMetadata>,
+    pub update_status: String,
 }
 pub(super) struct Installed {
+    digest: [u8; 32],
     pub name: String,
     pub version: String,
     pub variants: Vec<SharedString>,
@@ -172,13 +181,16 @@ impl Catalog {
     }
 }
 
-fn catalog(query: &str) -> Result<Catalog> {
+fn catalog(query: &str, category: Option<(&str, &str)>) -> Result<Catalog> {
     let mut url = url::Url::parse(API)?;
     url.query_pairs_mut()
         .append_pair("max_schema_version", &SchemaVersion::CURRENT.to_string());
-    if query.is_empty() {
+    if let Some((key, _)) = category {
+        url.query_pairs_mut().append_pair("provides", key);
+    } else if query.is_empty() {
         url.query_pairs_mut().append_pair("provides", "themes");
-    } else {
+    }
+    if !query.is_empty() {
         url.query_pairs_mut().append_pair("filter", query);
     }
     let mut items = serde_json::from_slice::<GetExtensionsResponse>(&get(url)?)?.data;
@@ -187,7 +199,7 @@ fn catalog(query: &str) -> Result<Catalog> {
         items,
         warning: None,
     };
-    if query.is_empty() {
+    if query.is_empty() && category.is_none() {
         let mut html_url = url::Url::parse(API)?;
         html_url.query_pairs_mut().append_pair("filter", "html");
         catalog.include_html(get(html_url));
@@ -206,7 +218,14 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
+    #[cfg(target_env = "sim")]
+    if let Some(id) = std::env::var("ZED_MARKET_CACHE_ID")
+        .ok()
+        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+    {
+        return storage::data().join(format!("qa-extensions-{id}"));
+    }
     storage::data().join("extensions")
 }
 fn file(id: &str) -> Result<PathBuf> {
@@ -610,18 +629,23 @@ impl Market {
     }
 
     fn capacity(&self) -> Result<Capacity> {
+        self.capacity_except(None)
+    }
+    fn capacity_except(&self, replace: Option<&str>) -> Result<Capacity> {
+        let others = self
+            .installed
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != replace)
+            .map(|(_, entry)| entry);
         ensure!(
-            self.installed.len() < MAX_PACKAGES,
+            others.clone().count() < MAX_PACKAGES,
             "Limite de 32 extensions atteinte"
         );
-        let used = self
-            .installed
-            .values()
+        let used = others
+            .clone()
             .map(|package| package.variants.len())
             .sum::<usize>();
-        let used_snippets: usize = self
-            .installed
-            .values()
+        let used_snippets: usize = others
             .flat_map(|package| package.snippets.values())
             .map(Vec::len)
             .sum();
@@ -649,6 +673,7 @@ impl Market {
         self.installed.insert(
             package.manifest.id.to_string(),
             Installed {
+                digest: Sha256::digest(&package.bytes).into(),
                 name: package.manifest.name,
                 version: package.manifest.version.to_string(),
                 variants,
@@ -661,6 +686,8 @@ impl Market {
     pub(super) fn restore(&mut self, cx: &mut Context<Workspace>) -> Result<()> {
         ensure!(!self.pending, "Opération en cours");
         self.pending = true;
+        self.updates.clear();
+        self.update_status.clear();
         self.status = "Restauration des extensions…".into();
         let scan = cx.background_spawn(async { scan_cache(&directory()) });
         cx.spawn(async move |view, cx| {
@@ -681,16 +708,44 @@ impl Market {
                         );
                     }
                 })?;
-                for id in cache.ids {
-                    let budget = view.read_with(cx, |workspace, cx| {
-                        if workspace.market.installed.contains_key(&id) {
-                            return None;
+                view.update(cx, |workspace, cx| {
+                    if !cache.truncated {
+                        let gone: Vec<_> = workspace
+                            .market
+                            .installed
+                            .iter()
+                            .filter(|(id, _)| !cache.ids.contains(*id))
+                            .map(|(id, entry)| (id.clone(), entry.variants.clone()))
+                            .collect();
+                        for (id, names) in gone {
+                            if names.contains(&cx.theme().name)
+                                && let Ok(default) = ThemeRegistry::global(cx).get("One Dark")
+                            {
+                                workspace.activate_theme(default, cx);
+                            }
+                            workspace.unregister(&id, &names, cx);
                         }
-                        Some((workspace.market.capacity(), ThemeRegistry::global(cx)))
-                    })?;
-                    let Some((capacity, registry)) = budget else {
-                        continue;
-                    };
+                    }
+                })?;
+                for id in cache.ids {
+                    let (capacity, registry, old, active) =
+                        view.read_with(cx, |workspace, cx| {
+                            let names = workspace
+                                .market
+                                .installed
+                                .get(&id)
+                                .map(|entry| entry.variants.clone())
+                                .unwrap_or_default();
+                            let active = names
+                                .contains(&cx.theme().name)
+                                .then(|| cx.theme().name.clone());
+                            (
+                                workspace.market.capacity_except(Some(&id)),
+                                ThemeRegistry::global(cx),
+                                names,
+                                active,
+                            )
+                        })?;
                     let package = cx
                         .background_spawn({
                             let id = id.clone();
@@ -714,7 +769,12 @@ impl Market {
                                     "Extension suspendue non reconnue"
                                 );
                                 package.enabled = enabled;
-                                package.validate(&registry, available)?;
+                                package.validate_replacement(
+                                    &registry,
+                                    available,
+                                    &old,
+                                    active.as_ref(),
+                                )?;
                                 Ok::<_, anyhow::Error>(package)
                             }
                         })
@@ -775,16 +835,29 @@ impl Market {
 
 impl Package {
     fn validate(&self, registry: &ThemeRegistry, capacity: Capacity) -> Result<()> {
+        self.validate_replacement(registry, capacity, &[], None)
+    }
+    fn validate_replacement(
+        &self,
+        registry: &ThemeRegistry,
+        capacity: Capacity,
+        old: &[SharedString],
+        active: Option<&SharedString>,
+    ) -> Result<()> {
         let mut names = BTreeSet::new();
         for entry in self.families.iter().flat_map(|family| &family.themes) {
             ensure!(
                 !entry.name.is_empty()
                     && entry.name.len() <= 150
                     && names.insert(entry.name.clone())
-                    && registry.get(&entry.name).is_err(),
+                    && (old.contains(&entry.name) || registry.get(&entry.name).is_err()),
                 "Nom de thème déjà utilisé ou invalide"
             );
         }
+        ensure!(
+            active.is_none_or(|name| names.contains(name)),
+            "Le thème actif disparaîtrait. Choisissez un autre thème avant de continuer."
+        );
         ensure!(
             self.html.is_some()
                 || ((!names.is_empty() || !self.snippets.is_empty())
@@ -913,7 +986,25 @@ impl Workspace {
         self.market
             .warnings
             .remove(&format!("archive/{}", package.manifest.id));
+        let id = package.manifest.id.to_string();
+        let mut active = None;
+        if let Some(old) = self.market.installed.get(&id) {
+            active = old
+                .variants
+                .contains(&cx.theme().name)
+                .then(|| cx.theme().name.clone());
+            ThemeRegistry::global(cx).remove_user_themes(&old.variants);
+            self.snippets.uninstall(&id);
+        }
+        self.market.updates.remove(&id);
+        self.market.update_status.clear();
         self.market.register(package, &self.snippets, cx);
+        if let Some(name) = active {
+            match ThemeRegistry::global(cx).get(&name) {
+                Ok(theme) => self.activate_theme(theme, cx),
+                Err(error) => self.message(format!("Thème indisponible · {error}"), true, cx),
+            }
+        }
         if html {
             self.sync_html(cx);
         }
@@ -941,7 +1032,8 @@ impl Workspace {
             return;
         };
         self.market.status = "Chargement…".into();
-        let job = cx.background_spawn(async move { catalog(&query) });
+        let category = self.market.category;
+        let job = cx.background_spawn(async move { catalog(&query, category) });
         cx.spawn(async move |this, cx| {
             let response = job.await;
             if let Err(error) = this.update(cx, |this, cx| {
@@ -951,6 +1043,7 @@ impl Workspace {
                         if let Some(message) = warning {
                             this.market.warnings.insert("catalog".into(), message);
                         } else if this.market.query.is_empty()
+                            && this.market.category.is_none()
                             && this.market.queued_search.is_none()
                         {
                             this.market.warnings.remove("catalog");
@@ -1197,6 +1290,8 @@ impl Workspace {
     pub(super) fn unregister(&mut self, id: &str, names: &[SharedString], cx: &mut Context<Self>) {
         ThemeRegistry::global(cx).remove_user_themes(names);
         self.market.installed.remove(id);
+        self.market.updates.remove(id);
+        self.market.update_status.clear();
         self.snippets.uninstall(id);
         if id == "html" {
             self.market.html = None;
@@ -1297,6 +1392,7 @@ fn check_capacity() -> Result<()> {
         market.installed.insert(
             index.to_string(),
             Installed {
+                digest: [0; 32],
                 name: index.to_string(),
                 version: "1".into(),
                 variants: vec!["test".into()],
@@ -1306,6 +1402,7 @@ fn check_capacity() -> Result<()> {
         );
     }
     ensure!(market.capacity().is_err());
+    ensure!(market.capacity_except(Some("0"))?.themes == MAX_INSTALLED_VARIANTS - MAX_PACKAGES + 1);
     Ok(())
 }
 

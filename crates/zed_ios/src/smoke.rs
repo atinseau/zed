@@ -605,6 +605,9 @@ pub(super) fn check(
     Ok(())
 }
 
+#[path="market_update_smoke.rs"]
+pub(super) mod market_update_smoke;
+
 pub(super) fn market_test(window: &mut Window, cx: &mut Context<Workspace>) {
     let Ok(stage) = std::env::var("ZED_IOS_MARKET_CHECK") else {
         return;
@@ -689,6 +692,9 @@ async fn run_market_test(
 ) -> Result<()> {
     use theme::ActiveTheme;
     wait_for_market(view, cx).await?;
+    if let Some(phase)=stage.strip_prefix("upgrade-"){
+        return market_update_smoke::run(phase,view,cx).await;
+    }
     match stage {
         "verify" => {
             view.read_with(cx, |workspace, cx| {

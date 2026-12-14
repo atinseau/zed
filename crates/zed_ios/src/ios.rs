@@ -3379,6 +3379,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
         ),
         KeyBinding::new("cmd-ctrl-shift-r", ShowServers, None),
         KeyBinding::new("cmd-shift-p", ShowActions, None),
+        KeyBinding::new("cmd-shift-x", zed_actions::Extensions::default(),None),
     ]);
     view::preview::embedded::bind(cx);
     agent_queue::bind(cx);

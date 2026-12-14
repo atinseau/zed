@@ -624,6 +624,9 @@ impl Workspace {
             );
             push("Outils", PanelAction::Heading);
             push("Extensions", PanelAction::Navigate(Panel::Extensions));
+            push("Recharger les extensions", PanelAction::File("zed::ReloadExtensions"));
+            push("Copier les extensions installées", PanelAction::File("zed::CopyInstalledExtensionsIntoClipboard"));
+            push("Vérifier les mises à jour des extensions", PanelAction::File("extension-updates"));
             push("Serveurs SSH", PanelAction::Navigate(Panel::Servers));
         }
         for &(caption, name) in COMMANDS {
@@ -710,7 +713,7 @@ impl Workspace {
             .pr_1()
             .gap_1();
         let mut list = div()
-            .id("items")
+            .id(if self.panel==Panel::Extensions {if self.market.management{"extension-menu"}else{"extension-list"}}else{"items"})
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -750,8 +753,14 @@ impl Workspace {
                     "magnifying_glass",
                     "",
                     BLUE,
-                    |workspace, window, cx| workspace.present(Form::Extensions, window, cx),
+                    |workspace, window, cx| {workspace.market.management=false;workspace.present(Form::Extensions, window, cx)},
                 ));
+                header=header.child(button(cx,"manage-extensions","ellipsis","",if self.market.management{BLUE}else{TEXT},|w,_,cx|{
+                    w.market.management=!w.market.management;
+                    cx.notify();
+                }));
+                #[cfg(target_env="sim")]
+                {header=smoke::market_update_smoke::locate(header,"menu");}
                 list = self.extension_list(list, cx);
             }
             Panel::Actions => {
@@ -1505,6 +1514,7 @@ impl Workspace {
                         }
                         Panel::Projects => workspace.refresh_projects(cx),
                         Panel::Extensions => {
+                            workspace.market.management=false;
                             workspace.refresh_extensions(workspace.market.query.clone(), cx)
                         }
                         Panel::Servers => workspace.refresh_profiles(cx),
@@ -2464,6 +2474,17 @@ impl Workspace {
         if matches!(self.form, Some(Form::Find | Form::ActionFilter)) {
             self.suspend_find();
             self.dismiss(window, cx);
+        }
+        match action {
+            PanelAction::File("zed::CopyInstalledExtensionsIntoClipboard") => return self.copy_extensions(cx),
+            PanelAction::File("zed::ReloadExtensions") => return self.reload_extensions(cx),
+            PanelAction::File("extension-updates")=>{
+                if self.market.shown==0 {self.market.shown=16;}
+                self.toggle(Panel::Extensions,window,cx);
+                return self.check_updates(cx);
+            }
+            PanelAction::Navigate(Panel::Extensions)=>return self.open_extensions(&Default::default(),window,cx),
+            _=>{}
         }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -3922,7 +3943,19 @@ impl Render for Workspace {
                             }
                         },
                     ))
-                    .capture_action(cx.listener(|w, _: &zed_actions::agent::AddSelectionToThread, win, cx| {
+                    .capture_action(cx.listener(|w, action: &zed_actions::Extensions, win, cx| {
+                cx.stop_propagation();
+                w.open_extensions(action, win, cx)
+            }))
+            .capture_action(cx.listener(|w, _: &market::CopyInstalledExtensionsIntoClipboard, _, cx| {
+                cx.stop_propagation();
+                w.copy_extensions(cx)
+            }))
+            .capture_action(cx.listener(|w, _: &market::ReloadExtensions, _, cx| {
+                cx.stop_propagation();
+                w.reload_extensions(cx)
+            }))
+            .capture_action(cx.listener(|w, _: &zed_actions::agent::AddSelectionToThread, win, cx| {
                 cx.stop_propagation();
                 w.open_context(true, win, cx)
             }))
@@ -4969,6 +5002,7 @@ impl PanelAction {
 
     fn shortcut(self) -> Option<&'static str> {
         match self {
+            Self::Navigate(Panel::Extensions) => Some("⇧⌘X"),
             Self::File("recents") => Some("⌥⌘O"),
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("replace-project") => Some("⇧⌘H"),
@@ -5088,6 +5122,42 @@ impl Workspace {
                     },
                 ),
         );
+        if market.management {
+            if !market.pending {
+                if !market.installed.is_empty(){
+                    let check=row().child(button(cx,"check-updates","cloud_download","Vérifier les mises à jour",BLUE,|w,_,cx|w.check_updates(cx)));
+                    #[cfg(target_env="sim")]
+                    let check=smoke::market_update_smoke::locate(check,"check");
+                    list=list.child(check);
+                }
+                list=list.child(row().child(button(cx,"reload-extensions","refresh_title","Recharger les extensions",TEXT,|w,_,cx|w.reload_extensions(cx))));
+            }
+            list=list.child(row().child(button(cx,"copy-extensions","copy","Copier la liste",TEXT,|w,_,cx|w.copy_extensions(cx))));
+            list=list.child(heading("Catégories".into()).border_t_1().border_color(rgb(LINE)));
+            for (i,(category,name)) in [
+                (zed_actions::ExtensionCategoryFilter::Themes,"Thèmes"),
+                (zed_actions::ExtensionCategoryFilter::IconThemes,"Icônes"),
+                (zed_actions::ExtensionCategoryFilter::Languages,"Langages"),
+                (zed_actions::ExtensionCategoryFilter::Grammars,"Grammaires"),
+                (zed_actions::ExtensionCategoryFilter::Snippets,"Extraits"),
+                (zed_actions::ExtensionCategoryFilter::LanguageServers,"Serveurs de langage"),
+                (zed_actions::ExtensionCategoryFilter::ContextServers,"Serveurs MCP"),
+                (zed_actions::ExtensionCategoryFilter::DebugAdapters,"Débogueurs"),
+            ].into_iter().enumerate(){
+                let selected=market.category.is_some_and(|(_,label)|label==name);
+                list=list.child(button(cx,("category",i),if selected{"check"}else{""},name,if selected{BLUE}else{TEXT},move |w,win,cx|w.open_extensions(&zed_actions::Extensions{category_filter:Some(category),id:None},win,cx)).w_full().justify_start().pl_3());
+            }
+            return list;
+        }
+        if !market.update_status.is_empty(){
+            list=list.child(heading(market.update_status.clone()));
+        }
+        if market.updates.len()>1 && !market.pending{
+            let all=row().child(button(cx,"update-all","download","Tout mettre à jour",BLUE,|w,_,cx|w.upgrade_extensions(None,cx)));
+            #[cfg(target_env="sim")]
+            let all=smoke::market_update_smoke::locate(all,"all");
+            list=list.child(all);
+        }
         if !market.status.is_empty() {
             list = list.child(
                 div()
@@ -5143,6 +5213,7 @@ impl Workspace {
                         MUTED,
                     ))
                     .child(label(extension.name.clone()))
+                    .when(!extension.enabled,|line|line.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Désactivée")))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -5155,6 +5226,14 @@ impl Workspace {
                         cx.notify();
                     })),
             );
+            if let Some(item)=market.updates.get(id) && !market.pending {
+                let name=id.clone();
+                let update=row().pl_2().child(button(cx,("upgrade",index),"download","Mettre à jour",BLUE,move|w,_,cx|w.upgrade_extensions(Some(&name),cx)))
+                    .child(label(format!("v{}",item.manifest.version)).text_size(px(12.)).text_color(rgb(MUTED)));
+                #[cfg(target_env="sim")]
+                let update=if id=="catppuccin" {smoke::market_update_smoke::locate(update,"one")}else{update};
+                list=list.child(update);
+            }
             if expanded {
                 for (variant_index, variant) in extension.variants.iter().enumerate() {
                     let current = active == variant;
@@ -5265,20 +5344,20 @@ impl Workspace {
                 ));
             }
         }
-        if !market.query.is_empty() {
+        if !market.query.is_empty() || market.category.is_some() {
             list = list.child(button(
                 cx,
                 "all-themes",
                 "arrow_left",
                 "Catalogue Zed",
                 BLUE,
-                |workspace, _, cx| workspace.refresh_extensions(String::new(), cx),
+                |workspace, _, cx| {workspace.market.category=None;workspace.refresh_extensions(String::new(), cx)},
             ));
         }
         let title = if market.query.is_empty() && market.snippets_only {
             "Extraits de code"
         } else if market.query.is_empty() {
-            "Catalogue Zed"
+            market.category.map_or("Catalogue Zed",|(_,label)|label)
         } else {
             market.query.as_str()
         };
@@ -5315,7 +5394,7 @@ impl Workspace {
                     .text_color(rgb(MUTED))
                     .text_size(px(12.)),
             )
-            .child(toggle);
+            .when(market.category.is_none(), |row|row.child(toggle));
         #[cfg(target_env = "sim")]
         let header = smoke::locate_market_control(header, false);
         list = list.child(header);

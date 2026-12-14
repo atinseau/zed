@@ -226,6 +226,7 @@ impl Editor {
                             editor
                                 .signature_help_state
                                 .hide(SignatureHelpHiddenBy::AutoClose);
+                            cx.notify();
                             return;
                         };
 
@@ -275,6 +276,7 @@ impl Editor {
                             editor
                                 .signature_help_state
                                 .hide(SignatureHelpHiddenBy::AutoClose);
+                            cx.notify();
                             return;
                         }
 

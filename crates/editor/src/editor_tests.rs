@@ -23831,6 +23831,78 @@ async fn test_signature_help(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_signature_help_notifies_when_hidden_by_empty_response(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    cx.set_state(indoc! {"
+        fn main() {
+            sample(ˇ);
+        }
+
+        fn sample(param1: u8, param2: u8) {}
+    "});
+    cx.update_editor(|editor, window, cx| {
+        editor.show_signature_help(&ShowSignatureHelp, window, cx);
+    });
+    handle_signature_help_request(
+        &mut cx,
+        lsp::SignatureHelp {
+            signatures: vec![lsp::SignatureInformation {
+                label: "fn sample(param1: u8, param2: u8)".to_string(),
+                documentation: None,
+                parameters: None,
+                active_parameter: None,
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(0),
+        },
+    )
+    .await;
+    cx.condition(|editor, _| editor.signature_help_state.is_shown())
+        .await;
+
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let editor = cx.editor.clone();
+    let _subscription = cx.update(|_, cx| {
+        let notifications = notifications.clone();
+        cx.observe(&editor, move |_, _| {
+            notifications.set(notifications.get() + 1)
+        })
+    });
+
+    // The server no longer reports a signature, so the popover must be removed
+    // from the screen as well as from the editor state.
+    cx.update_editor(|editor, window, cx| {
+        editor.show_signature_help(&ShowSignatureHelp, window, cx);
+    });
+    handle_signature_help_request(
+        &mut cx,
+        lsp::SignatureHelp {
+            signatures: Vec::new(),
+            active_signature: None,
+            active_parameter: None,
+        },
+    )
+    .await;
+    cx.run_until_parked();
+
+    cx.editor(|editor, _, _| assert!(!editor.signature_help_state.is_shown()));
+    assert!(
+        notifications.get() > 0,
+        "hiding the signature help popover should notify the editor"
+    );
+}
+
+#[gpui::test]
 async fn test_signature_help_multiple_signatures(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

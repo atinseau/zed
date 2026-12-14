@@ -225,7 +225,7 @@ impl Workspace {
         if !matches!(&self.project,Some(Project::Server(remote)) if remote.is_paired()) {
             return None;
         }
-        server_name(&self.tabs.get(self.active)?.path)
+        self.tabs.get(self.active)?.semantic_server()
     }
 
     pub(super) fn capture_navigation(

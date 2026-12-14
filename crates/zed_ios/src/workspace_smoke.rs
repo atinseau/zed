@@ -415,6 +415,17 @@ fn line_endings(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
+    for (source, normalized) in [
+        ("\u{feff}début\rfin", "\u{feff}début\nfin"),
+        ("\r\n\n\r", "\n\n\n"),
+        ("seul", "seul"),
+        ("", ""),
+    ] {
+        let doc = workspace.create_document("new.txt".into(), PreparedText::new(source.into(), DocumentParent::Untracked), None, window, cx);
+        ensure!(doc.converted_contents(language::LineEnding::Unix,cx)? == normalized);
+        ensure!(doc.converted_contents(language::LineEnding::Windows,cx)? == normalized.replace('\n',"\r\n"));
+        ensure!(doc.contents(false,cx)? == source);
+    }
     for (index, raw) in ["a\nb\r\n", "a\rb\r", "a\r\nb\r\n", "a\nb\n"]
         .into_iter()
         .enumerate()
@@ -5101,6 +5112,8 @@ async fn blame_buttons(
     Ok(())
 }
 
+#[path="selector_smoke.rs"]
+pub(super) mod selector_smoke;
 #[path="git_documents_smoke.rs"]
 pub(super) mod git_documents_smoke;
 #[path="comparison_smoke.rs"]
@@ -7408,6 +7421,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-task-") {
         return task_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-ds-") {
+        return selector_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-gp-") {
         return git_documents_smoke::project(view, mode, id, false, cx).await;

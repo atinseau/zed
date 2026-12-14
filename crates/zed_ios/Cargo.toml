@@ -57,6 +57,8 @@ image_viewer.workspace = true
 gpui_platform.workspace = true
 gpui_platform_ios = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 language.workspace = true
+language_selector.workspace = true
+line_ending_selector.workspace = true
 lsp.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true

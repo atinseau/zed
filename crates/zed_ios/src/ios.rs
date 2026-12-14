@@ -89,6 +89,8 @@ mod market;
 mod modal_find;
 #[path = "navigation.rs"]
 mod navigation;
+#[path = "document_selectors.rs"]
+mod document_selectors;
 #[path = "palette.rs"]
 mod palette;
 #[path = "project_find.rs"]
@@ -131,7 +133,7 @@ enum Completion {
     RevealTab(gpui::EntityId),
     Navigate(Box<navigation::Move>),
     Jump(finder::Position),
-    Save(PendingSave),
+    Save(PendingSave, Option<language::LineEnding>),
     SaveDraft(Entity<Editor>, language::TextBufferSnapshot, AfterDraft),
     Reveal(project_find::Destination),
 }
@@ -179,6 +181,7 @@ struct Document {
     thread: agent::Thread,
     parent: DocumentParent,
     language: Option<std::sync::Arc<language::Language>>,
+    language_override: Option<&'static str>,
     path: String,
     editor: Entity<Editor>,
     buffer: Entity<Buffer>,
@@ -336,12 +339,16 @@ impl PreparedText {
 
     fn from_file(base: String, parent: DocumentParent, read_only: bool) -> Self {
         let mut text = base.clone();
-        let buffer_ending = language::LineEnding::detect(&text);
+        let line_endings = LineEndings::detect(&base);
+        let buffer_ending = match line_endings {
+            LineEndings::CrLf => language::LineEnding::Windows,
+            _ => language::LineEnding::detect(&text),
+        };
         language::LineEnding::normalize(&mut text);
         Self {
             parent,
             read_only,
-            line_endings: LineEndings::detect(&base),
+            line_endings,
             base,
             normalized: language::Rope::from(text.as_str()),
             buffer_ending,
@@ -458,6 +465,7 @@ struct Workspace {
     alternate: Option<gpui::EntityId>,
     trash_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
+    ending_focus: gpui::FocusHandle,
     tree_selection: Option<String>,
     tree_menu: bool,
     entry_history: entry_rename::History,
@@ -548,6 +556,7 @@ impl Workspace {
             alternate: None,
             trash_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
+            ending_focus: cx.focus_handle(),
             tree_selection: None,
             tree_menu: false,
             entry_history: Default::default(),
@@ -710,7 +719,7 @@ impl Workspace {
             Form::Rename => "Nouveau nom ou chemin relatif",
             Form::AddToolchain => "Dossier du projet, par ex. outils/.venv",
             Form::GoToLine => "Ligne:colonne, +10 ou -5",
-            Form::ActionFilter => "Filtrer les actions",
+            Form::ActionFilter => self.palette.selector.map_or("Filtrer les actions", |s| s.title()),
             Form::Address => "utilisateur@serveur:22/chemin",
             Form::Extensions => "Nom ou identifiant de l’extension",
             Form::ExtensionVersion => "Version, par ex. 0.2.26",
@@ -834,12 +843,16 @@ impl Workspace {
                 .flatten();
             // Focusing a new text field makes UIKit open its keyboard during paint.
             // Keep the diagnostic list readable until the user taps the filter.
-            if lookup == Some(Method::Diagnostics) {
+            let ending = matches!(form, Form::ActionFilter)
+                && self.palette.selector.is_some_and(document_selectors::Selector::is_ending);
+            if ending {
+                window.focus(&self.ending_focus, cx);
+            } else if lookup == Some(Method::Diagnostics) {
                 window.blur(cx);
             } else {
                 window.focus(&self.input.focus_handle(cx), cx);
             }
-            if lookup.is_some() {
+            if lookup.is_some() || ending {
                 window.dismiss_virtual_keyboard();
             } else {
                 window.request_virtual_keyboard();
@@ -864,6 +877,9 @@ impl Workspace {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_ex(window, cx);
         self.clear_modal_find(window, cx);
+        if let Some(selector) = self.palette.selector.take() {
+            (self.panel, self.sidebar, self.compact_panel) = selector.previous;
+        }
         if matches!(self.form, Some(Form::Find))
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
@@ -925,6 +941,9 @@ impl Workspace {
         cx.notify();
     }
     fn submit_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.selector.is_some() && matches!(self.form, Some(Form::ActionFilter)) {
+            return self.palette_key(Command::Confirm, window, cx);
+        }
         if self.busy {
             return;
         }
@@ -1700,8 +1719,18 @@ impl Workspace {
                             this.entry_history.saved_entry(item)
                         }
                         if let Operation::Save { text, .. } = operation
-                            && let Some(Completion::Save(saving)) = completion
+                            && let Some(Completion::Save(saving, ending)) = completion
                         {
+                            // Commit the format only after storage accepted the original bytes.
+                            if let Some(ending) = ending
+                                && let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == saving.editor)
+                            {
+                                tab.line_endings = match ending {
+                                    language::LineEnding::Unix => LineEndings::Lf,
+                                    language::LineEnding::Windows => LineEndings::CrLf,
+                                };
+                                tab.buffer.update(cx, |buffer, cx| buffer.set_line_ending(ending, cx));
+                            }
                             this.saved(saving, text, window, cx);
                         }
                     }
@@ -2127,7 +2156,7 @@ impl Workspace {
                     .tabs
                     .get(this.active)
                     .filter(|tab| tab.editor == *editor);
-                let uses_extension = active.is_some_and(|tab| language_tools::matches(&tab.path));
+                let uses_extension = active.is_some_and(|tab| language_tools::matches(tab.language_path()));
                 if let Some(server) = family {
                     diagnostics::invalidate(this, server, cx);
                     for (i, doc) in this.tabs.iter().enumerate() {
@@ -2167,6 +2196,7 @@ impl Workspace {
             journal: Default::default(),
             thread: Default::default(),
             language,
+            language_override: None,
             path,
             editor,
             buffer,
@@ -2263,6 +2293,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.write_document(close, None, window, cx);
+    }
+
+    fn write_document(
+        &mut self,
+        close: Option<tab_session::Batch>,
+        ending: Option<language::LineEnding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.local_format_pending() {
             self.message("Formatage en cours. Réessayez ensuite.", true, cx);
             return;
@@ -2277,7 +2317,11 @@ impl Workspace {
         }
         if let Some(tab) = self.tabs.get(self.active) {
             let path = tab.path.clone();
-            let text = match tab.contents(false, cx) {
+            let text = match ending {
+                Some(ending) => tab.converted_contents(ending, cx),
+                None => tab.contents(false, cx),
+            };
+            let text = match text {
                 Ok(text) => text,
                 Err(error) => return self.message(error.to_string(), true, cx),
             };
@@ -2299,7 +2343,7 @@ impl Workspace {
                     text,
                     parent: tab.parent.clone(),
                 },
-                Some(Completion::Save(saving)),
+                Some(Completion::Save(saving, ending)),
                 window,
                 cx,
             );
@@ -3206,6 +3250,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
             workspace::pane::RevealInProjectPanel::default(),
             Some("Editor"),
         ),
+        KeyBinding::new("cmd-k m", language_selector::Toggle, Some("Editor")),
         KeyBinding::new("cmd-k s", workspace::SaveWithoutFormat, None),
         KeyBinding::new("ctrl--", workspace::GoBack, None),
         KeyBinding::new("ctrl-_", workspace::GoForward, None),

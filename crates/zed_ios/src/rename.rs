@@ -315,7 +315,7 @@ impl Workspace {
             })
             .detach();
         } else {
-            let name = server_name(&tab.path).context("Langage indisponible")?;
+            let name = tab.semantic_server().context("Langage indisponible")?;
             let request = Request {
                 toolchain: toolchains::selection(&self.project, &self.settings, name),
                 method: Method::Rename,

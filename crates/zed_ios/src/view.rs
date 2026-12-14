@@ -288,7 +288,7 @@ impl Workspace {
                 Form::QuickOpen => "Ouverture rapide".into(),
                 Form::AddToolchain => "Ajouter un environnement Python".into(),
                 Form::GoToLine => "Aller à la ligne".into(),
-                Form::ActionFilter => "Actions".into(),
+                Form::ActionFilter => self.palette.selector.map_or("Actions", |s| s.title()).into(),
                 Form::Address | Form::Trust(..) => "Serveur SSH".into(),
                 Form::Extensions => "Rechercher une extension".into(),
                 Form::ExtensionVersion => "Filtrer les versions".into(),
@@ -424,6 +424,9 @@ impl Workspace {
         } else {
             String::new()
         };
+        if filtering && let Some(selector) = self.palette.selector {
+            return selector.rows(self, &query);
+        }
         let mut rows = Vec::new();
         let mut heading = None;
         let mut fallback = Vec::new();
@@ -779,7 +782,11 @@ impl Workspace {
             }
             Panel::Actions => {
                 header = header.h(px(44.));
-                if matches!(self.form, Some(Form::ActionFilter)) {
+                if self.palette.selector.is_some_and(document_selectors::Selector::is_ending)
+                    && let Some(tab) = self.tabs.get(self.active)
+                {
+                    header = header.track_focus(&self.ending_focus).child(label(tab.tab_title().to_owned()));
+                } else if matches!(self.form, Some(Form::ActionFilter)) {
                     use theme::ActiveTheme;
                     header = header
                         .pl_1()
@@ -847,7 +854,9 @@ impl Workspace {
                                     .text_color(rgb(BLUE))
                                 });
                         #[cfg(target_env = "sim")]
-                        let command = if self.touch_test
+                        let command = if let PanelAction::Choice(choice) = action {
+                            workspace_smoke::selector_smoke::locate(command, choice)
+                        } else if self.touch_test
                             && matches!(self.form, Some(Form::ActionFilter))
                             && self.input.read(cx).text(cx) == "tout selec"
                             && action == PanelAction::Editor("SelectAll")
@@ -865,6 +874,10 @@ impl Workspace {
                                 .hover(|element| element.bg(rgb(SELECT)))
                                 .active(|element| element.bg(rgb(SELECT)))
                                 .child(div().flex_1().min_w_0().whitespace_normal().child(caption))
+                                    .when(matches!(action, PanelAction::Choice(choice)
+                                    if self.palette.selector.is_some_and(|selector|
+                                        self.tabs.get(self.active).is_some_and(|tab| selector.checked(tab, choice)))),
+                                    |row| row.child(icon("check", BLUE)))
                                 .when_some(action.shortcut(), |row, key| {
                                     row.child(
                                         div()
@@ -1956,7 +1969,7 @@ impl Workspace {
     pub(super) fn local_tools_active(&self) -> bool {
         self.tabs
             .get(self.active)
-            .is_some_and(|tab| self.market.support(&tab.path).is_some())
+            .is_some_and(|tab| self.market.support(tab.language_path()).is_some())
     }
 
     fn file_commands(
@@ -2004,7 +2017,7 @@ impl Workspace {
             if self
                 .tabs
                 .get(self.active)
-                .is_some_and(|tab| languages::is_html(&tab.path))
+                .is_some_and(|tab| languages::is_html(tab.language_path()))
             {
                 commands.push(("complete", "code", "Compléter"));
             }
@@ -2012,7 +2025,7 @@ impl Workspace {
             if self
                 .tabs
                 .get(self.active)
-                .and_then(|tab| self.market.support(&tab.path))
+                .and_then(|tab| self.market.support(tab.language_path()))
                 .is_some_and(|support| support.formatter)
             {
                 commands.push(("format", "text_wrap", "Formater"));
@@ -2133,6 +2146,10 @@ impl Workspace {
         }
         if self.project.is_some() {
             commands.push(("project-symbols", "code", "Symboles du projet…"));
+        }
+        commands.push(("language_selector::Toggle", "code", "Choisir un langage…"));
+        if self.tabs.get(self.active).is_some_and(|tab| tab.draft_title.is_none() && !tab.editor.read(cx).read_only(cx)) {
+            commands.push(("line_ending_selector::Toggle", "text_wrap", "Fins de ligne…"));
         }
         commands.push(("go-line", "arrow_right", "Aller à la ligne…"));
         commands.push(("save-all", "check", "Tout enregistrer"));
@@ -2397,6 +2414,8 @@ impl Workspace {
             "find" => self.present(Form::Find, window, cx),
             "new" => self.present(Form::File, window, cx),
             "folder" => self.present(Form::Folder, window, cx),
+            "language_selector::Toggle" => self.select_document_option(document_selectors::Kind::Language, window, cx),
+            "line_ending_selector::Toggle" => self.select_document_option(document_selectors::Kind::Ending, window, cx),
             "copy-as" => self.present(Form::Copy, window, cx),
             "undo" | "redo" => self.edit(command, window, cx),
             _ => self.local_language_command(command, window, cx),
@@ -2498,6 +2517,9 @@ impl Workspace {
         menu
     }
     pub(super) fn command(&mut self, action: PanelAction, window: &mut Window, cx: &mut Cx) {
+        if let PanelAction::Choice(choice) = action {
+            return self.choose_document_option(choice, window, cx);
+        }
         if let PanelAction::Section(title) = action {
             self.palette.expanded = (self.palette.expanded != Some(title)).then_some(title);
             cx.notify();
@@ -2538,7 +2560,7 @@ impl Workspace {
             PanelAction::Editor(name) => name,
             PanelAction::Navigate(Panel::Search) => return self.open_project_find(window, cx),
             PanelAction::Navigate(panel) => return self.toggle(panel, window, cx),
-            PanelAction::Heading | PanelAction::Section(_) => return,
+            PanelAction::Heading | PanelAction::Section(_) | PanelAction::Choice(_) => return,
         };
         if palette::needs_write(name) && tab.editor.read(cx).read_only(cx) {
             self.message(storage::READ_ONLY, true, cx);
@@ -4645,6 +4667,12 @@ impl Render for Workspace {
                     _ => w.message("Mode d’enregistrement non pris en charge", true, cx),
                 }
             }))
+            .on_action(cx.listener(|w, _: &language_selector::Toggle, window, cx| {
+                w.select_document_option(document_selectors::Kind::Language, window, cx)
+            }))
+            .on_action(cx.listener(|w, _: &line_ending_selector::Toggle, window, cx| {
+                w.select_document_option(document_selectors::Kind::Ending, window, cx)
+            }))
             .on_action(cx.listener(|w, _: &workspace::SaveAs, window, cx| {
                 if w.form.is_none() && !w.tabs.is_empty() {
                     w.present(Form::Copy, window, cx)
@@ -4909,7 +4937,7 @@ impl Render for Workspace {
                                     | Form::Symbols
                             )
                         ) {
-                            if workspace.palette_target(window, cx) == 0
+                            if (!workspace.ending_focus.is_focused(window) && workspace.palette_target(window, cx) == 0)
                                 || event.keystroke.modifiers != gpui::Modifiers::default()
                             {
                                 return;
@@ -5031,6 +5059,7 @@ pub(super) enum PanelAction {
     Heading,
     Editor(&'static str),
     File(&'static str),
+    Choice(&'static str),
     Section(&'static str),
     Navigate(Panel),
 }
@@ -5121,6 +5150,7 @@ impl PanelAction {
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::Navigate(Panel::Extensions) => Some("⇧⌘X"),
+            Self::File("language_selector::Toggle") => Some("⌘K M"),
             Self::File("recents") => Some("⌥⌘O"),
             Self::Navigate(Panel::Search) => Some("⇧⌘F"),
             Self::File("replace-project") => Some("⇧⌘H"),
@@ -5159,7 +5189,7 @@ impl PanelAction {
     }
 }
 
-fn action_key(text: &str) -> String {
+pub(super) fn action_key(text: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     text.nfd()
         .filter(|ch| !is_combining_mark(*ch))

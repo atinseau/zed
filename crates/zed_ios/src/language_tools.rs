@@ -240,8 +240,8 @@ impl Workspace {
                 self.message(format!("Extraits · {error:#}"), true, cx);
             }
         }
-        for tab in self.tabs.iter_mut().filter(|tab| matches(&tab.path)) {
-            let language = self.market.support(&tab.path).map(|s| s.language.clone());
+        for tab in self.tabs.iter_mut().filter(|tab| matches(tab.language_path())) {
+            let language = self.market.support(tab.language_path()).map(|s| s.language.clone());
             if language.as_ref().map(|l| l.id()) == tab.language.as_ref().map(|l| l.id()) {
                 continue;
             }
@@ -269,7 +269,7 @@ impl Workspace {
         if self
             .tabs
             .get(self.active)
-            .is_some_and(|tab| languages::is_toml(&tab.path))
+            .is_some_and(|tab| languages::is_toml(tab.language_path()))
         {
             return Some(match self.manual_language_command()? {
                 "format" => "Formatage TOML en cours… Enregistrez ensuite.",
@@ -292,8 +292,8 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let toml = languages::is_toml(&tab.path);
-        if self.market.support(&tab.path).is_none()
+        let toml = languages::is_toml(tab.language_path());
+        if self.market.support(tab.language_path()).is_none()
             || toml && !matches!(operation, "check" | "format")
         {
             return;
@@ -453,7 +453,7 @@ impl Workspace {
         };
         let editor = tab.editor.clone();
         self.market.service.manual = None;
-        let toml = languages::is_toml(&tab.path);
+        let toml = languages::is_toml(tab.language_path());
         match result {
             Ok(mut reply) => {
                 if let Some(formatted) = reply.formatted {

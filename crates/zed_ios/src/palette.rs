@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 // Keep the default action instances GPUI constructed for that dispatch path.
 #[derive(Default)]
 pub(super) struct Palette {
+    pub(super) selector: Option<document_selectors::Selector>,
     owner: Option<gpui::EntityId>,
     actions: BTreeMap<&'static str, Box<dyn gpui::Action>>,
     pub(super) expanded: Option<&'static str>,

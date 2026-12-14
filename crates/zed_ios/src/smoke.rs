@@ -531,6 +531,7 @@ pub(super) fn check(
             editor.replace_text_in_range(None, "edit", window, cx);
         });
         ensure!(tab.contents(false, cx).is_err());
+        ensure!(tab.converted_contents(language::LineEnding::Windows, cx).is_err());
         ensure!(tab.contents(true, cx)? == "original");
         let project = Project::local(name.clone());
         round_trip(&project, None)?;

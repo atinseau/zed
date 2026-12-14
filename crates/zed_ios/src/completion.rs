@@ -283,7 +283,7 @@ impl Workspace {
             && self
                 .tabs
                 .get(self.active)
-                .is_some_and(|tab| languages::is_html(&tab.path))
+                .is_some_and(|tab| languages::is_html(tab.language_path()))
         {
             self.local_language_command("complete", window, cx);
             return;
@@ -356,6 +356,7 @@ impl Pending {
             (method == Method::InlayHint || (!w.busy && w.accepts_editor_commands(window, cx)))
                 && w.tabs.get(w.active).is_some_and(|tab| {
                     tab.buffer == buffer
+                        && tab.semantic_server().is_some()
                         && tab.buffer.read(cx).text_snapshot().version() == snapshot.version()
                         && (method == Method::InlayHint || cursor(tab, cx) == offset)
                         && tab

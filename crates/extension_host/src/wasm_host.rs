@@ -22,7 +22,7 @@ use futures::{
 };
 use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, Task};
 use http_client::HttpClient;
-use language::LanguageName;
+use language::{LanguageName, WasmCodegen};
 use lsp::LanguageServerName;
 use managed_resources::ManagedResourceStore;
 use moka::sync::Cache;
@@ -507,11 +507,16 @@ type ExtensionCall = Box<
     dyn Send + for<'a> FnOnce(&'a mut Extension, &'a mut Store<WasmState>) -> BoxFuture<'a, ()>,
 >;
 
-fn wasm_engine(executor: &BackgroundExecutor) -> wasmtime::Engine {
-    static WASM_ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
-    WASM_ENGINE
+fn wasm_engine(codegen: WasmCodegen, executor: &BackgroundExecutor) -> wasmtime::Engine {
+    static NATIVE_ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
+    static PULLEY_ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
+    let engine = match codegen {
+        WasmCodegen::Native => &NATIVE_ENGINE,
+        WasmCodegen::Pulley => &PULLEY_ENGINE,
+    };
+    engine
         .get_or_init(|| {
-            let mut config = wasmtime::Config::new();
+            let mut config = language::wasmtime_config(codegen).unwrap();
             config.wasm_component_model(true);
             config
                 .enable_incremental_compilation(cache_store())
@@ -570,6 +575,28 @@ impl WasmHost {
         work_dir: PathBuf,
         cx: &mut App,
     ) -> Arc<Self> {
+        Self::new_with_codegen(
+            WasmCodegen::current_platform(),
+            fs,
+            http_client,
+            managed_resources,
+            proxy,
+            work_dir,
+            cx,
+        )
+    }
+
+    /// Creates a host whose extensions run with the given code generation, which
+    /// lets tests run the configuration of other platforms.
+    pub fn new_with_codegen(
+        codegen: WasmCodegen,
+        fs: Arc<dyn Fs>,
+        http_client: Arc<dyn HttpClient>,
+        managed_resources: Entity<ManagedResourceStore>,
+        proxy: Arc<ExtensionHostProxy>,
+        work_dir: PathBuf,
+        cx: &mut App,
+    ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::unbounded::<MainThreadCall>();
         let task = cx.spawn(async move |cx| {
             while let Some(message) = rx.next().await {
@@ -580,7 +607,7 @@ impl WasmHost {
         let extension_settings = ExtensionSettings::get_global(cx);
 
         Arc::new(Self {
-            engine: wasm_engine(cx.background_executor()),
+            engine: wasm_engine(codegen, cx.background_executor()),
             fs,
             work_dir,
             http_client,
@@ -640,7 +667,6 @@ impl WasmHost {
             store.epoch_deadline_async_yield_and_update(1);
 
             let mut extension = Extension::instantiate_async(
-                &executor,
                 &mut store,
                 this.release_channel,
                 zed_api_version.clone(),

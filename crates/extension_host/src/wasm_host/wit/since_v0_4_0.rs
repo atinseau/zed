@@ -1,9 +1,8 @@
 use crate::wasm_host::WasmState;
 use anyhow::Result;
 use extension::{KeyValueStoreDelegate, ProjectDelegate, WorktreeDelegate};
-use gpui::BackgroundExecutor;
 use semver::Version;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use wasmtime::component::{Linker, Resource};
 
 use super::{latest, since_v0_6_0};
@@ -42,12 +41,10 @@ pub type ExtensionWorktree = Arc<dyn WorktreeDelegate>;
 pub type ExtensionProject = Arc<dyn ProjectDelegate>;
 pub type ExtensionKeyValueStore = Arc<dyn KeyValueStoreDelegate>;
 
-pub fn linker(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
-    static LINKER: OnceLock<Linker<WasmState>> = OnceLock::new();
-    LINKER.get_or_init(|| {
-        super::new_linker(executor, |linker| {
-            Extension::add_to_linker::<_, WasmState>(linker, |s| s)
-        })
+pub fn linker(engine: &wasmtime::Engine) -> &'static Linker<WasmState> {
+    static LINKERS: super::Linkers = super::Linkers::new();
+    LINKERS.get(engine, |linker| {
+        Extension::add_to_linker::<_, WasmState>(linker, |s| s)
     })
 }
 

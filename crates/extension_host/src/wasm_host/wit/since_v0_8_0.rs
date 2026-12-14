@@ -13,7 +13,7 @@ use extension::{
     ExtensionLanguageServerProxy, KeyValueStoreDelegate, ProjectDelegate, WorktreeDelegate,
 };
 use futures::{AsyncReadExt, io::BufReader, lock::Mutex};
-use gpui::{BackgroundExecutor, SharedString};
+use gpui::SharedString;
 use language::{BinaryStatus, LanguageName, language_settings::AllLanguageSettings};
 use project::project_settings::ProjectSettings;
 use semver::Version;
@@ -22,7 +22,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use task::{SpawnInTerminal, ZedDebugConfig};
 use url::Url;
@@ -62,12 +62,10 @@ pub type ExtensionProject = Arc<dyn ProjectDelegate>;
 pub type ExtensionKeyValueStore = Arc<dyn KeyValueStoreDelegate>;
 pub type ExtensionHttpResponseStream = Arc<Mutex<::http_client::Response<AsyncBody>>>;
 
-pub fn linker(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
-    static LINKER: OnceLock<Linker<WasmState>> = OnceLock::new();
-    LINKER.get_or_init(|| {
-        super::new_linker(executor, |linker| {
-            Extension::add_to_linker::<_, WasmState>(linker, |s| s)
-        })
+pub fn linker(engine: &wasmtime::Engine) -> &'static Linker<WasmState> {
+    static LINKERS: super::Linkers = super::Linkers::new();
+    LINKERS.get(engine, |linker| {
+        Extension::add_to_linker::<_, WasmState>(linker, |s| s)
     })
 }
 

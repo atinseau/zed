@@ -6298,6 +6298,7 @@ dependencies = [
  "theme_settings",
  "toml 0.9.8",
  "tracing",
+ "tree-sitter",
  "url",
  "util",
  "wasmparser 0.254.2",

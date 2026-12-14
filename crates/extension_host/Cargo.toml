@@ -58,6 +58,10 @@ wasmtime-wasi.workspace = true
 wasmtime.workspace = true
 ztracing.workspace = true
 
+# Extensions run on Pulley on iOS, where apps cannot create executable memory.
+[target.'cfg(target_os = "ios")'.dependencies]
+wasmtime = { workspace = true, features = ["pulley"] }
+
 [dev-dependencies]
 criterion.workspace = true
 ctor.workspace = true
@@ -72,6 +76,9 @@ reqwest_client.workspace = true
 theme = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true
 theme_extension.workspace = true
+tree-sitter = { workspace = true, features = ["wasm"] }
+# Tests also run the Pulley configuration of iOS.
+wasmtime = { workspace = true, features = ["pulley"] }
 zlog.workspace = true
 
 [[bench]]

@@ -10,7 +10,7 @@ use extension_host::wasm_host::WasmHost;
 use fs::{Fs, RealFs};
 use gpui::{AppContext as _, TestAppContext, TestDispatcher};
 use http_client::{FakeHttpClient, Response};
-
+use language::WasmCodegen;
 use reqwest_client::ReqwestClient;
 use serde_json::json;
 use settings::SettingsStore;
@@ -29,20 +29,23 @@ fn extension_benchmarks(c: &mut Criterion) {
         "installed": {},
         "work": {}
     }));
-    let wasm_host = wasm_host(&cx, &extensions_dir);
 
-    group.bench_function(BenchmarkId::from_parameter(1), |b| {
-        b.iter_batched(
-            || wasm_bytes.clone(),
-            |wasm_bytes| {
-                let _extension = cx
-                    .foreground_executor()
-                    .block_on(wasm_host.load_extension(wasm_bytes, &manifest, &cx.to_async()))
-                    .unwrap();
-            },
-            BatchSize::SmallInput,
-        );
-    });
+    // Pulley is the code generation of iOS.
+    for codegen in [WasmCodegen::Native, WasmCodegen::Pulley] {
+        let wasm_host = wasm_host(codegen, &cx, &extensions_dir);
+        group.bench_function(BenchmarkId::from_parameter(format!("{codegen:?}")), |b| {
+            b.iter_batched(
+                || wasm_bytes.clone(),
+                |wasm_bytes| {
+                    let _extension = cx
+                        .foreground_executor()
+                        .block_on(wasm_host.load_extension(wasm_bytes, &manifest, &cx.to_async()))
+                        .unwrap();
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
 }
 
 fn init() -> TestAppContext {
@@ -94,7 +97,11 @@ fn extension_builder() -> ExtensionBuilder {
     ExtensionBuilder::new(http_client, build_dir)
 }
 
-fn wasm_host(cx: &TestAppContext, extensions_dir: &TempTree) -> Arc<WasmHost> {
+fn wasm_host(
+    codegen: WasmCodegen,
+    cx: &TestAppContext,
+    extensions_dir: &TempTree,
+) -> Arc<WasmHost> {
     let http_client = FakeHttpClient::create(async |_| {
         Ok(Response::builder().status(404).body("not found".into())?)
     });
@@ -103,7 +110,8 @@ fn wasm_host(cx: &TestAppContext, extensions_dir: &TempTree) -> Arc<WasmHost> {
     let fs = RealFs::new(None, cx.executor());
 
     cx.update(|cx| {
-        WasmHost::new(
+        WasmHost::new_with_codegen(
+            codegen,
             fs,
             http_client,
             cx.new(|_| {

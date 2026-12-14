@@ -10,7 +10,6 @@ mod since_v0_6_0;
 mod since_v0_8_0;
 use dap::DebugRequest;
 use extension::{DebugTaskDefinition, KeyValueStoreDelegate, WorktreeDelegate};
-use gpui::BackgroundExecutor;
 use language::LanguageName;
 use lsp::LanguageServerName;
 use release_channel::ReleaseChannel;
@@ -18,13 +17,17 @@ use task::{DebugScenario, SpawnInTerminal, TaskTemplate, ZedDebugConfig};
 
 use latest::dap::StartDebuggingRequestArgumentsRequest;
 
-use super::{WasmState, wasm_engine};
+use super::WasmState;
 use anyhow::{Context as _, Result};
 use semver::Version;
 use since_v0_8_0 as latest;
-use std::{ops::RangeInclusive, path::PathBuf, sync::Arc};
+use std::{
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use wasmtime::{
-    Store,
+    Engine, Store,
     component::{Component, Linker, Resource},
 };
 
@@ -39,14 +42,44 @@ pub use latest::{
 };
 pub use since_v0_0_4::LanguageServerConfig;
 
-pub fn new_linker(
-    executor: &BackgroundExecutor,
-    f: impl FnOnce(&mut Linker<WasmState>) -> wasmtime::Result<()>,
-) -> Linker<WasmState> {
-    let mut linker = Linker::new(&wasm_engine(executor));
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
-    f(&mut linker).unwrap();
-    linker
+/// The linkers of a version of the extension API, one for the engine of each
+/// [`language::WasmCodegen`], since an extension can only be instantiated with a
+/// linker of its own engine.
+pub(crate) struct Linkers {
+    native: OnceLock<Linker<WasmState>>,
+    pulley: OnceLock<Linker<WasmState>>,
+}
+
+impl Linkers {
+    pub(crate) const fn new() -> Self {
+        Self {
+            native: OnceLock::new(),
+            pulley: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn get(
+        &'static self,
+        engine: &Engine,
+        add_to_linker: impl FnOnce(&mut Linker<WasmState>) -> wasmtime::Result<()>,
+    ) -> &'static Linker<WasmState> {
+        let linker = if engine.is_pulley() {
+            &self.pulley
+        } else {
+            &self.native
+        };
+        let linker = linker.get_or_init(|| {
+            let mut linker = Linker::new(engine);
+            wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
+            add_to_linker(&mut linker).unwrap();
+            linker
+        });
+        debug_assert!(
+            Engine::same(linker.engine(), engine),
+            "extensions use one engine for each code generation"
+        );
+        linker
+    }
 }
 
 /// Returns whether the given Wasm API version is supported by the Wasm host.
@@ -105,7 +138,6 @@ pub enum Extension {
 
 impl Extension {
     pub async fn instantiate_async(
-        executor: &BackgroundExecutor,
         store: &mut Store<WasmState>,
         release_channel: ReleaseChannel,
         version: Version,
@@ -113,12 +145,13 @@ impl Extension {
     ) -> Result<Self> {
         // Note: The release channel can be used to stage a new version of the extension API.
         let _ = release_channel;
+        let engine = store.engine().clone();
 
         if version >= latest::MIN_VERSION {
             authorize_access_to_unreleased_wasm_api_version(release_channel)?;
 
             let extension =
-                latest::Extension::instantiate_async(store, component, latest::linker(executor))
+                latest::Extension::instantiate_async(store, component, latest::linker(&engine))
                     .await
                     .map_err(anyhow::Error::from)
                     .context("failed to instantiate wasm extension")?;
@@ -127,7 +160,7 @@ impl Extension {
             let extension = since_v0_6_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_6_0::linker(executor),
+                since_v0_6_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -137,7 +170,7 @@ impl Extension {
             let extension = since_v0_5_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_5_0::linker(executor),
+                since_v0_5_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -147,7 +180,7 @@ impl Extension {
             let extension = since_v0_4_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_4_0::linker(executor),
+                since_v0_4_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -157,7 +190,7 @@ impl Extension {
             let extension = since_v0_3_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_3_0::linker(executor),
+                since_v0_3_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -167,7 +200,7 @@ impl Extension {
             let extension = since_v0_2_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_2_0::linker(executor),
+                since_v0_2_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -177,7 +210,7 @@ impl Extension {
             let extension = since_v0_1_0::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_1_0::linker(executor),
+                since_v0_1_0::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -187,7 +220,7 @@ impl Extension {
             let extension = since_v0_0_6::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_0_6::linker(executor),
+                since_v0_0_6::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -197,7 +230,7 @@ impl Extension {
             let extension = since_v0_0_4::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_0_4::linker(executor),
+                since_v0_0_4::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -207,7 +240,7 @@ impl Extension {
             let extension = since_v0_0_1::Extension::instantiate_async(
                 store,
                 component,
-                since_v0_0_1::linker(executor),
+                since_v0_0_1::linker(&engine),
             )
             .await
             .map_err(anyhow::Error::from)

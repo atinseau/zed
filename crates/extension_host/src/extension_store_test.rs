@@ -8,6 +8,7 @@ use crate::{
         hash_directory_contents, remove_stale_uploads,
     },
     load_plugin_queries, remote_sync_retry_delay,
+    wasm_host::WasmHost,
 };
 use async_compression::futures::bufread::GzipEncoder;
 use async_trait::async_trait;
@@ -28,6 +29,7 @@ use gpui::{
 use http_client::{FakeHttpClient, Response};
 use language::{
     BinaryStatus, LanguageConfig, LanguageMatcher, LanguageName, LanguageRegistry, QueryFiles,
+    WasmCodegen,
 };
 use language_extension::LspAccess;
 use lsp::LanguageServerName;
@@ -783,6 +785,14 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();
 
+    // Run the extension with Cranelift's code for this machine, then with the
+    // Pulley bytecode that Zed uses on iOS.
+    for codegen in [WasmCodegen::Native, WasmCodegen::Pulley] {
+        run_test_extension(codegen, cx).await;
+    }
+}
+
+async fn run_test_extension(codegen: WasmCodegen, cx: &mut TestAppContext) {
     let executor = cx.executor();
     async fn await_or_timeout<T>(
         executor: &BackgroundExecutor,
@@ -933,17 +943,27 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         Arc::new(ReqwestClient::user_agent(&user_agent).expect("Could not create HTTP client"));
 
     let extension_store = cx.new(|cx| {
-        ExtensionStore::new(
+        let mut extension_store = ExtensionStore::new(
             extensions_dir.clone(),
             Some(cache_dir),
-            proxy,
+            proxy.clone(),
             fs.clone(),
             extension_client.clone(),
             builder_client,
             None,
             managed_resources(cx),
             cx,
-        )
+        );
+        extension_store.wasm_host = WasmHost::new_with_codegen(
+            codegen,
+            fs.clone(),
+            extension_client.clone(),
+            managed_resources(cx),
+            proxy,
+            extensions_dir.join("work"),
+            cx,
+        );
+        extension_store
     });
 
     // Ensure that debounces fire.
@@ -1000,6 +1020,39 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         },
     )
     .await;
+
+    // The grammar of the extension parses the same way with the code generation
+    // under test as with the engine of the language registry.
+    let gleam = await_or_timeout(
+        &executor,
+        "awaiting the Gleam language",
+        5,
+        language_registry.language_for_name("Gleam"),
+    )
+    .await
+    .unwrap();
+    let source = "import gleam/io\n\npub fn main() {\n  io.println(\"hello\")\n}\n";
+    let expected_tree = language::with_parser(|parser| {
+        parser
+            .set_language(&gleam.grammar().unwrap().ts_language)
+            .unwrap();
+        parser.parse(source, None).unwrap().root_node().to_sexp()
+    });
+    let engine = wasmtime::Engine::new(&language::wasmtime_config(codegen).unwrap()).unwrap();
+    let mut wasm_store = tree_sitter::WasmStore::new(&engine).unwrap();
+    let grammar_wasm =
+        std::fs::read(extensions_dir.join("installed/test-extension/grammars/gleam.wasm")).unwrap();
+    let grammar = wasm_store.load_language("gleam", &grammar_wasm).unwrap();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_wasm_store(wasm_store).unwrap();
+    parser.set_language(&grammar).unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(
+        !tree.root_node().has_error(),
+        "{}",
+        tree.root_node().to_sexp()
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected_tree);
 
     let mut fake_servers = language_registry.register_fake_lsp_server(
         LanguageServerName("gleam".into()),

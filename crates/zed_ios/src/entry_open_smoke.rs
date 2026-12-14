@@ -152,11 +152,10 @@ pub(super) async fn stable_list(view: &View, cx: &mut Cx) -> Result<usize> {
             Ok((
                 view::keyboard_area(win),
                 scroll.bounds().size.height,
+                // The first sample can precede layout when the panel has just opened.
                 scroll
                     .bounds_for_item(w.tree_row(index))
-                    .context("missing row")?
-                    .size
-                    .height,
+                    .map_or(px(0.), |bounds| bounds.size.height),
             ))
         })??;
         if keyboard <= px(50.) && previous == Some(height) && row > px(0.) {

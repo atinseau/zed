@@ -25,7 +25,12 @@ async fn anchor(view: &View, cx: &mut Cx) -> Result<()> {
         w.select_entry(i, false, win, cx);
         Ok(())
     })??;
-    pause(cx, 220).await;
+    super::entry_open_smoke::stable_list(view, cx).await?;
+    view.update(cx, |w, cx| {
+        w.file_scroll.scroll_to_item(0);
+        cx.notify();
+    })?;
+    pause(cx, 160).await;
     Ok(())
 }
 
@@ -55,9 +60,10 @@ async fn selected(view: &View, path: &str, cx: &mut Cx) -> Result<()> {
             .bounds_for_item(w.tree_row(i))
             .context("missing row")?;
         let bounds = w.file_scroll.bounds();
+        let offset = w.file_scroll.offset().y;
         ensure!(
-            item.top() >= bounds.top() && item.bottom() <= bounds.bottom(),
-            "row clipped {item:?} {bounds:?}"
+            item.top() + offset >= bounds.top() && item.bottom() + offset <= bounds.bottom(),
+            "row clipped {item:?} {bounds:?} {offset:?}"
         );
         Ok(())
     })?

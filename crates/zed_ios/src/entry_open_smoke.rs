@@ -134,7 +134,7 @@ pub(super) async fn visible_pair(view: &View, mode: &str, direction: &str, cx: &
     anyhow::bail!("hidden split {direction} {last:?}")
 }
 
-async fn stable_list(view: &View, cx: &mut Cx) -> Result<usize> {
+pub(super) async fn stable_list(view: &View, cx: &mut Cx) -> Result<usize> {
     let mut previous = None;
     let mut stable = 0;
     for _ in 0..55 {

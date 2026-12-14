@@ -22,6 +22,58 @@ use uuid::Uuid;
 
 actions!(agent, [AllowOnce, RejectOnce]);
 
+/// Memory-only copy of what the user actually released. Never added to
+/// Record, follow-up messages, the project index, or the exported thread.
+pub(super) struct Access {
+    pub id: Uuid,
+    pub turn: usize,
+    pub title: String,
+    tool: &'static str,
+    pub shared: Option<String>,
+    pub open: bool,
+}
+impl Access {
+    pub fn visible(&self) -> std::borrow::Cow<'_, str> {
+        match (&self.shared, self.open) {
+            (Some(content), true) => {
+                let mut text = format!("{}\n", self.title);
+                match self.tool {
+                    "grep"
+                        if let Some((heading, parts)) =
+                            crate::agent_search::grep_sections(content) =>
+                    {
+                        text.push_str(&format!("\n{heading}"));
+                        for part in parts {
+                            text.push_str(&format!(
+                                "\n{} · {}\n{}",
+                                part.path, part.location, part.code
+                            ));
+                        }
+                    }
+                    "read_file" => {
+                        for line in content.lines() {
+                            text.push('\n');
+                            if let Some((n, code)) = line.split_once('\t') {
+                                text.push_str(n.trim());
+                                text.push_str(" │ ");
+                                text.push_str(code);
+                            } else {
+                                text.push_str(line);
+                            }
+                        }
+                    }
+                    _ => {
+                        text.push('\n');
+                        text.push_str(content);
+                    }
+                }
+                text.into()
+            }
+            _ => self.title.as_str().into(),
+        }
+    }
+}
+
 pub(super) struct Permission {
     pub id: Uuid,
     pub query: Query,
@@ -244,20 +296,35 @@ impl Workspace {
         let Some(a) = p.permission.as_ref() else {
             return;
         };
-        let decision = match (&a.state, share) {
-            (State::Ready { content, .. }, true) => Some(content.clone()),
-            (_, false) => None,
-            _ => return,
+        if share && !matches!(a.state, State::Ready { .. }) {
+            return;
+        }
+        let Some(a) = p.permission.take() else { return };
+        let tool = match &a.query {
+            Query::List { .. } => "list_directory",
+            Query::Read { .. } => "read_file",
+            Query::Search(Search::Grep(_)) => "grep",
+            Query::Search(Search::Find(_)) => "find_path",
         };
-        let verb = if share { "Partagé" } else { "Refusé" };
-        thread
-            .activity
-            .push(format!("{verb} · {}", a.query.label()));
-        if let Some(a) = p.permission.take() {
+        let (decision, title) = match a.state {
+            State::Ready { content, source } if share => (
+                Some(content),
+                format!("Partagé · {tool} · {source}\n{}", a.query.label()),
+            ),
+            _ => (None, format!("Refusé · {tool}\n{}", a.query.label())),
+        };
+        if a.reply.send(decision.clone()).is_ok() {
             if share {
                 thread.links.extend(a.links);
             }
-            let _ = a.reply.send(decision);
+            thread.activity.push(Access {
+                id: a.id,
+                turn: thread.record.turns.len(),
+                title,
+                tool,
+                shared: decision,
+                open: false,
+            });
         }
         cx.notify();
     }

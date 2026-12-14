@@ -42,9 +42,18 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-fn format_for(row: usize) -> MarkdownOptions {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Question(usize),
+    Answer,
+    Tool {
+        id: uuid::Uuid,
+        expanded: Option<bool>,
+    },
+}
+fn format_for(role: Role) -> MarkdownOptions {
     MarkdownOptions {
-        parse_links_only: row % 2 == 0,
+        parse_links_only: role != Role::Answer,
         ..Default::default()
     }
 }
@@ -58,6 +67,7 @@ struct Hit {
 
 pub(crate) struct Output {
     docs: Vec<Entity<Markdown>>,
+    roles: Vec<Role>,
     pub(crate) list: ListState,
     pub(crate) field: Entity<Editor>,
     _subscription: gpui::Subscription,
@@ -80,12 +90,44 @@ impl agent::Thread {
                 .is_none_or(|p| !p.edit && p.permission.is_none())
             && (!self.record.turns.is_empty() || self.pending.is_some())
     }
-    fn entries(&self) -> impl Iterator<Item = &String> {
+    fn entries(&self) -> impl Iterator<Item = (Role, std::borrow::Cow<'_, str>)> {
         self.record
             .turns
             .iter()
-            .flat_map(|(q, a)| [q, a])
-            .chain(self.pending.iter().flat_map(|p| [&p.prompt, &p.preview]))
+            .map(|(q, a)| (q, a))
+            .chain(self.pending.iter().map(|p| (&p.prompt, &p.preview)))
+            .enumerate()
+            .flat_map(|(turn, (q, a))| {
+                let tools = self
+                    .activity
+                    .iter()
+                    .filter(move |call| call.turn == turn)
+                    .map(|call| {
+                        (
+                            Role::Tool {
+                                id: call.id,
+                                expanded: call.shared.as_ref().map(|_| call.open),
+                            },
+                            call.visible(),
+                        )
+                    });
+                std::iter::once((Role::Question(turn), q.as_str().into()))
+                    .chain(tools)
+                    .chain(std::iter::once((Role::Answer, a.as_str().into())))
+            })
+    }
+
+    pub(crate) fn toggle_result(&mut self, id: uuid::Uuid, was_open: bool, cx: &mut Cx) {
+        let Some(access) = self
+            .activity
+            .iter_mut()
+            .find(|call| call.id == id && call.shared.is_some() && call.open == was_open)
+        else {
+            return;
+        };
+        access.open = !was_open;
+        self.refresh_output(cx);
+        cx.notify();
     }
 
     /// Keep a reader's place when more tokens arrive. Permission prompts and
@@ -94,19 +136,29 @@ impl agent::Thread {
         let Some(mut out) = self.output.take() else {
             return;
         };
-        if !self.can_read() || self.entries().count() != out.docs.len() {
+        if !self.can_read() {
             return;
         }
         let mut changed = false;
-        for (doc, source) in out.docs.iter().zip(self.entries()) {
-            if doc.read(cx).source().as_ref() != source.as_str() {
+        let mut entries = self.entries();
+        for (i, doc) in out.docs.iter().enumerate() {
+            let Some((role, source)) = entries.next() else {
+                return;
+            };
+            if doc.read(cx).source().as_ref() != source.as_ref() {
+                out.roles[i] = role;
+                out.list.remeasure_items(i..i + 1);
                 doc.update(cx, |md, cx| {
                     md.clear_search_highlights(cx);
-                    md.replace(source.clone(), cx);
+                    md.replace(source.into_owned(), cx);
                 });
                 changed = true;
             }
         }
+        if entries.next().is_some() {
+            return;
+        }
+        drop(entries);
         if changed && out.searching {
             out.scan(true, cx);
         }
@@ -143,9 +195,10 @@ impl Output {
         let sources: Vec<_> = self
             .docs
             .iter()
-            .map(|d| {
+            .zip(self.roles.iter().copied())
+            .map(|(d, role)| {
                 let m = d.read(cx);
-                (m.source().clone(), m.parsed_markdown_snapshot())
+                (role, m.source().clone(), m.parsed_markdown_snapshot())
             })
             .collect();
         let field = self.field.entity_id();
@@ -155,13 +208,13 @@ impl Output {
                     let pattern = options.pattern(&query)?;
                     let mut count = 0;
                     let mut rows = Vec::new();
-                    for (i, (s, parsed)) in sources.into_iter().enumerate() {
+                    for (role, s, parsed) in sources {
                         let mut matches = pattern.search_str(&s);
-                        if !matches.is_empty() && i % 2 == 1 {
+                        if !matches.is_empty() && role == Role::Answer {
                             let hidden = if parsed.source() == &s {
                                 parsed.non_rendered_source_ranges()
                             } else {
-                                markdown::parse_non_rendered_source_ranges(&s, format_for(i))
+                                markdown::parse_non_rendered_source_ranges(&s, format_for(role))
                             };
                             matches = markdown::filter_non_rendered_matches(matches, &hidden);
                         }
@@ -273,10 +326,22 @@ impl Output {
             "agent::ScrollOutputLineDown" => list.scroll_by(line),
             "agent::ScrollOutputToTop" => jump(0),
             "agent::ScrollOutputToBottom" => list.scroll_to_end(),
-            "agent::ScrollOutputToPreviousMessage" => jump(pos.item_ix.saturating_sub(1) / 2 * 2),
+            "agent::ScrollOutputToPreviousMessage" => {
+                let previous = self
+                    .roles
+                    .iter()
+                    .take(pos.item_ix)
+                    .rposition(|r| matches!(r, Role::Question(_)));
+                jump(previous.unwrap_or(0))
+            }
             "agent::ScrollOutputToNextMessage" => {
-                let next = pos.item_ix / 2 * 2 + 2;
-                if next < self.docs.len() {
+                if let Some((next, _)) = self
+                    .roles
+                    .iter()
+                    .enumerate()
+                    .skip(pos.item_ix + 1)
+                    .find(|(_, r)| matches!(r, Role::Question(_)))
+                {
                     jump(next)
                 } else {
                     list.scroll_to_end()
@@ -306,21 +371,21 @@ impl Workspace {
                 return;
             }
             let registry = self.preview.registry(cx);
-            let docs: Vec<_> = t
+            let (roles, docs): (Vec<_>, Vec<_>) = t
                 .entries()
-                .enumerate()
-                .map(|(i, source)| {
-                    cx.new(|cx| {
+                .map(|(role, source)| {
+                    let doc = cx.new(|cx| {
                         Markdown::new_with_options(
-                            source.clone().into(),
+                            source.into_owned().into(),
                             Some(registry.clone()),
                             None,
-                            format_for(i),
+                            format_for(role),
                             cx,
                         )
-                    })
+                    });
+                    (role, doc)
                 })
-                .collect();
+                .unzip();
             let list = ListState::new(docs.len(), ListAlignment::Top, px(240.));
             let field = cx.new(|cx| {
                 let mut field = Editor::single_line(win, cx);
@@ -354,6 +419,7 @@ impl Workspace {
             thread.options = false;
             thread.output = Some(Output {
                 docs,
+                roles,
                 list,
                 field,
                 _subscription: subscription,
@@ -436,6 +502,50 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+pub(crate) fn disclosure(
+    view: gpui::WeakEntity<Workspace>,
+    id: uuid::Uuid,
+    expanded: Option<bool>,
+) -> gpui::Div {
+    let Some(open) = expanded else {
+        return row()
+            .size(px(44.))
+            .flex_none()
+            .justify_center()
+            .child(icon("x_circle", ORANGE));
+    };
+    let toggle = div().flex_none().child(
+        row()
+            .id(gpui::SharedString::from(format!("access-{id}")))
+            .size(px(44.))
+            .justify_center()
+            .rounded_md()
+            .hover(|s| s.bg(rgb(SELECT)))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |w, cx| {
+                    if w.form.is_none()
+                        && w.panel == Panel::Agent
+                        && let Some(t) = w.tabs.get_mut(w.active)
+                    {
+                        t.thread.toggle_result(id, open, cx);
+                    }
+                });
+            })
+            .child(icon(
+                if open {
+                    "chevron_down"
+                } else {
+                    "chevron_right"
+                },
+                BLUE,
+            )),
+    );
+    #[cfg(target_env = "sim")]
+    let toggle = workspace_smoke::tool_card_smoke::locate(id, toggle);
+    toggle
 }
 
 pub(crate) fn control(cx: &Cx, key: &'static str, glyph: &str, on: bool) -> gpui::Div {
@@ -543,37 +653,47 @@ impl Output {
             root = root.child(div().px_2().text_color(rgb(ORANGE)).child(error.clone()));
         }
         let docs = self.docs.clone();
+        let roles = self.roles.clone();
+        let view = cx.entity().downgrade();
         root.child(
             gpui::list(self.list.clone(), move |i, window, cx| {
-                let user = i % 2 == 0;
+                let role = roles[i];
                 let style = MarkdownStyle::themed(MarkdownFont::Preview, window, cx);
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .when(user, |r| r.bg(rgb(TITLE)))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .mb_1()
-                            .text_color(rgb(if user { BLUE } else { MUTED }))
-                            .child(if user {
-                                format!("Vous · {}", i / 2 + 1)
-                            } else {
-                                "Agent".into()
-                            }),
-                    )
-                    .child(
+                let caption = |s: String, color| {
+                    div()
+                        .text_size(px(12.))
+                        .mb_1()
+                        .text_color(rgb(color))
+                        .child(s)
+                };
+                let row = div().w_full().min_w_0().px_3().py_2();
+                let row = match role {
+                    Role::Question(n) => row
+                        .bg(rgb(TITLE))
+                        .child(caption(format!("Vous · {}", n + 1), BLUE)),
+                    Role::Answer => row.child(caption("Agent".into(), MUTED)),
+                    Role::Tool { id, expanded } => row
+                        .pl_0()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .flex()
+                        .items_start()
+                        .child(disclosure(view.clone(), id, expanded)),
+                };
+                row.child(
+                    div().min_w_0().flex_1().child(
                         MarkdownElement::new(docs[i].clone(), style)
                             .image_resolver(|_, _| None)
-                            .on_url_click(|href, _, cx| {
-                                if href.starts_with("https://") || href.starts_with("http://") {
+                            .on_url_click(move |href, _, cx| {
+                                if !matches!(role, Role::Tool { .. })
+                                    && (href.starts_with("https://") || href.starts_with("http://"))
+                                {
                                     cx.open_url(&href)
                                 }
                             }),
-                    )
-                    .into_any_element()
+                    ),
+                )
+                .into_any_element()
             })
             .flex_1()
             .min_h_0()

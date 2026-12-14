@@ -639,7 +639,7 @@ impl Workspace {
                     list = list.child(entry);
                 }
                 for decision in &thread.activity {
-                    body = body.child(note(decision.clone(), MUTED));
+                    body = body.child(note(decision.title.clone(), MUTED));
                 }
                 if pending.edit {
                     body = body.child(note(
@@ -1086,7 +1086,24 @@ impl Workspace {
                 list = list.child(entry);
             }
             for decision in &thread.activity {
-                list = list.child(note(decision.clone(), MUTED));
+                let content = note(decision.visible().into_owned(), TEXT)
+                    .flex_1()
+                    .min_w_0()
+                    .px_0();
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .py_1()
+                        .child(thread_search::disclosure(
+                            cx.entity().downgrade(),
+                            decision.id,
+                            decision.shared.as_ref().map(|_| decision.open),
+                        ))
+                        .child(content),
+                );
             }
         }
         list
@@ -1095,32 +1112,18 @@ impl Workspace {
     // Only the locally generated grep envelope is formatted. File content
     // remains literal, including nested Markdown fences and apparent links.
     fn grep_preview(text: &str) -> Option<gpui::Div> {
-        let mut lines = text.lines();
+        let (heading, sections) = crate::agent_search::grep_sections(text)?;
         let mut body = div()
             .flex()
             .flex_col()
             .flex_none()
-            .child(note(lines.next()?.to_owned(), MUTED));
-        while let Some(header) = lines.next() {
-            let path = header.strip_prefix("## ")?;
-            let symbols = lines.next()?.strip_prefix("### ")?;
-            let fence = lines.next()?;
-            if fence.len() < 3 || !fence.bytes().all(|c| c == 96) {
-                return None;
-            }
-            let mut code = Vec::new();
-            loop {
-                let line = lines.next()?;
-                if line == fence {
-                    break;
-                }
-                code.push(line);
-            }
+            .child(note(heading.to_owned(), MUTED));
+        for part in sections {
             body = body
-                .child(note(path.to_owned(), BLUE))
-                .child(note(symbols.to_owned(), MUTED))
+                .child(note(part.path.to_owned(), BLUE))
+                .child(note(part.location.to_owned(), MUTED))
                 .child(
-                    note(code.join("\n"), TEXT)
+                    note(part.code, TEXT)
                         .font_family(".ZedMono")
                         .bg(rgb(LINE))
                         .py_2(),

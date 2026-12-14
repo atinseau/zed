@@ -6256,7 +6256,7 @@ async fn wait_access(
 ) -> Result<(uuid::Uuid, String, String)> {
     for _ in 0..900 {
         if let Some(result) = view.read_with(cx, |w, _| -> Result<_> {
-            let t = &w.tabs[0].thread;
+            let t = &w.tabs[w.active].thread;
             let p = t.pending.as_ref().with_context(|| {
                 format!("Tool ended: {} · {} turns", t.error, t.record.turns.len())
             })?;
@@ -6366,7 +6366,13 @@ async fn tool_buttons(
     tap_control(view, &ACTIVITY_TOOL, cx).await?;
     view.update(cx, |w, _| -> Result<()> {
         let t = &w.tabs[0].thread;
-        ensure!(t.show_activity && t.activity.len() == 3 && t.activity[2].contains("Refusé"));
+        ensure!(
+            t.show_activity
+                && t.activity.len() == 3
+                && t.activity[2].title.contains("Refusé")
+                && t.activity[2].shared.is_none()
+                && t.activity[1].shared.as_deref() == Some("     2\tvaleur = 42\n")
+        );
         ensure!(
             t.record.turns == vec![("Explore lib".to_owned(), "Le résultat est 42.".to_owned())]
         );
@@ -6496,7 +6502,11 @@ async fn test_tool_edit(
                 .is_some_and(|a| a.id == reject_id),
             "Reject tap missed current tool"
         );
-        ensure!(t.activity.len() == 2 && t.activity[1].starts_with("Refusé"));
+        ensure!(
+            t.activity.len() == 2
+                && t.activity[1].title.starts_with("Refusé")
+                && t.activity[1].shared.is_none()
+        );
         Ok(())
     })??;
     wait_thread(view, cx).await?;
@@ -6636,6 +6646,9 @@ mod feature_module {
         ensure!(
             t.links.len() == 3
                 && t.activity.len() == 3
+                && t.activity[0].shared.as_ref() == Some(&files)
+                && t.activity[1].shared.as_ref() == Some(&snippet)
+                && t.activity[2].shared.is_none()
                 && t.record.turns[0].1 == "Dans nested_function."
         );
         Ok(())
@@ -7343,6 +7356,9 @@ async fn run_resume_stage(
     }
     if let Some(mode) = stage.strip_prefix("tree-env-") {
         return toolchain_smoke::run(view, mode, id, cx).await;
+    }
+    if let Some(mode) = stage.strip_prefix("tree-tc-") {
+        return tool_card_smoke::run(view, mode, id, cx).await;
     }
     if let Some(mode) = stage.strip_prefix("tree-ts-") {
         return thread_search_smoke::run(view, mode, id, cx).await;
@@ -9686,5 +9702,7 @@ pub(super) mod review_smoke;
 pub(super) mod task_smoke;
 #[path = "thread_search_smoke.rs"]
 pub(super) mod thread_search_smoke;
+#[path = "tool_card_smoke.rs"]
+pub(super) mod tool_card_smoke;
 #[path = "toolchain_smoke.rs"]
 mod toolchain_smoke;

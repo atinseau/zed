@@ -258,7 +258,7 @@ pub(super) async fn run(
             .thread
             .activity
             .iter()
-            .any(|a| a.starts_with("Refusé"))
+            .any(|a| a.title.starts_with("Refusé") && a.shared.is_none())
     );
 
     view.update(cx, |w, cx| w.resume_thread(first, cx))?;

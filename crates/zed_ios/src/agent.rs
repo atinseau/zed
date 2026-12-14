@@ -27,7 +27,7 @@ pub(super) struct Thread {
     pub explore: bool,
     pub profiles: Option<agent_profiles::Picker>,
     pub profile_scroll: gpui::ScrollHandle,
-    pub activity: Vec<String>,
+    pub activity: Vec<agent_access::Access>,
     pub links: Vec<crate::agent_search::Link>,
     pub show_activity: bool,
     pub writing: usize,

@@ -27,6 +27,7 @@ struct Replacement {
 
 #[path = "review_checkpoint.rs"]
 mod checkpoint;
+#[cfg(target_os = "ios")]
 pub use checkpoint::Checkpoint;
 
 pub struct Review {

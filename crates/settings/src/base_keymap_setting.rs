@@ -72,7 +72,7 @@ impl Display for BaseKeymap {
 }
 
 impl BaseKeymap {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub const OPTIONS: [(&'static str, Self); 8] = [
         ("Zed (Default)", Self::Zed),
         ("VS Code", Self::VSCode),
@@ -84,7 +84,7 @@ impl BaseKeymap {
         ("Cursor", Self::Cursor),
     ];
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub const OPTIONS: [(&'static str, Self); 7] = [
         ("Zed (Default)", Self::Zed),
         ("VS Code", Self::VSCode),
@@ -96,7 +96,7 @@ impl BaseKeymap {
     ];
 
     pub fn asset_path(&self) -> Option<&'static str> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         match self {
             BaseKeymap::JetBrains => Some("keymaps/macos/jetbrains.json"),
             BaseKeymap::SublimeText => Some("keymaps/macos/sublime_text.json"),
@@ -109,7 +109,7 @@ impl BaseKeymap {
             BaseKeymap::None => None,
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         match self {
             BaseKeymap::JetBrains => Some("keymaps/linux/jetbrains.json"),
             BaseKeymap::SublimeText => Some("keymaps/linux/sublime_text.json"),

@@ -1,5 +1,5 @@
 /// Expands to a literal so platform-specific hints can use `concat!` without allocating.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[macro_export]
 macro_rules! alt_key_name {
     () => {
@@ -8,7 +8,7 @@ macro_rules! alt_key_name {
 }
 
 /// Expands to a literal so platform-specific hints can use `concat!` without allocating.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[macro_export]
 macro_rules! alt_key_name {
     () => {

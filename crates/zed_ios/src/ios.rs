@@ -58,6 +58,8 @@ use language::Buffer;
 use std::collections::VecDeque;
 use theme::ActiveTheme;
 
+#[path = "composer.rs"]
+mod composer;
 #[path = "blame.rs"]
 mod blame;
 #[path = "branch_switch.rs"]
@@ -470,6 +472,7 @@ struct Workspace {
     form: Option<Form>,
     git_focus: gpui::FocusHandle,
     agent_focus: gpui::FocusHandle,
+    composer: Option<composer::Session>,
     input: Entity<Editor>,
     input_events: Option<gpui::Subscription>,
     history: navigation::History,
@@ -559,6 +562,7 @@ impl Workspace {
             git_focus: cx.focus_handle(),
             agent_focus: cx.focus_handle(),
             input,
+            composer: None,
             input_events: None,
             history: Default::default(),
             finder: Default::default(),
@@ -619,6 +623,9 @@ impl Workspace {
     }
 
     fn present(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+        self.present_with_text(form,None,window,cx);
+    }
+    fn present_with_text(&mut self, form: Form, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -732,8 +739,11 @@ impl Workspace {
         {
             tab.find.begin(tab.editor.read(cx), cx);
         }
+        self.composer = None;
         self.input =
-            if let Some(field) = target.as_deref_mut().and_then(|tab| tab.find_draft.take()) {
+            if form.composing() {
+                self.begin_composer(&form, initial, hint, window, cx)
+            } else if let Some(field) = target.as_deref_mut().and_then(|tab| tab.find_draft.take()) {
                 field
             } else {
                 cx.new(|cx| {
@@ -777,7 +787,9 @@ impl Workspace {
                     }
                     match event {
                         EditorEvent::BufferEdited => {
-                            if matches!(this.form, Some(Form::QuickOpen)) {
+                            if this.composer.is_some() {
+                                cx.notify();
+                            } else if matches!(this.form, Some(Form::QuickOpen)) {
                                 this.filter_paths(cx);
                             } else if matches!(this.form, Some(Form::Recents)) {
                                 this.filter_recents(cx);
@@ -800,11 +812,11 @@ impl Workspace {
                         // UIKit sends Return as text. The single-line editor intercepted it
                         // before it could replace the selection.
                         EditorEvent::InputIgnored { text }
-                            if matches!(text.as_ref(), "\n" | "\r") =>
+                            if this.composer.is_none() && matches!(text.as_ref(), "\n" | "\r") =>
                         {
                             this.submit_return(window, cx);
                         }
-                        EditorEvent::InputHandled { text, .. } if text.contains(['\r', '\n']) => {
+                        EditorEvent::InputHandled { text, .. } if this.composer.is_none() && text.contains(['\r', '\n']) => {
                             this.message("Saisissez une seule ligne", true, cx);
                         }
                         _ => {}
@@ -867,9 +879,10 @@ impl Workspace {
         if let Some(state) = self.symbols.take() {
             (self.sidebar, self.compact_panel) = state.previous;
         }
+        self.composer = None;
         if matches!(
             self.form,
-            Some(Form::GitTransfer(..) | Form::CloneConfirm(..))
+            Some(Form::Prompt(_) | Form::Follow(_) | Form::GitTransfer(..) | Form::CloneConfirm(..))
         ) {
             self.input = cx.new(|cx| Editor::single_line(window, cx));
         }
@@ -946,7 +959,13 @@ impl Workspace {
             return Ok(());
         };
         let input = self.input.read(cx).text(cx);
-        ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
+        if form.composing() {
+            if !self.check_composer(cx) {
+                return Ok(());
+            }
+        } else {
+            ensure!(!input.contains(['\r', '\n']), "Saisissez une seule ligne");
+        }
         if matches!(form, Form::Project | Form::File | Form::Folder | Form::Copy | Form::Draft(..)) {
             // Trimming would silently turn a pasted tab into a different name.
             ensure!(
@@ -954,7 +973,11 @@ impl Workspace {
                 "Nom non valide ou réservé"
             );
         }
-        let text = input.trim().to_owned();
+        let text = if form.composing() {
+            input.clone()
+        } else {
+            input.trim().to_owned()
+        };
         if self.busy {
             return Ok(());
         }
@@ -3357,6 +3380,7 @@ fn bind_editor_keys(modal: bool, cx: &mut App) {
     ]);
     view::preview::embedded::bind(cx);
     agent_queue::bind(cx);
+    composer::bind(cx);
     view::thread_search::bind(cx);
 
     if modal {

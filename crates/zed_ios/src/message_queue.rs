@@ -51,10 +51,7 @@ impl Queue {
         edit: bool,
         stamp: [u8; 32],
     ) -> Result<()> {
-        ensure!(
-            !text.trim().is_empty() && text.len() <= 4096,
-            "Saisissez une demande de 4 Kio maximum"
-        );
+        crate::thread_store::validate_prompt(&text)?;
         if let Some(id) = id {
             let item = self
                 .entries
@@ -101,7 +98,10 @@ impl Queue {
     // both questions, so a failed/retried turn never drops its second part.
     pub fn steering(&self, editing: Option<Uuid>, stamp: [u8; 32], prompt: &str) -> Option<&Entry> {
         self.candidate(editing).filter(|e| {
-            e.steer && !e.edit && e.stamp == stamp && prompt.len() + 2 + e.text.len() <= 4096
+            e.steer
+                && !e.edit
+                && e.stamp == stamp
+                && prompt.len() + 2 + e.text.len() <= crate::thread_store::MAX_PROMPT
         })
     }
 }
@@ -164,7 +164,12 @@ mod tests {
         let id = q.first().unwrap().id;
         q.remove(id);
         assert!(q.steering(None, [0; 32], "initial").is_none());
-        assert!(q.steering(None, [7; 32], &"x".repeat(4093)).is_none());
+        let available = crate::thread_store::MAX_PROMPT - 2 - "deux".len();
+        assert!(q.steering(None, [7; 32], &"x".repeat(available)).is_some());
+        assert!(
+            q.steering(None, [7; 32], &"x".repeat(available + 1))
+                .is_none()
+        );
         assert_eq!(q.steering(None, [7; 32], "initial").unwrap().text, "deux");
         q.entries[0].edit = true;
         assert!(q.steering(None, [7; 32], "initial").is_none());

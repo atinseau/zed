@@ -20,6 +20,7 @@ struct Live {
 #[derive(Default)]
 pub(super) struct Thread {
     pub queue: crate::message_queue::Queue,
+    pub drafts: [Option<composer::Draft>; 2],
     pub output: Option<view::thread_search::Output>,
     pub record: crate::thread_store::Record,
     pub library: Option<thread_history::Library>,
@@ -440,10 +441,7 @@ impl Workspace {
         how: agent_queue::Dispatch,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(
-            !prompt.is_empty() && prompt.len() <= 4096,
-            "Saisissez une demande de 4 Kio maximum"
-        );
+        crate::thread_store::validate_prompt(&prompt)?;
         let (profile, allowed) = self.policy_at(index, edit)?;
         let (documents, targets) = self.inputs_at(index, edit, cx)?;
         let stamp = self.agent_stamp(&profile, &allowed, &documents, &targets)?;
@@ -675,9 +673,7 @@ impl Workspace {
         else {
             return;
         };
-        self.present(Form::Prompt(edit), window, cx);
-        self.input
-            .update(cx, |e, cx| e.set_text(prompt, window, cx));
+        self.present_with_text(Form::Prompt(edit), Some(prompt), window, cx);
     }
 
     pub(super) fn update_review(

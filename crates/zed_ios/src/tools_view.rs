@@ -506,6 +506,30 @@ impl Workspace {
     }
 
     pub(super) fn agent_panel(&self, panel: gpui::Div, header: gpui::Div, cx: &Cx) -> gpui::Div {
+        if self.composer.is_some() && let Some(tab) = self.tabs.get(self.active) {
+            // The background is inert while a message is open. Leave the last
+            // exchange in view instead of showing non-interactive buttons.
+            let t = &tab.thread;
+            let mut preview = div().flex_1().min_h_0().overflow_hidden().py_2()
+                .child(note(tab.path.clone(), MUTED));
+            if let Some(p) = &t.pending {
+                let status = if p.permission.is_some() {
+                    "Accès demandé · fermez la saisie pour répondre"
+                } else if p.preview.is_empty() {
+                    "Réponse en attente…"
+                } else {
+                    &p.preview
+                };
+                preview = preview.child(note(p.prompt.clone(), BLUE)).child(note(status.to_owned(), TEXT));
+            } else if let Some((question, answer)) = t.record.turns.last() {
+                preview = preview.child(note(question.clone(), BLUE)).child(note(answer.clone(), TEXT));
+            } else {
+                for other in self.tabs.iter().filter(|other| t.attachments.contains(&other.editor.entity_id())) {
+                    preview = preview.child(note(other.path.clone(), MUTED));
+                }
+            }
+            return panel.child(preview);
+        }
         if let Some(library) = self
             .tabs
             .get(self.active)
@@ -850,7 +874,7 @@ impl Workspace {
                                 cx,
                                 "agent-ask",
                                 "send",
-                                "Question",
+                                if thread.drafts[0].is_some() {"Reprendre"} else {"Question"},
                                 BLUE,
                                 |this, window, cx| this.present(Form::Prompt(false), window, cx),
                             ))
@@ -863,7 +887,7 @@ impl Workspace {
                                     cx,
                                     "agent-edit",
                                     "pencil",
-                                    "Modifier",
+                                    if thread.drafts[1].is_some() {"Reprendre modif."} else {"Modifier"},
                                     GREEN,
                                     |this, window, cx| this.present(Form::Prompt(true), window, cx),
                                 ))

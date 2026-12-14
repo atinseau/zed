@@ -6,10 +6,18 @@ use uuid::Uuid;
 type View = WeakEntity<Workspace>;
 
 thread_local! {
+    static EXPAND:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    static KEEP:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
     static ADD:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
 }
 pub(in crate::ios) fn locate(row: gpui::Div) -> gpui::Div {
     row.on_children_prepainted(move |b, _, _| ADD.set(b.first().map(|b| b.center())))
+}
+pub(in crate::ios) fn toolbar(row: gpui::Div) -> gpui::Div {
+    row.on_children_prepainted(move |items, _, _| {
+        EXPAND.set(items.first().map(|b| b.center()));
+        KEEP.set(items.get(1).map(|b| b.center()));
+    })
 }
 fn gate(id: Uuid, tag: &str) -> std::path::PathBuf {
     storage::data().join(format!("qa-mq-gate-{tag}-{id}.ok"))
@@ -52,7 +60,8 @@ async fn finished(view: &View, expected: &str, cx: &mut Cx) -> Result<()> {
         let t = &w.tabs[w.active].thread;
         ensure!(
             t.record.turns.last().is_some_and(|(q, _)| q == expected) && t.queue.first().is_none(),
-            "missing {expected} · {} waiting · {:?} · {}",
+            "missing {:.52} · {} waiting · {:?} · {}",
+            expected,
             t.queue.entries.len(),
             t.queue.paused,
             w.notice
@@ -179,11 +188,13 @@ pub(super) async fn run(view: &View, stage: &str, id: Uuid, cx: &mut Cx) -> Resu
     start(view, "Interruption", id, cx).await?;
     view.update_in(cx, |w, win, cx| {
         w.compose_follow(None, false, win, cx);
-        w.input.update(cx, |e, cx| e.set_text("Immédiat", win, cx))
+        w.input
+            .update(cx, |e, cx| e.set_text("Priorité\nImmédiat", win, cx))
     })?;
+    key(view, "shift-alt-escape", cx).await?;
     key(view, "cmd-shift-enter", cx).await?;
     std::fs::remove_file(gate(id, "Interruption"))?;
-    finished(view, "Immédiat", cx).await?;
+    finished(view, "Priorité\nImmédiat", cx).await?;
 
     start(view, "Contexte", id, cx).await?;
     add(view, "Relis le fichier.", false, cx).await?;
@@ -275,14 +286,154 @@ pub(super) async fn run(view: &View, stage: &str, id: Uuid, cx: &mut Cx) -> Resu
         Ok(())
     })??;
     finished(view, "Après revue", cx).await?;
+    compose_multiline(view, mode, id, cx).await?;
     view.update_in(cx, |w, win, cx| w.thread_command("thread-private", win, cx))?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.tabs[w.active].thread.drafts[0].is_none(),
+            "private draft leak"
+        );
+        Ok(())
+    })??;
     start(view, "Privé", id, cx).await?;
-    add(view, "En mémoire", false, cx).await?;
+    add(view, "Suite privée\nEn mémoire", false, cx).await?;
     std::fs::remove_file(gate(id, "Privé"))?;
-    finished(view, "En mémoire", cx).await?;
+    finished(view, "Suite privée\nEn mémoire", cx).await?;
     view.read_with(cx, |w, _| -> Result<()> {
         let t = &w.tabs[w.active].thread;
         ensure!(t.private && t.record.revision == 0 && t.record.turns.len() == 2);
+        Ok(())
+    })??;
+    Ok(())
+}
+
+async fn compose_multiline(view: &View, mode: &str, id: Uuid, cx: &mut Cx) -> Result<()> {
+    const PREFIX: &str = "Explique ce code 🦀";
+    const CODE: &str = "    def état():\n        return 42";
+    const END: &str = "Propose un test.";
+    let expected = format!("{PREFIX}\n{CODE}\n{END}");
+    EXPAND.set(None);
+    KEEP.set(None);
+    let (keys, editor) = view.update_in(cx, |w, win, cx| -> Result<_> {
+        w.present(Form::Prompt(false), win, cx);
+        Ok((
+            EditorCommands::for_window(win).context("UIKit")?,
+            w.input.clone(),
+        ))
+    })??;
+    pause(cx, 480).await;
+    keys.insert_text(PREFIX)?;
+    keys.insert_text("\n")?;
+    pause(cx, 150).await;
+    let previous = view.update(cx, |w, cx| -> Result<_> {
+        ensure!(
+            w.input == editor && w.input.read(cx).text(cx) == format!("{PREFIX}\n"),
+            "Return submitted or ignored"
+        );
+        let previous = cx.read_from_clipboard();
+        cx.write_to_clipboard(ClipboardItem::new_string(CODE.into()));
+        Ok(previous)
+    })??;
+    let result = key(view, "cmd-shift-v", cx).await;
+    view.update(cx, |_, cx| {
+        cx.write_to_clipboard(previous.unwrap_or_else(|| ClipboardItem::new_string(String::new())))
+    })?;
+    result?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            w.input.read(cx).text(cx) == format!("{PREFIX}\n{CODE}"),
+            "raw paste: {:?}",
+            w.input.read(cx).text(cx)
+        );
+        Ok(())
+    })??;
+    key(view, "shift-enter", cx).await?;
+    keys.insert_text(END)?;
+    pause(cx, 160).await;
+    tap_control(view, &EXPAND, cx).await?;
+    pause(cx, 260).await;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            w.composer.as_ref().is_some_and(|s| s.expanded) && w.input == editor,
+            "touch expand"
+        );
+        ensure!(
+            editor.read(cx).text(cx) == expected,
+            "line break: {:?}",
+            editor.read(cx).text(cx)
+        );
+        Ok(())
+    })??;
+    capture("mq", mode, id, "expanded", cx).await?;
+    key(view, "shift-alt-escape", cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(
+            w.composer.as_ref().is_some_and(|s| !s.expanded),
+            "key collapse"
+        );
+        Ok(())
+    })??;
+    tap_control(view, &KEEP, cx).await?;
+    pause(cx, 180).await;
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        ensure!(
+            w.form.is_none() && w.tabs[w.active].thread.pending.is_none(),
+            "draft sent"
+        );
+        w.present(Form::Prompt(true), win, cx);
+        ensure!(w.input.read(cx).text(cx).is_empty(), "question in edit");
+        w.dismiss(win, cx);
+        w.present(Form::Prompt(false), win, cx);
+        ensure!(
+            editor == w.input && editor.read(cx).text(cx) == expected,
+            "lost draft"
+        );
+        Ok(())
+    })??;
+    pause(cx, 360).await;
+    capture("mq", mode, id, "draft", cx).await?;
+    key(view, "enter", cx).await?;
+    finished(view, &expected, cx).await?;
+    let long = format!("{}\nFin du bloc", "    valeur = 'é'\n".repeat(300));
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        w.present(Form::Prompt(false), win, cx);
+        ensure!(w.input.read(cx).text(cx).is_empty(), "sent draft restored");
+        for bad in [
+            "  \n\t".to_owned(),
+            "x".repeat(crate::thread_store::MAX_PROMPT + 1),
+        ] {
+            w.input.update(cx, |f, cx| f.set_text(bad.clone(), win, cx));
+            ensure!(
+                w.apply(win, cx).is_err() && w.input.read(cx).text(cx) == bad,
+                "bad prompt sent or lost"
+            );
+        }
+        w.input
+            .update(cx, |f, cx| f.set_text(long.clone(), win, cx));
+        Ok(())
+    })??;
+    key(view, "shift-alt-escape", cx).await?;
+    view.read_with(cx, |w, _| -> Result<()> {
+        ensure!(w.composer.as_ref().is_some_and(|s| s.expanded));
+        Ok(())
+    })??;
+    key(view, "enter", cx).await?;
+    view.read_with(cx, |w, cx| -> Result<()> {
+        ensure!(
+            w.form.is_none(),
+            "expanded send ignored · {} bytes · {}",
+            w.input.read(cx).text(cx).len(),
+            w.notice
+        );
+        Ok(())
+    })??;
+    finished(view, &long, cx).await?;
+    view.update_in(cx, |w, win, cx| -> Result<()> {
+        w.present(Form::Prompt(false), win, cx);
+        w.input
+            .update(cx, |f, cx| f.set_text("ne_pas_envoyer", win, cx));
+        w.keep_draft(win, cx);
+        ensure!(w.tabs[w.active].thread.drafts[0].is_some());
         Ok(())
     })??;
     Ok(())

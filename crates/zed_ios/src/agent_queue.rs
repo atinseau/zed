@@ -155,23 +155,22 @@ impl Workspace {
             return;
         }
         let mut edit = edit;
-        let mut text = String::new();
+        let mut text = None;
         if let Some(id) = message {
             let Some(entry) = t.queue.get(id) else { return };
-            text.clone_from(&entry.text);
+            text = Some(entry.text.clone());
             edit = entry.edit;
         }
-        self.present(
+        self.present_with_text(
             Form::Follow(Composer {
                 owner,
                 message,
                 edit,
             }),
+            text,
             win,
             cx,
         );
-        self.input
-            .update(cx, |field, cx| field.set_text(text, win, cx));
     }
 
     pub(super) fn submit_follow(
@@ -206,10 +205,7 @@ impl Workspace {
             message.is_none_or(|id| t.queue.get(id).is_some()),
             "Message retiré"
         );
-        ensure!(
-            !text.is_empty() && !text.contains(['\n', '\r']) && text.len() <= 4096,
-            "Saisissez une demande de 4 Kio maximum"
-        );
+        crate::thread_store::validate_prompt(&text)?;
         if now {
             self.send_at(self.active, text, edit, Dispatch::Immediate, cx)?;
             if let Some(id) = message {
@@ -237,7 +233,10 @@ impl Workspace {
     }
 
     pub(super) fn send_immediately(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).text(cx).trim().to_owned();
+        if !self.check_composer(cx) {
+            return;
+        }
+        let text = self.input.read(cx).text(cx);
         let result = match self.form.clone() {
             Some(Form::Follow(c)) => self.submit_follow(c, text, true, win, cx),
             Some(Form::Prompt(edit)) if !self.busy => self
@@ -315,7 +314,11 @@ pub(super) fn bind(cx: &mut App) {
     use gpui::KeyBinding;
     let panel = Some("DuoAgent");
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-enter", SendImmediately, Some("DuoComposer")),
+        KeyBinding::new(
+            "cmd-shift-enter",
+            SendImmediately,
+            Some("DuoComposer > Editor"),
+        ),
         KeyBinding::new("cmd-alt-shift-enter", SendNextQueuedMessage, panel),
         KeyBinding::new("cmd-ctrl-e", EditFirstQueuedMessage, panel),
         KeyBinding::new("cmd-shift-backspace", RemoveFirstQueuedMessage, panel),

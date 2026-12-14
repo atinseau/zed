@@ -17,6 +17,8 @@ mod repl_view;
 mod snippets_view;
 #[path = "task_view.rs"]
 mod task_view;
+#[path = "composer_view.rs"]
+mod composer_view;
 #[path = "queue_view.rs"]
 mod queue_view;
 #[path = "thread_search.rs"]
@@ -2916,30 +2918,7 @@ impl Workspace {
                 "Faire confiance"
             }
             Form::AgentProfile(..) => "Enregistrer",
-            Form::Follow(composer) => {
-                let name=self.tabs.get(self.active).map_or("",|t|t.tab_title());
-                prompt=prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).whitespace_normal()
-                    .child(format!("{name} · {} · {}",self.settings.model(), self.settings.endpoint())))
-                    .child(row().justify_between().child(label("Après la réponse")).child(button(cx,"send-now","fast_forward","Envoyer maintenant",BLUE,|w,win,cx|w.send_immediately(win,cx))));
-                if composer.message.is_some() {"Valider"}else{"Ajouter"}
-            }
-            Form::Prompt(_) => {
-                prompt = prompt.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
-                    format!(
-                            "Envoi à {} · {} et les derniers échanges",
-                            self.settings.endpoint(),
-                            match self
-                                .tabs
-                                .get(self.active)
-                                .map_or(0, |t| t.thread.attachments.len())
-                            {
-                                0 => "le fichier actif".to_owned(),
-                                count => format!("{} fichiers", count + 1),
-                            }
-                        ),
-                ));
-                "Envoyer"
-            }
+            Form::Follow(_) | Form::Prompt(_) => return self.composer_view(form, false, cx),
             Form::CloneUrl | Form::CloneName(_) | Form::RemoteName => "Suivant",
             Form::CloneConfirm(..) => "Cloner",
             Form::RemoteUrl(_) => "Ajouter",
@@ -3319,12 +3298,6 @@ impl Workspace {
                     )),
             );
         }
-        if matches!(form,Form::Follow(_) | Form::Prompt(_)) {
-            prompt=prompt.key_context("DuoComposer").capture_action(cx.listener(|w,_:&agent_queue::SendImmediately,win,cx|{
-                cx.stop_propagation();
-                w.send_immediately(win,cx);
-            }));
-        }
         let mut bar = row().gap_2();
         if !matches!(
             form,
@@ -3511,7 +3484,7 @@ impl Render for Workspace {
             .bg(rgb(TITLE))
             .border_b_1()
             .border_color(rgb(LINE));
-        if !rail && !top_nav {
+        if !rail && !top_nav && self.composer.is_none() {
             top = top.child(button(
                 cx,
                 "menu",
@@ -3861,11 +3834,13 @@ impl Render for Workspace {
                 Form::ActionFilter | Form::Recents | Form::QuickOpen | Form::Symbols | Form::Rename
             )
         );
-        if !closing
-            && !filtering
-            && let Some(form) = &self.form
-        {
-            surface = surface.child(self.form_view(form, cx));
+        let message_full = self.composer.as_ref().is_some_and(|s|s.expanded || compact);
+        if !closing && !filtering && let Some(form) = &self.form {
+            surface = surface.child(if form.composing() {
+                self.composer_view(form, compact, cx)
+            } else {
+                self.form_view(form, cx)
+            });
         }
         if self.cloning.is_some() || (!self.notice.is_empty() && !inline_notice) {
             surface = surface.child(self.notice_view(height, cx));
@@ -3888,7 +3863,9 @@ impl Render for Workspace {
                     .occlude(),
             );
         }
-        surface = surface.child(center);
+        if !message_full {
+            surface = surface.child(center);
+        }
 
         if top_nav {
             surface = div()
@@ -4774,6 +4751,9 @@ impl Render for Workspace {
                                 workspace.palette_key(key, window, cx);
                                 return;
                             }
+                        }
+                        if workspace.composer.is_some() && event.keystroke.modifiers != gpui::Modifiers::default() {
+                            return;
                         }
                         match event.keystroke.key.as_str() {
                             "enter" => {

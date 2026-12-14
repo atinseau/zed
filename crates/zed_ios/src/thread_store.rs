@@ -11,6 +11,16 @@ use uuid::Uuid;
 
 pub const PAGE: usize = 20;
 pub const MAX_TURNS: usize = 100;
+pub const MAX_PROMPT: usize = 32 * 1024;
+
+pub fn validate_prompt(text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!text.trim().is_empty(), "Saisissez une demande");
+    anyhow::ensure!(
+        text.len() <= MAX_PROMPT,
+        "Demande trop longue · 32 Kio maximum"
+    );
+    Ok(())
+}
 pub fn scope(project: &str, url: &str, model: &str) -> String {
     let mut hash = Sha256::new();
     for field in [project, url, model] {
@@ -228,10 +238,9 @@ impl Record {
                 && !self.path.is_empty()
                 && self.path.len() <= 4096
                 && (1..=MAX_TURNS).contains(&self.turns.len())
-                && self
-                    .turns
-                    .iter()
-                    .all(|(p, a)| p.len() <= 4096 && a.len() <= crate::agent_review::MAX_BYTES),
+                && self.turns.iter().all(
+                    |(p, a)| p.len() <= MAX_PROMPT && a.len() <= crate::agent_review::MAX_BYTES
+                ),
             "Conversation invalide ou trop longue"
         );
         Ok(())
@@ -451,6 +460,28 @@ mod tests {
         assert_eq!(saved.revision, 2);
         Ok(())
     }
+    #[test]
+    fn multiline_prompt_uses_utf8_bytes_and_survives_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.sqlite");
+        let key = scope("local:repo", "url", "model");
+        let mut r = Record::default();
+        for empty in ["", " \n\t", "\r\n"] {
+            assert!(validate_prompt(empty).is_err());
+        }
+        let text = format!("  é\n{}", "x".repeat(MAX_PROMPT - 5));
+        assert_eq!(text.len(), MAX_PROMPT);
+        validate_prompt(&text)?;
+        assert!(validate_prompt(&(text.clone() + "!")).is_err());
+        r.push("lib.rs", text.clone(), "OK".into());
+        Store::open(&path, key.clone())?.save(&r)?;
+        let db = Store::open(&path, key)?;
+        assert_eq!(db.get(&r.id)?.turns[0].0, text);
+        r.turns[0].0.push('!');
+        assert!(r.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn restart_scope_history_and_context() -> Result<()> {
         let dir = tempfile::tempdir()?;

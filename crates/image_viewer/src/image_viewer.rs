@@ -810,7 +810,10 @@ impl Render for ImageView {
             .on_action(cx.listener(Self::reset_zoom))
             .on_action(cx.listener(Self::fit_to_view))
             .on_action(cx.listener(Self::zoom_to_actual_size))
-            .on_action(cx.listener(Self::reveal_in_file_manager))
+            // GPUI cannot reveal a file in another app on iOS.
+            .when(!cfg!(target_os = "ios"), |el| {
+                el.on_action(cx.listener(Self::reveal_in_file_manager))
+            })
             .size_full()
             .relative()
             .bg(cx.theme().colors().editor_background)

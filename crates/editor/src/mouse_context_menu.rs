@@ -300,11 +300,14 @@ pub fn deploy_context_menu(
                 .action("Copy and Trim", Box::new(CopyAndTrim))
                 .action("Paste", Box::new(Paste))
                 .separator()
-                .action_disabled_when(
-                    !has_reveal_target,
-                    ui::utils::reveal_in_file_manager_label(false),
-                    Box::new(RevealInFileManager),
-                )
+                // GPUI cannot reveal a file in another app on iOS.
+                .when(!cfg!(target_os = "ios"), |builder| {
+                    builder.action_disabled_when(
+                        !has_reveal_target,
+                        ui::utils::reveal_in_file_manager_label(false),
+                        Box::new(RevealInFileManager),
+                    )
+                })
                 .when(is_markdown, |builder| {
                     builder.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                 })

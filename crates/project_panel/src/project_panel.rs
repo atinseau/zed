@@ -1207,14 +1207,14 @@ impl ProjectPanel {
                         menu.action("New File", Box::new(NewFile))
                             .action("New Folder", Box::new(NewDirectory))
                             .separator()
-                            .when(is_local, |menu| {
+                            // GPUI cannot reveal a file in another app or open it with the
+                            // default app on iOS.
+                            .when(is_local && !cfg!(target_os = "ios"), |menu| {
                                 menu.action(
                                     ui::utils::reveal_in_file_manager_label(is_remote),
                                     Box::new(RevealInFileManager),
                                 )
-                            })
-                            .when(is_local, |menu| {
-                                menu.action("Open in Default App", Box::new(OpenWithSystem))
+                                .action("Open in Default App", Box::new(OpenWithSystem))
                             })
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
@@ -7770,9 +7770,13 @@ impl Render for ProjectPanel {
                 .when(
                     project.is_local() || project.is_via_wsl_with_host_interop(cx),
                     |el| {
-                        el.on_action(cx.listener(Self::reveal_in_finder))
-                            .on_action(cx.listener(Self::open_system))
-                            .on_action(cx.listener(Self::open_in_terminal))
+                        // GPUI cannot reveal a file in another app or open it with the default
+                        // app on iOS.
+                        el.when(!cfg!(target_os = "ios"), |el| {
+                            el.on_action(cx.listener(Self::reveal_in_finder))
+                                .on_action(cx.listener(Self::open_system))
+                        })
+                        .on_action(cx.listener(Self::open_in_terminal))
                     },
                 )
                 .when(project.is_via_remote_server(), |el| {

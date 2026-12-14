@@ -627,7 +627,10 @@ impl EditorElement {
             register_action(editor, window, Editor::toggle_minimap);
         }
         register_action(editor, window, hover_popover::hover);
-        register_action(editor, window, Editor::reveal_in_finder);
+        // GPUI cannot reveal a file in another app on iOS.
+        if !cfg!(target_os = "ios") {
+            register_action(editor, window, Editor::reveal_in_finder);
+        }
         register_action(editor, window, Editor::copy_path);
         register_action(editor, window, Editor::copy_relative_path);
         register_action(editor, window, Editor::copy_file_name);

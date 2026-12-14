@@ -117,6 +117,7 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/project/src/environment.rs` | A local directory has an empty shell environment. | An app cannot spawn a shell. |
 | `crates/path`, `crates/sqlez`, `crates/util` (`PathList`), `crates/workspace`, `crates/editor`, `crates/terminal_view`, `crates/git_ui` | Paths inside the app container are stored relative to its root and resolved against the current root. | iOS moves the data container of the app at each installation or update. |
 | `crates/project_panel` | The "Trash" menu item is absent for local projects. | An iOS app has no trash for its files. |
+| `crates/project_panel`, `crates/editor`, `crates/image_viewer`, `crates/outline_panel`, `crates/workspace` (tab menu, file that cannot be opened), `crates/snippets_ui`, `crates/zed` | "Reveal in File Manager", "Open in Default App", `snippets: open folder` and `workspace: reveal log in file manager` are absent from menus, buttons and the command palette, and their key bindings do nothing. | `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, see below. |
 | `crates/workspace` | The error about a database changed by a newer version of Zed offers "Dismiss" instead of "Check for Updates". | The App Store updates the app. |
 | `crates/workspace/src/workspace.rs` (`client_side_decorations`) | The window content stays inside the safe area that GPUI reports, and the reserved areas show the title bar background. Desktop windows report no safe area, so nothing changes there. | The status bar, the camera housing and the home indicator cover parts of the screen. |
 | `crates/zed` (`zed.rs`, `app_menus.rs`) | The `install_cli` crate is not a dependency. The "Install CLI" menu item and the `cli: install cli binary` and `cli: register zed scheme` actions are absent. | An app cannot write to `/usr/local/bin`, and it declares its URL schemes in `Info.plist`. |
@@ -138,5 +139,5 @@ These iOS behaviors depend on GPUI, which Zed takes from `zed-industries/gpui`:
 
 - `PlatformInfo::is_mac` is false on iOS, so `Modifiers::secondary` and `Modifiers::secondary_key` in `gpui/src/platform/keystroke.rs` use Control instead of Command. With a hardware keyboard, Control-click goes to a definition where Command-click does on macOS.
 - `prompt_for_paths` and `prompt_for_new_path` of `gpui_platform_ios` fail with "not yet implemented", so Zed uses its own path prompt.
-- `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so the "Reveal in File Manager" and "Open in Default App" items of the project panel have no effect.
+- `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so Zed leaves out the actions that depend on them, listed above.
 - `gpui_platform_ios` connects one window scene with one window.

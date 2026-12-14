@@ -70,7 +70,10 @@ pub fn init(cx: &mut App) {
 
 fn register(workspace: &mut Workspace, _window: Option<&mut Window>, _: &mut Context<Workspace>) {
     workspace.register_action(configure_snippets);
-    workspace.register_action(open_folder);
+    // GPUI cannot open a folder in another app on iOS.
+    if !cfg!(target_os = "ios") {
+        workspace.register_action(open_folder);
+    }
 }
 
 fn configure_snippets(

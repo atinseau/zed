@@ -1805,10 +1805,13 @@ impl OutlinePanel {
 
         let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
             menu.context(self.focus_handle.clone())
-                .action(
-                    ui::utils::reveal_in_file_manager_label(false),
-                    Box::new(RevealInFileManager),
-                )
+                // GPUI cannot reveal a file in another app on iOS.
+                .when(!cfg!(target_os = "ios"), |menu| {
+                    menu.action(
+                        ui::utils::reveal_in_file_manager_label(false),
+                        Box::new(RevealInFileManager),
+                    )
+                })
                 .action("Open in Terminal", Box::new(OpenInTerminal))
                 .when(is_unfoldable, |menu| {
                     menu.action("Unfold Directory", Box::new(UnfoldDirectory))
@@ -5766,7 +5769,8 @@ impl Render for OutlinePanel {
             .on_action(cx.listener(Self::fold_directory))
             .on_action(cx.listener(Self::open_excerpts))
             .on_action(cx.listener(Self::open_excerpts_split))
-            .when(is_local, |el| {
+            // GPUI cannot reveal a file in another app on iOS.
+            .when(is_local && !cfg!(target_os = "ios"), |el| {
                 el.on_action(cx.listener(Self::reveal_in_finder))
             })
             .when(is_local || is_via_ssh, |el| {

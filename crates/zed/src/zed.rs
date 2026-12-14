@@ -229,10 +229,13 @@ pub fn init(cx: &mut App) {
             with_active_or_new_workspace(cx, |workspace, window, cx| {
                 open_log_file(workspace, window, cx);
             });
-        })
-        .on_action(|_: &workspace::RevealLogInFileManager, cx| {
-            cx.reveal_path(paths::log_file().as_path());
         });
+        // GPUI cannot reveal a file in another app on iOS.
+        if !cfg!(target_os = "ios") {
+            cx.on_action(|_: &workspace::RevealLogInFileManager, cx| {
+                cx.reveal_path(paths::log_file().as_path());
+            });
+        }
     }
 
     cx.on_action(|_: &zed_actions::OpenLicenses, cx| {

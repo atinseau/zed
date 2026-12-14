@@ -145,7 +145,8 @@ impl Render for InvalidItemView {
                                 .justify_center()
                                 .child(Label::new(self.error.clone()).size(LabelSize::Small)),
                         )
-                        .when(self.is_local, |contents| {
+                        // GPUI cannot open a file with the default app on iOS.
+                        .when(self.is_local && !cfg!(target_os = "ios"), |contents| {
                             contents.child(
                                 h_flex().justify_center().child(
                                     Button::new("open-with-system", "Open in Default App")

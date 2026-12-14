@@ -3410,7 +3410,8 @@ impl Pane {
                                         },
                                     )
                                 })
-                                .when(is_local, |menu| {
+                                // GPUI cannot reveal a file in another app on iOS.
+                                .when(is_local && !cfg!(target_os = "ios"), |menu| {
                                     menu.when_some(reveal_path, |menu, reveal_path| {
                                         menu.separator().entry(
                                             ui::utils::reveal_in_file_manager_label(is_remote),

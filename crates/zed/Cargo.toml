@@ -94,7 +94,6 @@ component_preview.workspace = true
 copilot.workspace = true
 copilot_chat.workspace = true
 copilot_ui.workspace = true
-crashes.workspace = true
 dap_adapters.workspace = true
 db.workspace = true
 debug_adapter_extension.workspace = true
@@ -232,6 +231,11 @@ ztracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true, features = ["user"] }
+
+# Crash reports on iOS come from MetricKit, and `minidump-writer` and
+# `crash-handler` have no iOS backend.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+crashes.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 etw_tracing.workspace = true

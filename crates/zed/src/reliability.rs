@@ -1,22 +1,14 @@
-use anyhow::{Context as _, Result};
-use client::{Client, telemetry::MINIDUMP_ENDPOINT};
+use anyhow::Result;
+use client::Client;
 use feature_flags::FeatureFlagAppExt;
-use futures::{AsyncReadExt, TryStreamExt};
-use gpui::{App, AppContext, Entity, TaskExt, WeakEntity};
-use http_client::{AsyncBody, HttpClient, Request};
+use gpui::{App, AppContext, Entity, WeakEntity};
 use project::{Project, worktree_store::WorktreeStoreDiagnostics};
-use proto::{CrashReport, GetCrashFilesResponse};
-use reqwest::{
-    Method,
-    multipart::{Form, Part},
-};
 use serde::Deserialize;
 use smol::stream::StreamExt;
 use std::{
     cell::RefCell,
     collections::HashSet,
     ffi::OsStr,
-    fs,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -24,6 +16,21 @@ use std::{
 use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use util::ResultExt;
 use workspace::WorkspaceStore;
+// Minidump uploads, absent on iOS.
+#[cfg(not(target_os = "ios"))]
+use {
+    anyhow::Context as _,
+    client::telemetry::MINIDUMP_ENDPOINT,
+    futures::{AsyncReadExt, TryStreamExt},
+    gpui::TaskExt,
+    http_client::{AsyncBody, HttpClient, Request},
+    proto::{CrashReport, GetCrashFilesResponse},
+    reqwest::{
+        Method,
+        multipart::{Form, Part},
+    },
+    std::fs,
+};
 
 mod hang_detection;
 
@@ -35,6 +42,8 @@ pub fn init(client: Arc<Client>, workspace_store: Entity<WorkspaceStore>, cx: &m
     start_memory_usage_logging(workspace_store, projects.clone(), cx);
 
     cx.on_flags_ready({
+        // Minidump uploads use `client` afterwards, except on iOS.
+        #[cfg_attr(target_os = "ios", expect(clippy::redundant_clone))]
         let client = client.clone();
         move |flags_ready, cx| {
             if flags_ready.is_staff {
@@ -48,6 +57,8 @@ pub fn init(client: Arc<Client>, workspace_store: Entity<WorkspaceStore>, cx: &m
     })
     .detach();
 
+    // Crash reports on iOS come from MetricKit, without minidumps.
+    #[cfg(not(target_os = "ios"))]
     if client.telemetry().diagnostics_enabled() {
         let client = client.clone();
         cx.background_spawn(async move {
@@ -56,44 +67,59 @@ pub fn init(client: Arc<Client>, workspace_store: Entity<WorkspaceStore>, cx: &m
         .detach()
     }
 
-    cx.observe_new(move |project: &mut Project, _, cx| {
+    cx.observe_new(move |_: &mut Project, _, cx| {
         projects.borrow_mut().push(cx.weak_entity());
-        let client = client.clone();
-
-        let Some(remote_client) = project.remote_client() else {
-            return;
-        };
-        remote_client.update(cx, |remote_client, cx| {
-            if !client.telemetry().diagnostics_enabled() {
-                return;
-            }
-            let request = remote_client
-                .proto_client()
-                .request(proto::GetCrashFiles {});
-            cx.background_spawn(async move {
-                let GetCrashFilesResponse { crashes } = request.await?;
-
-                let Some(endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
-                    return Ok(());
-                };
-                for CrashReport {
-                    metadata,
-                    minidump_contents,
-                } in crashes
-                {
-                    if let Some(metadata) = serde_json::from_str(&metadata).log_err() {
-                        upload_minidump(client.clone(), endpoint, minidump_contents, &metadata)
-                            .await
-                            .log_err();
-                    }
-                }
-
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
-        })
     })
     .detach();
+
+    // Minidumps are parsed with `crashes`, which is unavailable on iOS.
+    #[cfg(not(target_os = "ios"))]
+    cx.observe_new(move |project: &mut Project, _, cx| {
+        upload_remote_minidumps(&client, project, cx);
+    })
+    .detach();
+}
+
+#[cfg(not(target_os = "ios"))]
+fn upload_remote_minidumps(
+    client: &Arc<Client>,
+    project: &mut Project,
+    cx: &mut gpui::Context<Project>,
+) {
+    let client = client.clone();
+
+    let Some(remote_client) = project.remote_client() else {
+        return;
+    };
+    remote_client.update(cx, |remote_client, cx| {
+        if !client.telemetry().diagnostics_enabled() {
+            return;
+        }
+        let request = remote_client
+            .proto_client()
+            .request(proto::GetCrashFiles {});
+        cx.background_spawn(async move {
+            let GetCrashFilesResponse { crashes } = request.await?;
+
+            let Some(endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
+                return Ok(());
+            };
+            for CrashReport {
+                metadata,
+                minidump_contents,
+            } in crashes
+            {
+                if let Some(metadata) = serde_json::from_str(&metadata).log_err() {
+                    upload_minidump(client.clone(), endpoint, minidump_contents, &metadata)
+                        .await
+                        .log_err();
+                }
+            }
+
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    })
 }
 
 const MEMORY_USAGE_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -256,6 +282,7 @@ fn log_worktree_diagnostics(
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 pub async fn upload_previous_minidumps(client: Arc<Client>) -> anyhow::Result<()> {
     let Some(minidump_endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
         log::warn!("Minidump endpoint not set");
@@ -297,6 +324,7 @@ pub async fn upload_previous_minidumps(client: Arc<Client>) -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 async fn upload_minidump(
     client: Arc<Client>,
     endpoint: &str,
@@ -521,6 +549,7 @@ async fn upload_build_timings(_client: Arc<Client>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 trait FormExt {
     fn text_if_some(
         self,
@@ -529,6 +558,7 @@ trait FormExt {
     ) -> Self;
 }
 
+#[cfg(not(target_os = "ios"))]
 impl FormExt for Form {
     fn text_if_some(
         self,

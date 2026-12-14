@@ -22,6 +22,7 @@ use cli::FORCE_CLI_MODE_ENV_VAR_NAME;
 use client::{Client, ProxySettings, RefreshLlmTokenListener, UserStore, parse_zed_link};
 use collab_ui::channel_view::ChannelView;
 use collections::HashMap;
+#[cfg(not(target_os = "ios"))]
 use crashes::InitCrashHandler;
 use db::kvp::{GlobalKeyValueStore, KeyValueStore};
 use editor::Editor;
@@ -34,9 +35,11 @@ use futures::{
 };
 use git::GitHostingProviderRegistry;
 use git_ui::clone::clone_and_open;
+#[cfg(not(target_os = "ios"))]
+use gpui::block_on;
 use gpui::{
     App, AppContext, Application, AsyncApp, EntityId, QuitMode, Task, TaskExt, UpdateGlobal as _,
-    WindowHandle, block_on,
+    WindowHandle,
 };
 
 use gpui_tokio::Tokio;
@@ -52,6 +55,7 @@ use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
 use settings::{BaseKeymap, Settings, SettingsStore, watch_config_file};
+#[cfg(not(target_os = "ios"))]
 use smol::future::poll_once;
 use std::{
     cell::{Cell, RefCell},
@@ -83,7 +87,9 @@ use zed::{
     open_paths_with_positions,
 };
 
-use crate::zed::{CrashHandler, OpenRequestKind, eager_load_active_theme_and_icon_theme};
+#[cfg(not(target_os = "ios"))]
+use crate::zed::CrashHandler;
+use crate::zed::{OpenRequestKind, eager_load_active_theme_and_icon_theme};
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -231,6 +237,7 @@ fn main() {
     }
 
     // `zed --crash-handler` Makes zed operate in minidump crash handler mode
+    #[cfg(not(target_os = "ios"))]
     if let Some(socket) = &args.crash_handler {
         crashes::crash_server(socket.as_path(), paths::logs_dir().clone());
         return;
@@ -359,6 +366,7 @@ fn main() {
     let installation_id = app
         .background_executor()
         .spawn(installation_id(KeyValueStore::from_app_db(&app_db)));
+    #[cfg(not(target_os = "ios"))]
     let background_executor = app.background_executor();
 
     let (open_listener, mut open_rx) = OpenListener::new();
@@ -383,6 +391,12 @@ fn main() {
             use zed::mac_only_instance::*;
             ensure_only_instance() != IsOnlyInstance::Yes
         }
+
+        // iOS never runs two instances of the same app.
+        #[cfg(target_os = "ios")]
+        {
+            false
+        }
     };
     if failed_single_instance_check {
         println!("zed is already running");
@@ -390,14 +404,18 @@ fn main() {
     }
 
     let session_id = Uuid::new_v4().to_string();
+    // The crash handler takes `session_id` afterwards, except on iOS.
+    #[cfg_attr(target_os = "ios", expect(clippy::redundant_clone))]
     let session = app.background_executor().spawn(Session::new(
         session_id.clone(),
         KeyValueStore::from_app_db(&app_db),
     ));
 
+    #[cfg(not(target_os = "ios"))]
     let should_install_crash_handler =
         client::telemetry::should_install_crash_handler(*release_channel::RELEASE_CHANNEL);
 
+    #[cfg(not(target_os = "ios"))]
     let crash_handler = if should_install_crash_handler {
         Some(
             app.background_executor().spawn(crashes::init(
@@ -592,6 +610,7 @@ fn main() {
             session.id().to_owned(),
             cx,
         );
+        #[cfg(not(target_os = "ios"))]
         cx.subscribe(&user_store, {
             let telemetry = telemetry.clone();
             move |_, evt: &client::user::Event, cx| match evt {
@@ -841,6 +860,7 @@ fn main() {
         let menus = app_menus(cx);
         cx.set_menus(menus);
 
+        #[cfg(not(target_os = "ios"))]
         if let Some(mut crash_handler) = crash_handler {
             let crash_handler2 = block_on(poll_once(&mut crash_handler));
             match crash_handler2 {
@@ -2195,6 +2215,7 @@ struct Args {
 
     /// Used for recording minidumps on crashes by having Zed run a separate
     /// process communicating over a socket.
+    #[cfg(not(target_os = "ios"))]
     #[arg(long, hide = true)]
     crash_handler: Option<PathBuf>,
 

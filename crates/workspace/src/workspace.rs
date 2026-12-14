@@ -4966,8 +4966,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut did_focus_panel = false;
+        // A panel in a closed dock can hold the focus, for example when its dock closed
+        // without moving the focus. Toggling it then shows it instead of unfocusing it.
+        let panel_visible = self.all_docks().iter().any(|dock| {
+            let dock = dock.read(cx);
+            dock.is_open()
+                && dock.active_panel_index().is_some()
+                && dock.active_panel_index() == dock.panel_index_for_type::<T>()
+        });
         self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+            did_focus_panel =
+                !panel_visible || !panel.panel_focus_handle(cx).contains_focused(window, cx);
             did_focus_panel
         });
 
@@ -16179,6 +16188,36 @@ mod tests {
             let (top, nested) = nested_axis(workspace);
             assert_eq!(*top.flexes.lock(), vec![1.0; top.members.len()]);
             assert_eq!(*nested.flexes.lock(), vec![1.0; nested.members.len()]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_panel_focus_opens_closed_dock_holding_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+
+        // The dock closes without moving the focus out of its panel.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .right_dock()
+                .update(cx, |dock, cx| dock.set_open(false, window, cx));
+            assert!(panel.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.toggle_panel_focus::<TestPanel>(window, cx));
+            assert!(workspace.right_dock().read(cx).is_open());
+            assert!(panel.read(cx).focus_handle(cx).is_focused(window));
         });
     }
 

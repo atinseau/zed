@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabPosition,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, ScrollAxes, Scrollbars, Tab,
+    TabBar, TabPosition, Tooltip, WithScrollbar, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -3647,7 +3647,7 @@ impl Pane {
                             .border_color(cx.theme().colors().border)
                     })
             }))
-            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
+            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, window, cx));
         tab_bar.into_any_element()
     }
 
@@ -3686,6 +3686,7 @@ impl Pane {
                 TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
                     unpinned_tabs,
                     tab_count,
+                    window,
                     cx,
                 )),
             )
@@ -3696,10 +3697,12 @@ impl Pane {
         &mut self,
         unpinned_tabs: Vec<AnyElement>,
         tab_count: usize,
+        window: &mut Window,
         cx: &mut Context<Pane>,
-    ) -> impl IntoElement {
-        h_flex()
+    ) -> AnyElement {
+        let tabs = h_flex()
             .id("unpinned tabs")
+            .debug_selector(|| "pane-unpinned-tabs".into())
             .overflow_x_scroll()
             .w_full()
             .track_scroll(&self.tab_bar_scroll_handle)
@@ -3707,7 +3710,23 @@ impl Pane {
                 this.suppress_scroll = true;
             }))
             .children(unpinned_tabs)
-            .child(self.render_tab_bar_drop_target(tab_count, cx))
+            .child(self.render_tab_bar_drop_target(tab_count, cx));
+        // A coarse pointer, such as a finger, has no scroll wheel to find the tabs out of
+        // sight, so a scrollbar shows them.
+        if window.primary_pointer_is_coarse() {
+            div()
+                .w_full()
+                .child(tabs)
+                .custom_scrollbars(
+                    Scrollbars::always_visible(ScrollAxes::Horizontal)
+                        .tracked_scroll_handle(&self.tab_bar_scroll_handle),
+                    window,
+                    cx,
+                )
+                .into_any_element()
+        } else {
+            tabs.into_any_element()
+        }
     }
 
     fn render_tab_bar_drop_target(
@@ -4329,7 +4348,12 @@ fn default_render_tab_bar_buttons(
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
+    // A coarse pointer, such as a finger, moves the focus away from the pane more often than
+    // a mouse, and the buttons would then disappear from under it. Panes keep them there.
+    if !window.primary_pointer_is_coarse()
+        && !pane.has_focus(window, cx)
+        && !pane.context_menu_focused(window, cx)
+    {
         return (None, None);
     }
     let (can_clone, can_split_move) = match pane.active_item() {
@@ -4340,6 +4364,7 @@ fn default_render_tab_bar_buttons(
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
     let right_children = h_flex()
+        .debug_selector(|| "pane-tab-bar-buttons".into())
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
         .child(
@@ -5126,6 +5151,7 @@ mod tests {
     use super::*;
     use crate::{
         Member,
+        dock::{DockPosition, test::TestPanel},
         item::test::{TestItem, TestProjectItem},
     };
     use gpui::{
@@ -7390,6 +7416,88 @@ mod tests {
             new_file_dispatched.get(),
             "Double-clicking pinned tab bar empty space should dispatch the new file action"
         );
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_buttons_stay_without_focus_for_a_coarse_pointer(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        set_labeled_items(&pane, ["A*"], cx);
+
+        let tab_bar_buttons = |cx: &mut VisualTestContext| {
+            // The pane learns about focus changes when the window draws, then draws again.
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("pane-tab-bar-buttons")
+        };
+
+        pane.update_in(cx, |pane, window, cx| {
+            window.focus(&pane.focus_handle(cx), cx)
+        });
+        assert!(tab_bar_buttons(cx).is_some());
+
+        // With a mouse, the buttons show in the focused pane only.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+        });
+        assert!(tab_bar_buttons(cx).is_none());
+
+        // A finger moves the focus around more often, so the buttons stay.
+        cx.simulate_primary_pointer_change(true);
+        assert!(tab_bar_buttons(cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_shows_a_scrollbar_for_a_coarse_pointer(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        cx.simulate_resize(size(px(400.), px(600.)));
+        set_labeled_items(
+            &pane,
+            ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L*"],
+            cx,
+        );
+
+        // Scrollbar thumbs are the only thin quads in the tab bar.
+        let thin_quads_in_tab_bar = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let tabs = cx
+                .debug_bounds("pane-unpinned-tabs")
+                .expect("tab bar bounds");
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| {
+                        let height = quad.bounds.size.height.0 / scale;
+                        let origin = gpui::point(
+                            px(quad.bounds.origin.x.0 / scale),
+                            px(quad.bounds.origin.y.0 / scale),
+                        );
+                        height > 0. && height <= 8. && tabs.contains(&origin)
+                    })
+                    .count()
+            })
+        };
+
+        assert_eq!(thin_quads_in_tab_bar(cx), 0);
+        // Show the scrollbar at once, without its fade-in animation.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_primary_pointer_change(true);
+        assert!(thin_quads_in_tab_bar(cx) > 0);
     }
 
     #[gpui::test]

@@ -449,6 +449,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     ios::layout::init(cx);
     #[cfg(target_os = "ios")]
     ios::back_button::init(cx);
+    #[cfg(target_os = "ios")]
+    ios::navigation_bar::init(cx);
 
     cx.observe_new(|_multi_workspace: &mut MultiWorkspace, window, cx| {
         let Some(window) = window else {

@@ -1,12 +1,16 @@
 use documented::Documented;
 use gpui::{
     AnyElement, AnyView, ClickEvent, CursorStyle, DefiniteLength, FocusHandle, Hsla, Length,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, Rems, Role, StyleRefinement,
-    Toggled, relative, transparent_black,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, Pixels, Rems, Role,
+    StyleRefinement, Toggled, px, relative, size, transparent_black,
 };
 use smallvec::SmallVec;
 
 use crate::{DynamicSpacing, ElevationIndex, prelude::*};
+
+/// The smallest target that a button gives a coarse pointer, such as a finger. Apple's Human
+/// Interface Guidelines recommend 44 points.
+const MIN_TOUCH_TARGET: Pixels = px(44.);
 
 /// A trait for buttons that can be Selected. Enables setting the [`ButtonStyle`] of a button when it is selected.
 pub trait SelectableButton: Toggleable {
@@ -755,7 +759,7 @@ impl ParentElement for ButtonLike {
 }
 
 impl RenderOnce for ButtonLike {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = self
             .selected_style
             .filter(|_| self.selected)
@@ -774,6 +778,12 @@ impl RenderOnce for ButtonLike {
         self.base
             .h_flex()
             .id(self.id.clone())
+            // A finger needs a larger target than a mouse pointer. Buttons take touches around
+            // them up to the size that Apple's Human Interface Guidelines recommend, without
+            // growing, and their neighbors keep the touches that land on them.
+            .when(window.primary_pointer_is_coarse(), |this| {
+                this.min_touch_target(size(MIN_TOUCH_TARGET, MIN_TOUCH_TARGET))
+            })
             .role(self.aria_role.unwrap_or(Role::Button))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             .when_some(self.aria_keyshortcuts, |this, keyshortcuts| {
@@ -998,5 +1008,58 @@ impl Component for ButtonLike {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{Modifiers, Render, TestAppContext, VisualTestContext, point, size};
+
+    use super::*;
+
+    /// A 16 point button at (100, 100) that counts its clicks.
+    struct SmallButtonView(Rc<Cell<usize>>);
+
+    impl Render for SmallButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.0.clone();
+            div().size_full().relative().child(
+                div().absolute().top(px(100.)).left(px(100.)).child(
+                    ButtonLike::new("button")
+                        .size(ButtonSize::None)
+                        .child(div().size(px(16.)))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_coarse_pointers_get_larger_targets(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(400.), px(400.)), {
+            let clicks = clicks.clone();
+            |_, _| SmallButtonView(clicks)
+        });
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 12 points above the center of the button, outside of it.
+        let beside = point(px(108.), px(96.));
+        cx.simulate_click(beside, Modifiers::none());
+        assert_eq!(clicks.get(), 0, "a mouse needs to hit the button");
+
+        cx.simulate_primary_pointer_change(true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_click(beside, Modifiers::none());
+        assert_eq!(clicks.get(), 1, "a finger hits the larger target");
     }
 }

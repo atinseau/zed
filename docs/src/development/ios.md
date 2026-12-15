@@ -208,12 +208,12 @@ A dock closed for space stays open for the user. `Workspace::capture_dock_state`
 
 ### The vertical bar
 
-From iOS 27.1, an iPhone Duo shows the status bar and the navigation bar of a window in a vertical bar on its side, which the safe area of the window reserves. Zed puts the following there.
+From iOS 27.1, an iPhone Duo shows the status bar and the navigation bar of a window in a vertical bar on its side, which the safe area of the window reserves. Without a vertical bar, as on an unfolded Duo in portrait or on other iPhones, iOS shows the same navigation bar at the top of the window, in the row of the status bar when it fits, and the safe area includes it. Zed puts the following in the navigation bar.
 
 - The back button, the leading item of the navigation bar, from `crates/zed/src/zed/ios/back_button.rs`.
 - In workspace windows, buttons for the command palette, the file finder and the tab switcher, from `crates/zed/src/zed/ios/navigation_bar.rs`.
 - In every window, a "More" button that GPUI adds after them. It opens the application menus of `crates/zed/src/zed/app_menus.rs` as a native menu, so every menu command can be reached by touch.
-- Below these items, the panel buttons, which the workspace shows in a rail along the reserved edge. `WindowInsets::bar_items` tells the rail where the items of the navigation bar end, and the rail scrolls when its buttons do not fit below them, as in a folded Duo.
+- Below these items, the panel buttons, which the workspace shows in a rail along the reserved edge. `WindowInsets::bar_items` tells the rail where the items of the navigation bar are, and the rail scrolls when its buttons do not fit below them, as in a folded Duo. At the top of the window, the rail takes the band above the items of the navigation bar, if it is thick enough. Otherwise, as on an unfolded Duo in portrait, the panel buttons stay in the status bar.
 
 ### Touch
 
@@ -273,6 +273,6 @@ These iOS behaviors depend on GPUI, which Zed takes from `zed-industries/gpui`:
 - `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so Zed leaves out the actions that depend on them, listed above.
 - `gpui_platform_ios` connects one window scene with one window.
 - `gpui_platform_ios` reports no key events. Its views implement neither `pressesBegan:` and `pressesEnded:` nor `keyCommands`, so a hardware keyboard reaches Zed only as text input, through `insertText:` and `deleteBackward` of its `UIKeyInput` view, and only while a text input has the focus. Key bindings never run: Command and Control shortcuts such as ⌘S or ⌘⇧P, Escape, the arrow keys and every other key that the keymap binds. Return arrives as a line break, which editors handle as enter, see above.
-- `set_menus` of `gpui_platform_ios` shows the application menus only behind the "More" item of the navigation bar, which iOS shows in the vertical bar. iPhones without a vertical bar hide the navigation bar, so the menus, the back button and the buttons of the command palette, the file finder and the tab switcher do not appear there. The menus do not show key bindings, since a hardware keyboard cannot run them.
+- `set_menus` of `gpui_platform_ios` shows the application menus only behind the "More" item of the navigation bar.
 - `App::set_window_appearance` does nothing on iOS, so the system interface of the window, such as the software keyboard, follows the system appearance and not the theme. Zed sets the status bar style through `gpui_platform_ios::ios::set_status_bar_style`, which `gpui_platform` does not re-export.
 - Text elements report their unwrapped width as their minimum content width, unlike CSS, where the minimum is the longest word. A flexible element with text therefore cannot become narrower than its longest line unless its minimum width is zero or it clips its overflow.

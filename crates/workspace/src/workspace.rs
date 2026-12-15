@@ -13141,13 +13141,16 @@ impl RailSide {
 }
 
 /// Returns the thickest edge of the safe area of `window` that holds a rail, if any. The
-/// bottom edge is left to the home indicator. Desktop windows have no safe area insets.
+/// bottom edge is left to the home indicator. On the top edge, the rail only takes the band
+/// above the items of a navigation bar, see [`rail_strip`]. Desktop windows have no safe area
+/// insets.
 pub fn rail_side(window: &Window) -> Option<RailSide> {
-    let safe_area = window.insets().safe_area;
+    let insets = window.insets();
+    let safe_area = insets.safe_area;
     [
         (RailSide::Left, safe_area.left),
         (RailSide::Right, safe_area.right),
-        (RailSide::Top, safe_area.top),
+        (RailSide::Top, top_band_above_bar_items(&insets)),
     ]
     .into_iter()
     .filter(|(_, thickness)| *thickness >= MIN_RAIL_THICKNESS)
@@ -13159,6 +13162,40 @@ pub fn rail_side(window: &Window) -> Option<RailSide> {
         },
     )
     .map(|(side, _)| side)
+}
+
+/// The part of the top edge of the safe area above the items that a navigation bar shows there,
+/// such as when iOS shows it below the status bar.
+fn top_band_above_bar_items(insets: &gpui::WindowInsets) -> Pixels {
+    insets
+        .bar_items
+        .iter()
+        .map(|bounds| bounds.top())
+        .filter(|top| *top < insets.safe_area.top)
+        .fold(insets.safe_area.top, Pixels::min)
+}
+
+/// The area of `window` that the rail on `side` takes. The side edges end above the software
+/// keyboard, and the top edge ends above the items of a navigation bar.
+pub fn rail_strip(side: RailSide, window: &Window) -> Bounds<Pixels> {
+    let insets = window.insets();
+    let safe_area = insets.safe_area;
+    let viewport = window.viewport_size();
+    let height_above_keyboard = viewport.height - insets.ime.bottom.max(Pixels::ZERO);
+    match side {
+        RailSide::Left => Bounds::new(
+            point(Pixels::ZERO, Pixels::ZERO),
+            size(safe_area.left, height_above_keyboard),
+        ),
+        RailSide::Right => Bounds::new(
+            point(viewport.width - safe_area.right, Pixels::ZERO),
+            size(safe_area.right, height_above_keyboard),
+        ),
+        RailSide::Top => Bounds::new(
+            point(Pixels::ZERO, Pixels::ZERO),
+            size(viewport.width, top_band_above_bar_items(&insets)),
+        ),
+    }
 }
 
 /// Keeps the window content out of the areas that the system reserves, such as the
@@ -13181,13 +13218,14 @@ fn inset_by_safe_area(
         return content.into_any_element();
     }
     let rail = rail.zip(rail_side(window)).map(|(rail, side)| {
-        let strip = div().absolute().top_0();
-        match side {
-            RailSide::Left => strip.left_0().bottom(keyboard).w(safe_area.left),
-            RailSide::Right => strip.right_0().bottom(keyboard).w(safe_area.right),
-            RailSide::Top => strip.left_0().w_full().h(safe_area.top),
-        }
-        .child(rail)
+        let strip = rail_strip(side, window);
+        div()
+            .absolute()
+            .left(strip.left())
+            .top(strip.top())
+            .w(strip.size.width)
+            .h(strip.size.height)
+            .child(rail)
     });
     div()
         .relative()
@@ -13209,9 +13247,12 @@ fn inset_by_safe_area(
 fn render_rail(side: RailSide, items: AnyElement, window: &mut Window, cx: &mut App) -> AnyElement {
     let insets = window.insets();
     let safe_area = insets.safe_area;
+    // The bar items in the rail's strip, such as those of the vertical bar of an iPhone Duo.
+    let strip = rail_strip(side, window);
     let bar_items_end = insets
         .bar_items
         .iter()
+        .filter(|bounds| bounds.intersects(&strip))
         .map(|bounds| match side.axis() {
             Axis::Vertical => bounds.bottom(),
             Axis::Horizontal => bounds.right(),
@@ -15917,6 +15958,48 @@ mod tests {
         assert!(status_bar.bottom() <= px(669. - 300.));
         assert!(status_bar.bottom() > px(669. - 300. - 30.));
         assert_eq!(rail.bottom(), px(669. - 300.));
+    }
+
+    #[gpui::test]
+    async fn test_top_rail_stays_above_the_navigation_bar(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(669.), px(951.)));
+
+        let rail_with_insets = |cx: &mut VisualTestContext, top: Pixels, bar_top: Pixels| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area: Edges {
+                    top,
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                // A back button on the left, and the buttons of the app on the right.
+                bar_items: vec![
+                    Bounds::new(gpui::point(px(16.), bar_top), gpui::size(px(38.), px(38.))),
+                    Bounds::new(
+                        gpui::point(px(480.), bar_top),
+                        gpui::size(px(170.), px(38.)),
+                    ),
+                ],
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("workspace-rail")
+        };
+
+        // An unfolded iPhone Duo in portrait shows the navigation bar below its status bar,
+        // which leaves room for the rail above the bar.
+        let rail = rail_with_insets(cx, px(128.), px(84.)).expect("rail bounds");
+        assert_eq!(rail.origin, gpui::point(px(0.), px(0.)));
+        assert_eq!(rail.size, gpui::size(px(669.), px(84.)));
+
+        // The status bar of other iPhones leaves no room for a rail.
+        assert_eq!(rail_with_insets(cx, px(109.), px(62.)), None);
     }
 
     #[gpui::test]

@@ -43,8 +43,8 @@ use ui::{
 
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
-    AppState, MultiWorkspace, OpenOptions, OpenVisible, Workspace, WorkspaceSettings,
-    client_side_decorations,
+    AppState, GoBack, MultiWorkspace, OpenOptions, OpenVisible, Workspace, WorkspaceSettings,
+    client_side_decorations_with_navigation,
 };
 use zed_actions::{
     AGENT_SKILLS_SETTINGS_PATH, OpenProjectSettings, OpenSettings, OpenSettingsAt,
@@ -72,6 +72,28 @@ const CONTENT_GROUP_TAB_INDEX: isize = 5;
 
 const SIDEBAR_WIDTH: Pixels = px(226.);
 const CONTENT_MIN_WIDTH: Pixels = px(400.);
+
+/// What a narrow settings window shows. A window narrower than [`SIDEBAR_WIDTH`] plus
+/// [`CONTENT_MIN_WIDTH`], like a phone screen, shows the navigation or a page instead of
+/// both side by side, and lays out each setting on several lines.
+///
+/// The page comes first, so that a window that becomes narrow keeps the page and the input
+/// that the user is working in. [`GoBack`] leads from the page to the navigation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NarrowView {
+    Navigation,
+    #[default]
+    Page,
+}
+
+/// Whether `window` is too narrow to show the navigation and a page side by side. The
+/// window's minimum size prevents this on desktops, where a tiling window manager can
+/// still ignore it.
+fn is_narrow(window: &Window) -> bool {
+    let safe_area = window.insets().safe_area;
+    window.viewport_size().width - safe_area.left - safe_area.right
+        < SIDEBAR_WIDTH + CONTENT_MIN_WIDTH
+}
 
 actions!(
     settings_editor,
@@ -769,6 +791,7 @@ fn open_settings_editor_to_page(
             window,
             cx,
         );
+        settings_window.narrow_view = NarrowView::Page;
     });
 }
 
@@ -1006,6 +1029,11 @@ pub struct SettingsWindow {
     current_file: SettingsUiFile,
     pages: Vec<SettingsPage>,
     sub_page_stack: Vec<SubPage>,
+    /// Whether the window was too narrow to show the navigation and a page side by side when
+    /// it last rendered. See [`is_narrow`].
+    narrow: bool,
+    /// Which of the navigation and the page the window shows while it is narrow.
+    narrow_view: NarrowView,
     opening_link: bool,
     search_bar: Entity<Editor>,
     search_task: Option<Task<()>>,
@@ -1256,26 +1284,27 @@ impl SettingsPageItem {
 
                 v_flex()
                     .group("setting-item")
-                    .px_8()
+                    .px(settings_window.content_horizontal_padding())
                     .child(field_with_padding)
                     .when(bottom_border, |this| this.child(Divider::horizontal()))
                     .into_any_element()
             }
             SettingsPageItem::SubPageLink(sub_page_link) => v_flex()
                 .group("setting-item")
-                .px_8()
+                .px(settings_window.content_horizontal_padding())
                 .child(
                     h_flex()
                         .id(sub_page_link.title.clone())
                         .w_full()
                         .min_w_0()
                         .justify_between()
+                        .when(settings_window.narrow, stack_setting_row)
                         .map(apply_padding)
                         .child(
                             v_flex()
                                 .relative()
                                 .w_full()
-                                .max_w_1_2()
+                                .when(!settings_window.narrow, |this| this.max_w_1_2())
                                 .child(Label::new(sub_page_link.title.clone()))
                                 .when_some(
                                     sub_page_link.description.as_ref(),
@@ -1361,11 +1390,15 @@ impl SettingsPageItem {
                     .child(
                         div()
                             .group("setting-item")
-                            .px_8()
+                            .px(settings_window.content_horizontal_padding())
                             .child(discriminant_element.when(has_sub_fields, |this| this.pb_4())),
                     )
                     .when(!has_sub_fields && bottom_border, |this| {
-                        this.child(h_flex().px_8().child(Divider::horizontal()))
+                        this.child(
+                            h_flex()
+                                .px(settings_window.content_horizontal_padding())
+                                .child(Divider::horizontal()),
+                        )
                     });
 
                 if rendered_ok {
@@ -1381,7 +1414,7 @@ impl SettingsPageItem {
                         content = content.child(
                             raw_field
                                 .group("setting-sub-item")
-                                .mx_8()
+                                .mx(settings_window.content_horizontal_padding())
                                 .p_4()
                                 .border_t_1()
                                 .when(is_last_sub_field, |this| this.border_b_1())
@@ -1399,19 +1432,20 @@ impl SettingsPageItem {
             }
             SettingsPageItem::ActionLink(action_link) => v_flex()
                 .group("setting-item")
-                .px_8()
+                .px(settings_window.content_horizontal_padding())
                 .child(
                     h_flex()
                         .id(action_link.title.clone())
                         .w_full()
                         .min_w_0()
                         .justify_between()
+                        .when(settings_window.narrow, stack_setting_row)
                         .map(apply_padding)
                         .child(
                             v_flex()
                                 .relative()
                                 .w_full()
-                                .max_w_1_2()
+                                .when(!settings_window.narrow, |this| this.max_w_1_2())
                                 .child(Label::new(action_link.title.clone()))
                                 .when_some(
                                     action_link.description.as_ref(),
@@ -1451,6 +1485,12 @@ impl SettingsPageItem {
     }
 }
 
+/// Puts the control of a setting row below its title and description, in a narrow window
+/// where they would not fit side by side.
+fn stack_setting_row<E: Styled>(row: E) -> E {
+    row.flex_col().items_start().gap_2()
+}
+
 /// Shared layout for both JSON-backed and non-JSON-backed setting items.
 ///
 /// Renders title + description on the left, control on the right, with
@@ -1474,11 +1514,12 @@ fn render_settings_item_layout(
         .id(title)
         .min_w_0()
         .justify_between()
+        .when(settings_window.narrow, stack_setting_row)
         .child(
             v_flex()
                 .relative()
                 .w_full()
-                .max_w_2_3()
+                .when(!settings_window.narrow, |this| this.max_w_2_3())
                 .min_w_0()
                 .child(
                     h_flex()
@@ -2045,6 +2086,8 @@ impl SettingsWindow {
             project_setting_file_buffers: HashMap::default(),
             pages: vec![],
             sub_page_stack: vec![],
+            narrow: false,
+            narrow_view: NarrowView::default(),
             opening_link: false,
             navbar_entries: vec![],
             navbar_entry: 0,
@@ -2933,6 +2976,7 @@ impl SettingsWindow {
             .w_full()
             .gap_1()
             .justify_between()
+            .when(self.narrow, |this| this.flex_wrap())
             .track_focus(&self.files_focus_handle)
             .tab_group()
             .tab_index(HEADER_GROUP_TAB_INDEX)
@@ -3254,13 +3298,19 @@ impl SettingsWindow {
                     cx,
                 );
             }))
-            .w(SIDEBAR_WIDTH)
+            .map(|this| {
+                if self.narrow {
+                    this.flex_1().min_w_0()
+                } else {
+                    this.w(SIDEBAR_WIDTH)
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(cx.theme().colors().border)
+                }
+            })
             .h_full()
             .p_2p5()
             .when(cfg!(target_os = "macos"), |this| this.pt_10())
-            .flex_none()
-            .border_r_1()
-            .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().panel_background)
             .child(self.render_search(window, cx))
             .child(
@@ -3373,6 +3423,9 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.open_navbar_entry_page(navbar_entry_index);
+        if focus_content {
+            self.narrow_view = NarrowView::Page;
+        }
         cx.notify();
 
         let mut handle_to_focus = None;
@@ -3673,7 +3726,7 @@ impl SettingsWindow {
             let render_item = cx.processor(move |settings_window, index, window, cx| {
                 if index == 0 {
                     return div()
-                        .px_8()
+                        .px(settings_window.content_horizontal_padding())
                         .when(settings_window.sub_page_stack.is_empty(), |element| {
                             element.when_some(root_nav_label, |element, title| {
                                 element
@@ -3884,6 +3937,7 @@ impl SettingsWindow {
                 .w_full()
                 .min_w_0()
                 .justify_between()
+                .when(self.narrow, |this| this.flex_wrap().gap_y_2())
                 .child(
                     h_flex()
                         .min_w_0()
@@ -4178,7 +4232,7 @@ impl SettingsWindow {
             .bg(cx.theme().colors().editor_background)
             .child(
                 v_flex()
-                    .px_8()
+                    .px(self.content_horizontal_padding())
                     .gap_2()
                     .child(page_header)
                     .child(warning_banner)
@@ -4403,6 +4457,7 @@ impl SettingsWindow {
         self.sandbox_host_validation_error = None;
         self.sub_page_stack
             .push(SubPage::new(sub_page_link, section_header));
+        self.narrow_view = NarrowView::Page;
         self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -4577,6 +4632,55 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Moves the focus into the part of a narrow window that shows, when it was in the part
+    /// that hides, such as the search bar of the navigation. Without it, nothing in the window
+    /// would have the focus, and actions such as [`GoBack`] would not reach the window.
+    fn focus_narrow_view(&self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        match self.narrow_view {
+            NarrowView::Page => {
+                let content = self.content_focus_handle.focus_handle(cx);
+                if !content.contains_focused(window, cx) {
+                    content.focus(window, cx);
+                }
+            }
+            NarrowView::Navigation => {
+                if !self
+                    .navbar_focus_handle
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+                    && !self
+                        .search_bar
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                {
+                    self.focus_and_scroll_to_nav_entry(self.navbar_entry, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Whether [`GoBack`] leaves the open sub-page, or the page of a narrow window for the
+    /// navigation.
+    fn can_go_back(&self) -> bool {
+        !self.sub_page_stack.is_empty() || (self.narrow && self.narrow_view == NarrowView::Page)
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        if !self.sub_page_stack.is_empty() {
+            self.pop_sub_page(window, cx);
+        } else if self.narrow && self.narrow_view == NarrowView::Page {
+            self.narrow_view = NarrowView::Navigation;
+            self.focus_and_scroll_to_nav_entry(self.navbar_entry, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The space on each side of the page, which a narrow window reduces to leave room to the
+    /// settings.
+    fn content_horizontal_padding(&self) -> Rems {
+        if self.narrow { rems(1.) } else { rems(2.) }
+    }
+
     fn retry_llm_provider_authentication(&self, cx: &mut Context<Self>) {
         if self.sub_page_stack.last().is_some_and(|sub_page| {
             sub_page.link.json_path == Some("llm_providers")
@@ -4658,8 +4762,16 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui_font = theme_settings::setup_ui_font(window, cx);
+        let narrow = is_narrow(window);
+        if narrow && !self.narrow {
+            cx.defer_in(window, |this, window, cx| {
+                this.focus_narrow_view(window, cx)
+            });
+        }
+        self.narrow = narrow;
+        let can_go_back = self.can_go_back();
 
-        client_side_decorations(
+        client_side_decorations_with_navigation(
             v_flex()
                 .text_color(cx.theme().colors().text)
                 .size_full()
@@ -4735,9 +4847,22 @@ impl Render for SettingsWindow {
                         .when(!cfg!(target_os = "macos"), |this| {
                             this.border_t_1().border_color(cx.theme().colors().border)
                         })
-                        .child(self.render_nav(window, cx))
-                        .child(self.render_page(window, cx)),
+                        .when(can_go_back, |this| {
+                            this.on_action(cx.listener(|this, _: &GoBack, window, cx| {
+                                this.go_back(window, cx);
+                            }))
+                        })
+                        .map(|this| match (self.narrow, self.narrow_view) {
+                            (false, _) => this
+                                .child(self.render_nav(window, cx))
+                                .child(self.render_page(window, cx)),
+                            (true, NarrowView::Navigation) => {
+                                this.child(self.render_nav(window, cx))
+                            }
+                            (true, NarrowView::Page) => this.child(self.render_page(window, cx)),
+                        }),
                 ),
+            can_go_back,
             window,
             cx,
         )
@@ -5489,6 +5614,8 @@ pub mod test {
                 content_handles: Vec::default(),
                 search_task: None,
                 sub_page_stack: Vec::default(),
+                narrow: false,
+                narrow_view: NarrowView::default(),
                 opening_link: false,
                 focus_handle: cx.focus_handle(),
                 navbar_focus_handle: NonFocusableHandle::new(
@@ -5626,6 +5753,8 @@ pub mod test {
             navbar_focus_subscriptions: vec![],
             filter_table: vec![],
             sub_page_stack: vec![],
+            narrow: false,
+            narrow_view: NarrowView::default(),
             opening_link: false,
             has_query: false,
             content_handles: vec![],
@@ -5771,6 +5900,74 @@ pub mod test {
     }
 
     #[gpui::test]
+    fn narrow_window_shows_the_navigation_or_a_page(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            settings_window_with_items(
+                vec![
+                    SettingsPageItem::SectionHeader("First"),
+                    test_action_link("Setting", Some("A setting.".into())),
+                ],
+                window,
+                cx,
+            )
+        });
+        let state = |cx: &mut gpui::VisualTestContext| {
+            settings_window.read_with(cx, |settings_window, _| {
+                (
+                    settings_window.narrow,
+                    settings_window.narrow_view,
+                    settings_window.can_go_back(),
+                )
+            })
+        };
+        let resize = |width: f32, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(width), px(500.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        // The settings window opens with the search bar of the navigation focused.
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            settings_window
+                .search_bar
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+
+        // A window wide enough for both shows them side by side, and has nowhere to go back.
+        resize(900., cx);
+        assert_eq!(state(cx), (false, NarrowView::Page, false));
+
+        // A narrow window keeps the page, moves the focus into it from the hidden search bar,
+        // and goes back to the navigation.
+        resize(400., cx);
+        assert_eq!(state(cx), (true, NarrowView::Page, true));
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            assert!(
+                settings_window
+                    .content_focus_handle
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
+        cx.dispatch_action(GoBack);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(state(cx), (true, NarrowView::Navigation, false));
+
+        // Opening an entry from the navigation shows its page.
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            settings_window.open_and_scroll_to_navbar_entry(0, None, true, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(state(cx), (true, NarrowView::Page, true));
+
+        // Widening the window shows both again, with nowhere to go back.
+        resize(900., cx);
+        assert_eq!(state(cx), (false, NarrowView::Page, false));
+    }
+
+    #[gpui::test]
     fn scroll_selection_tracks_reflow_without_spacer_changes(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
@@ -5814,12 +6011,13 @@ pub mod test {
             assert_eq!(settings_window.navbar_entry, 2);
         });
 
-        for (width, expected_entry) in [(px(600.), 1), (px(900.), 2)] {
+        // Both widths show the navigation beside the page, which is narrower in the first.
+        for (width, expected_entry) in [(px(650.), 1), (px(900.), 2)] {
             cx.simulate_resize(gpui::size(width, px(500.)));
             cx.run_until_parked();
             let header_bounds = list_state.bounds_for_item(3).unwrap();
             let viewport = list_state.viewport_bounds();
-            if width == px(600.) {
+            if width == px(650.) {
                 assert!(header_bounds.top() > viewport.bottom());
             } else {
                 assert_eq!(header_bounds.top() - viewport.top(), px(22.));

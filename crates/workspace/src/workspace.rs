@@ -13198,18 +13198,53 @@ fn inset_by_safe_area(
 }
 
 /// Lays out `items` along a rail on `side`, away from the system status bar and the items
-/// that the platform shows at the start of the rail.
+/// that the platform shows at the start of the rail. The rail scrolls when the items do not
+/// fit between them.
 fn render_rail(side: RailSide, items: AnyElement, window: &Window) -> AnyElement {
-    let safe_area = window.insets().safe_area;
-    match side.axis() {
-        Axis::Vertical => v_flex().justify_end().pb(safe_area.bottom + px(8.)),
-        Axis::Horizontal => h_flex().pl(safe_area.left + px(16.)),
-    }
-    .size_full()
-    .items_center()
-    .debug_selector(|| "workspace-rail".into())
-    .child(items)
-    .into_any_element()
+    let insets = window.insets();
+    let safe_area = insets.safe_area;
+    let bar_items_end = insets
+        .bar_items
+        .iter()
+        .map(|bounds| match side.axis() {
+            Axis::Vertical => bounds.bottom(),
+            Axis::Horizontal => bounds.right(),
+        })
+        .max();
+    // The padding sits outside of the scrolling area, so that the items scroll out of sight
+    // instead of under the bar items.
+    let scrolling_area = div().id("workspace-rail").size_full();
+    let (padding, scrolling_area) = match side.axis() {
+        Axis::Vertical => (
+            div()
+                .when_some(bar_items_end, |rail, end| rail.pt(end + px(8.)))
+                .pb(safe_area.bottom + px(8.)),
+            scrolling_area.overflow_y_scroll().child(
+                v_flex()
+                    .min_h_full()
+                    .justify_end()
+                    .items_center()
+                    .debug_selector(|| "workspace-rail-items".into())
+                    .child(items),
+            ),
+        ),
+        Axis::Horizontal => (
+            div().pl(bar_items_end.map_or(safe_area.left, |end| end.max(safe_area.left)) + px(16.)),
+            scrolling_area.overflow_x_scroll().child(
+                h_flex()
+                    .min_w_full()
+                    .h_full()
+                    .items_center()
+                    .debug_selector(|| "workspace-rail-items".into())
+                    .child(items),
+            ),
+        ),
+    };
+    padding
+        .size_full()
+        .debug_selector(|| "workspace-rail".into())
+        .child(scrolling_area)
+        .into_any_element()
 }
 
 /// Returns the space that [`client_side_decorations`] leaves between the edges of `window`
@@ -15593,6 +15628,56 @@ mod tests {
         .expect("rail bounds");
         assert_eq!(rail.origin, gpui::point(px(0.), px(0.)));
         assert_eq!(rail.size, gpui::size(px(466.), px(78.)));
+    }
+
+    #[gpui::test]
+    async fn test_rail_starts_after_the_bar_items(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+
+        let rail_items_bounds = |cx: &mut VisualTestContext, bar_items: Vec<Bounds<Pixels>>| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area: Edges {
+                    right: px(84.),
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                bar_items,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("workspace-rail-items")
+                .expect("rail items bounds")
+        };
+
+        // Without bar items, the panel buttons may take the whole side, away from the
+        // home indicator.
+        let items = rail_items_bounds(cx, Vec::new());
+        assert_eq!(items.top(), px(0.));
+        assert_eq!(items.bottom(), px(678. - 20. - 8.));
+
+        // The vertical bar of an iPhone Duo shows a back button, then a group of buttons.
+        let items = rail_items_bounds(
+            cx,
+            vec![
+                Bounds::new(
+                    gpui::point(px(399.), px(179.)),
+                    gpui::size(px(38.), px(38.)),
+                ),
+                Bounds::new(
+                    gpui::point(px(399.), px(239.)),
+                    gpui::size(px(38.), px(194.)),
+                ),
+            ],
+        );
+        assert_eq!(items.top(), px(433. + 8.));
+        assert_eq!(items.bottom(), px(678. - 20. - 8.));
     }
 
     #[gpui::test]

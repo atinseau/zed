@@ -2982,6 +2982,14 @@
       // A preview tab stays open only after a double click, which is unusual on a touch screen.
       "enable_preview_from_project_panel": false,
     },
+    "active_pane_modifiers": {
+      // Without a pointer or hover, a border is what shows which split pane takes input.
+      "border_size": 2.0,
+    },
+    "tab_switcher": {
+      // Without a held modifier key, a preview shows a tab that the user has not chosen.
+      "show_file_preview": false,
+    },
   },
   // Settings overrides to use when using Linux.
   "linux": {},

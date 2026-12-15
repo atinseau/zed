@@ -1921,6 +1921,28 @@ mod tests {
                 .and_then(|preview_tabs| preview_tabs.enable_preview_from_project_panel),
             Some(false),
         );
+        assert_eq!(
+            ios.workspace
+                .active_pane_modifiers
+                .as_ref()
+                .and_then(|modifiers| modifiers.border_size)
+                .map(|border_size| border_size.0),
+            Some(2.0),
+        );
+        assert_eq!(
+            ios.tab_switcher
+                .as_ref()
+                .and_then(|tab_switcher| tab_switcher.show_file_preview),
+            Some(false),
+        );
+        assert_eq!(
+            defaults
+                .content
+                .tab_switcher
+                .as_ref()
+                .and_then(|tab_switcher| tab_switcher.show_file_preview),
+            Some(true),
+        );
     }
 
     #[gpui::test]

@@ -13165,22 +13165,26 @@ pub fn rail_side(window: &Window) -> Option<RailSide> {
 /// status bar, the camera housing and the home indicator on iOS. The reserved areas
 /// show the title bar background, and the edge given by [`rail_side`] shows `rail`.
 /// The content reaches the bottom of the window, behind the home indicator, which only
-/// takes swipes that start at the very edge. Desktop windows have no safe area insets.
+/// takes swipes that start at the very edge. While a software keyboard shows, the content
+/// and the rail end above it. Desktop windows have no safe area insets and no software
+/// keyboard.
 fn inset_by_safe_area(
     content: impl IntoElement,
     rail: Option<AnyElement>,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
-    let safe_area = window.insets().safe_area;
-    if safe_area == Edges::default() {
+    let insets = window.insets();
+    let safe_area = insets.safe_area;
+    let keyboard = insets.ime.bottom.max(Pixels::ZERO);
+    if safe_area == Edges::default() && keyboard == Pixels::ZERO {
         return content.into_any_element();
     }
     let rail = rail.zip(rail_side(window)).map(|(rail, side)| {
         let strip = div().absolute().top_0();
         match side {
-            RailSide::Left => strip.left_0().h_full().w(safe_area.left),
-            RailSide::Right => strip.right_0().h_full().w(safe_area.right),
+            RailSide::Left => strip.left_0().bottom(keyboard).w(safe_area.left),
+            RailSide::Right => strip.right_0().bottom(keyboard).w(safe_area.right),
             RailSide::Top => strip.left_0().w_full().h(safe_area.top),
         }
         .child(rail)
@@ -13192,6 +13196,7 @@ fn inset_by_safe_area(
         .pt(safe_area.top)
         .pr(safe_area.right)
         .pl(safe_area.left)
+        .pb(keyboard)
         .child(content)
         .children(rail)
         .into_any_element()
@@ -15870,6 +15875,48 @@ mod tests {
         // The padding does not move the status bar, so it stays put.
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(cx.debug_bounds("status-bar-left-tools"), Some(rounded));
+    }
+
+    #[gpui::test]
+    async fn test_content_ends_above_the_software_keyboard(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(951.), px(669.)));
+
+        let status_bar_with_keyboard = |cx: &mut VisualTestContext, keyboard: Pixels| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area: Edges {
+                    right: px(84.),
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                ime: Edges {
+                    bottom: keyboard,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            (
+                cx.debug_bounds("status-bar-left-tools")
+                    .expect("status bar bounds"),
+                cx.debug_bounds("workspace-rail").expect("rail bounds"),
+            )
+        };
+
+        let (status_bar, rail) = status_bar_with_keyboard(cx, px(0.));
+        assert!(status_bar.bottom() > px(669. - 30.));
+        assert_eq!(rail.bottom(), px(669.));
+
+        let (status_bar, rail) = status_bar_with_keyboard(cx, px(300.));
+        assert!(status_bar.bottom() <= px(669. - 300.));
+        assert!(status_bar.bottom() > px(669. - 300. - 30.));
+        assert_eq!(rail.bottom(), px(669. - 300.));
     }
 
     #[gpui::test]

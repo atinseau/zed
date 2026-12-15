@@ -15752,6 +15752,54 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_finger_drags_pane_dividers(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        let (left, right) = workspace.update_in(cx, |workspace, window, cx| {
+            let left = workspace.active_pane().clone();
+            let right = workspace.split_pane(left.clone(), SplitDirection::Right, window, cx);
+            (left, right)
+        });
+        cx.simulate_primary_pointer_change(true);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let pane_width = |cx: &mut VisualTestContext, pane: &Entity<Pane>| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.bounding_box_for_pane(pane).unwrap().size.width
+            })
+        };
+        let left_width = pane_width(cx, &left);
+        let divider_x = workspace.read_with(cx, |workspace, _| {
+            workspace.bounding_box_for_pane(&right).unwrap().left()
+        });
+
+        // A finger starts 10 points beside the divider, too far for the handle itself.
+        let touch_drag = |cx: &mut VisualTestContext, phase, x: Pixels| {
+            cx.simulate_event(gpui::TouchDragEvent {
+                phase,
+                start_position: gpui::point(divider_x - px(10.), px(300.)),
+                position: gpui::point(x, px(300.)),
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        touch_drag(cx, gpui::TouchPhase::Started, divider_x - px(10.));
+        touch_drag(cx, gpui::TouchPhase::Moved, divider_x + px(90.));
+        touch_drag(cx, gpui::TouchPhase::Ended, divider_x + px(90.));
+        cx.run_until_parked();
+
+        assert!(
+            pane_width(cx, &left) > left_width,
+            "the left pane grows from {left_width:?} to {:?}",
+            pane_width(cx, &left)
+        );
+        assert!(pane_width(cx, &right) < pane_width(cx, &left));
+    }
+
+    #[gpui::test]
     async fn test_failed_close_window_resets_removing(cx: &mut TestAppContext) {
         init_test(cx);
 

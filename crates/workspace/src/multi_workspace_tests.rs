@@ -1884,3 +1884,99 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+/// A sidebar of a fixed width, with nothing in it.
+struct FixedWidthSidebar {
+    width: Pixels,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<SidebarEvent> for FixedWidthSidebar {}
+
+impl Focusable for FixedWidthSidebar {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for FixedWidthSidebar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full()
+    }
+}
+
+impl Sidebar for FixedWidthSidebar {
+    fn width(&self, _cx: &App) -> Pixels {
+        self.width
+    }
+
+    fn set_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        if let Some(width) = width {
+            self.width = width;
+        }
+        cx.notify();
+    }
+
+    fn has_notifications(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn side(&self, _cx: &App) -> SidebarSide {
+        SidebarSide::Left
+    }
+}
+
+#[gpui::test]
+async fn test_sidebar_hides_while_it_leaves_too_little_room(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let sidebar = cx.new(|cx| FixedWidthSidebar {
+            width: px(300.),
+            focus_handle: cx.focus_handle(),
+        });
+        multi_workspace.register_sidebar(sidebar, cx);
+        multi_workspace.workspace().update(cx, |workspace, cx| {
+            workspace.set_min_center_size(Some(gpui::size(px(400.), px(100.))), cx);
+        });
+    });
+    let sidebar_open = |cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+    };
+
+    // An unfolded iPhone Duo leaves room beside the sidebar.
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+    cx.run_until_parked();
+    assert!(sidebar_open(cx));
+
+    // Folded, the sidebar would leave 166 points to the workspace, so it hides.
+    cx.simulate_resize(gpui::size(px(466.), px(678.)));
+    cx.run_until_parked();
+    assert!(!sidebar_open(cx));
+
+    // It shows again once the window unfolds.
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    cx.run_until_parked();
+    assert!(sidebar_open(cx));
+
+    // Toggling the hidden sidebar shows it, even though it leaves too little room, until the
+    // window gets narrower.
+    cx.simulate_resize(gpui::size(px(466.), px(678.)));
+    cx.run_until_parked();
+    assert!(!sidebar_open(cx));
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.toggle_sidebar(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(sidebar_open(cx));
+    cx.simulate_resize(gpui::size(px(466.), px(600.)));
+    cx.run_until_parked();
+    assert!(sidebar_open(cx));
+    cx.simulate_resize(gpui::size(px(400.), px(600.)));
+    cx.run_until_parked();
+    assert!(!sidebar_open(cx));
+}

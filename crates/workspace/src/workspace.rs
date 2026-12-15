@@ -1753,6 +1753,7 @@ pub struct Workspace {
     pane_history_timestamp: Arc<AtomicUsize>,
     bounds: Bounds<Pixels>,
     min_center_size: Option<Size<Pixels>>,
+    min_pane_size: Option<Size<Pixels>>,
     dock_fit: DockFit,
     pub centered_layout: bool,
     bounds_save_task_queued: Option<Task<()>>,
@@ -2302,6 +2303,7 @@ impl Workspace {
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
             min_center_size: None,
+            min_pane_size: None,
             dock_fit: DockFit::default(),
             centered_layout: false,
             bounds_save_task_queued: None,
@@ -3015,6 +3017,17 @@ impl Workspace {
         self.min_center_size
     }
 
+    /// Sets the smallest size of each pane of a split. While the center cannot give it to every
+    /// pane, it shows the active pane alone, as when it is maximized, and the panes show again
+    /// once they fit. The panes stay split, so the session keeps them. `None`, the default,
+    /// always shows every pane.
+    pub fn set_min_pane_size(&mut self, size: Option<Size<Pixels>>, cx: &mut Context<Self>) {
+        if self.min_pane_size != size {
+            self.min_pane_size = size;
+            cx.notify();
+        }
+    }
+
     fn open_docks(&self, cx: &App) -> [bool; 3] {
         [&self.left_dock, &self.right_dock, &self.bottom_dock].map(|dock| dock.read(cx).is_open())
     }
@@ -3088,6 +3101,12 @@ impl Workspace {
         };
         let size = self.bounds.size;
         if size.width <= Pixels::ZERO || size.height <= Pixels::ZERO {
+            return;
+        }
+        if self.fit_sidebar_to_min_center_width(min_size.width, cx) {
+            // The workspace changes size once the sidebar shows or hides, which fits the docks.
+            self.dock_fit.fitted = None;
+            cx.notify();
             return;
         }
         if let Some((fitted_size, _)) = self.dock_fit.fitted {
@@ -3170,6 +3189,23 @@ impl Workspace {
 
     pub fn is_edited(&self) -> bool {
         self.window_edited
+    }
+
+    /// Lets the sidebar of the multi-workspace hide while it leaves this workspace, when active,
+    /// narrower than `min_width` with its docks closed. The sidebar comes before the docks, which
+    /// then fit beside it. Returns whether the sidebar showed or hid.
+    fn fit_sidebar_to_min_center_width(&self, min_width: Pixels, cx: &mut Context<Self>) -> bool {
+        if !self.owns_window_chrome() {
+            return false;
+        }
+        let Some(multi_workspace) = self.multi_workspace.as_ref().and_then(|mw| mw.upgrade())
+        else {
+            return false;
+        };
+        let width = self.bounds.size.width;
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.fit_sidebar(width, min_width, cx)
+        })
     }
 
     pub fn add_panel<T: Panel>(
@@ -9588,6 +9624,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        let shown_alone = self
+            .maximized_pane
+            .clone()
+            .or_else(|| self.pane_shown_alone_for_space(window, cx));
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
@@ -9598,11 +9638,29 @@ impl Workspace {
             .size_full()
             .child(self.center.render(
                 self.zoomed.as_ref(),
-                self.maximized_pane.as_ref(),
+                shown_alone.as_ref(),
                 render_cx,
                 window,
                 cx,
             ))
+    }
+
+    /// The pane that the center shows alone, as when it is maximized, because the panes do not
+    /// all get their minimum size beside the open docks, see [`Self::set_min_pane_size`].
+    fn pane_shown_alone_for_space(&self, window: &Window, cx: &App) -> Option<WeakEntity<Pane>> {
+        let min_size = self.min_pane_size?;
+        if self.bounds.size.width <= Pixels::ZERO
+            || self.bounds.size.height <= Pixels::ZERO
+            || self.center.panes().len() < 2
+        {
+            return None;
+        }
+        let [width, height] = [Axis::Horizontal, Axis::Vertical].map(|axis| {
+            let docks = self.docks_taking_space(axis, cx);
+            self.center_size_beside_docks(axis, &docks, window, cx)
+        });
+        (!self.center.fits_every_pane(size(width, height), min_size))
+            .then(|| self.active_pane.downgrade())
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -10683,6 +10741,12 @@ impl Render for Workspace {
                                         this.update(cx, |this, cx| {
                                             let bounds_changed = this.bounds != bounds;
                                             this.bounds = bounds;
+
+                                            // Whether the panes fit depends on the bounds, which
+                                            // are only known once laid out.
+                                            if bounds_changed && this.min_pane_size.is_some() {
+                                                cx.notify();
+                                            }
 
                                             if bounds_changed {
                                                 this.left_dock.update(cx, |dock, cx| {
@@ -18479,6 +18543,52 @@ mod tests {
 
     fn open_docks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> [bool; 3] {
         workspace.read_with(cx, |workspace, cx| workspace.open_docks(cx))
+    }
+
+    #[gpui::test]
+    async fn test_min_center_size_shows_the_active_pane_alone(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        let right_pane = split_pane(cx, &workspace);
+        add_an_item_to_active_pane(cx, &workspace, 2);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_min_pane_size(Some(gpui::size(px(400.), px(100.))), cx);
+        });
+        let shown_alone = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace
+                    .pane_shown_alone_for_space(window, cx)
+                    .and_then(|pane| pane.upgrade())
+            })
+        };
+
+        // An unfolded iPhone Duo gives each pane 475 points.
+        cx.simulate_resize(gpui::size(px(951.), px(669.)));
+        cx.run_until_parked();
+        assert_eq!(shown_alone(cx), None);
+
+        // Folded, each pane would get 233 points, so the active pane shows alone.
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        cx.run_until_parked();
+        assert_eq!(shown_alone(cx), Some(right_pane));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.center.panes().len(), 2, "the panes stay split");
+        });
+
+        // The panes show again once the window unfolds.
+        cx.simulate_resize(gpui::size(px(951.), px(669.)));
+        cx.run_until_parked();
+        assert_eq!(shown_alone(cx), None);
+
+        // Without a minimum size, the panes always show.
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        workspace.update(cx, |workspace, cx| workspace.set_min_pane_size(None, cx));
+        cx.run_until_parked();
+        assert_eq!(shown_alone(cx), None);
     }
 
     #[gpui::test]

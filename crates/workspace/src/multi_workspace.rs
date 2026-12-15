@@ -353,6 +353,14 @@ pub struct MultiWorkspace {
     active_workspace_id: Rc<Cell<EntityId>>,
     sidebar: Option<Box<dyn SidebarHandle>>,
     sidebar_open: bool,
+    /// Whether the open sidebar is hidden because the window leaves too little room beside it,
+    /// see [`Self::fit_sidebar`].
+    sidebar_closed_for_space: bool,
+    /// Whether the sidebar was opened explicitly since the window last got narrower. It then
+    /// shows even when it leaves too little room beside it.
+    sidebar_kept_open: bool,
+    /// The width of the workspace and the sidebar when the sidebar was last fitted.
+    sidebar_fitted_width: Option<Pixels>,
     sidebar_overlay: Option<AnyView>,
     pending_bindings_popup: Option<AnyView>,
     pending_removal_tasks: Vec<Task<()>>,
@@ -415,6 +423,9 @@ impl MultiWorkspace {
             active_workspace_id,
             sidebar: None,
             sidebar_open: false,
+            sidebar_closed_for_space: false,
+            sidebar_kept_open: false,
+            sidebar_fitted_width: None,
             sidebar_overlay: None,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
@@ -463,8 +474,10 @@ impl MultiWorkspace {
         self.pending_bindings_popup.as_ref()
     }
 
+    /// Whether the sidebar shows. An open sidebar may hide while the window leaves too little room
+    /// beside it, see [`Self::fit_sidebar`], and the saved session keeps it open.
     pub fn sidebar_open(&self) -> bool {
-        self.sidebar_open
+        self.sidebar_open && !self.sidebar_closed_for_space
     }
 
     pub fn sidebar_has_notifications(&self, cx: &App) -> bool {
@@ -546,6 +559,7 @@ impl MultiWorkspace {
             SidebarSide::Right => "right",
         };
         telemetry::event!("Sidebar Toggled", action = "open", side = side);
+        self.sidebar_kept_open = true;
         self.apply_open_sidebar(cx);
     }
 
@@ -557,6 +571,7 @@ impl MultiWorkspace {
 
     fn apply_open_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = true;
+        self.sidebar_closed_for_space = false;
         self.retain_active_workspace(cx);
         let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
@@ -575,6 +590,8 @@ impl MultiWorkspace {
         };
         telemetry::event!("Sidebar Toggled", action = "close", side = side);
         self.sidebar_open = false;
+        self.sidebar_closed_for_space = false;
+        self.sidebar_kept_open = false;
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             workspace.update(cx, |workspace, _cx| {
                 workspace.set_sidebar_focus_handle(None);
@@ -591,6 +608,45 @@ impl MultiWorkspace {
         }
         self.serialize(cx);
         cx.notify();
+    }
+
+    /// Hides the open sidebar while it would leave the active workspace narrower than
+    /// `min_center_width`, and shows it again once it fits, as docks do for
+    /// [`Workspace::set_min_center_size`]. `workspace_width` is the width of the active
+    /// workspace as laid out. A sidebar opened explicitly shows until the window gets narrower.
+    /// The saved session keeps the sidebar open. Returns whether the sidebar showed or hid.
+    pub(crate) fn fit_sidebar(
+        &mut self,
+        workspace_width: Pixels,
+        min_center_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(sidebar_width) = self.sidebar.as_ref().map(|sidebar| sidebar.width(cx)) else {
+            return false;
+        };
+        if !self.sidebar_open || !self.multi_workspace_enabled(cx) {
+            return false;
+        }
+        let shown_width = if self.sidebar_closed_for_space {
+            Pixels::ZERO
+        } else {
+            sidebar_width
+        };
+        let width = workspace_width + shown_width;
+        if self
+            .sidebar_fitted_width
+            .is_some_and(|fitted_width| width + px(0.5) < fitted_width)
+        {
+            self.sidebar_kept_open = false;
+        }
+        self.sidebar_fitted_width = Some(width);
+        let closed_for_space = !self.sidebar_kept_open && width - sidebar_width < min_center_width;
+        if closed_for_space == self.sidebar_closed_for_space {
+            return false;
+        }
+        self.sidebar_closed_for_space = closed_for_space;
+        cx.notify();
+        true
     }
 
     fn restore_previous_focus(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {

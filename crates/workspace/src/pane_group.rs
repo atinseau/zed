@@ -9,7 +9,7 @@ use anyhow::Result;
 use collections::HashMap;
 use gpui::{
     Along, AnyView, AnyWeakView, Axis, Bounds, Entity, Hsla, IntoElement, MouseButton, Pixels,
-    Point, StyleRefinement, WeakEntity, Window,
+    Point, Size, StyleRefinement, WeakEntity, Window,
 };
 use parking_lot::Mutex;
 use project::Project;
@@ -257,6 +257,12 @@ impl PaneGroup {
 
     pub fn invert_axies(&mut self) {
         self.root.invert_pane_axies();
+    }
+
+    /// Whether splitting `size` between the panes, as their flexes do, leaves each of them at
+    /// least `min_size`.
+    pub fn fits_every_pane(&self, size: Size<Pixels>, min_size: Size<Pixels>) -> bool {
+        self.root.fits_every_pane(size, min_size)
     }
 }
 
@@ -572,6 +578,30 @@ impl Member {
                 .members
                 .iter()
                 .any(|member| member.contains_pane(needle)),
+        }
+    }
+
+    fn fits_every_pane(&self, size: Size<Pixels>, min_size: Size<Pixels>) -> bool {
+        match self {
+            Member::Pane(_) => size.width >= min_size.width && size.height >= min_size.height,
+            Member::Axis(axis) => {
+                let flexes = axis.flexes.lock();
+                let total_flex = flexes.iter().sum::<f32>();
+                total_flex > 0.
+                    && axis
+                        .members
+                        .iter()
+                        .zip(flexes.iter())
+                        .all(|(member, flex)| {
+                            let mut member_size = size;
+                            let length = size.along(axis.axis) * (flex / total_flex);
+                            match axis.axis {
+                                Axis::Horizontal => member_size.width = length,
+                                Axis::Vertical => member_size.height = length,
+                            }
+                            member.fits_every_pane(member_size, min_size)
+                        })
+            }
         }
     }
 

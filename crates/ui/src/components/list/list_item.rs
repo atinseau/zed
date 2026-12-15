@@ -296,7 +296,10 @@ impl ParentElement for ListItem {
 }
 
 impl RenderOnce for ListItem {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // A coarse pointer, such as a finger, cannot hover, so what the item reveals on hover
+        // stays visible.
+        let can_hover = !window.primary_pointer_is_coarse();
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -413,9 +416,10 @@ impl RenderOnce for ListItem {
                             .flex()
                             .absolute()
                             .left(rems(-1.))
-                            .when(is_open && !self.always_show_disclosure_icon, |this| {
-                                this.visible_on_hover("")
-                            })
+                            .when(
+                                is_open && !self.always_show_disclosure_icon && can_hover,
+                                |this| this.visible_on_hover(""),
+                            )
                             .child(
                                 Disclosure::new("toggle", is_open)
                                     .on_toggle_expanded(self.on_toggle),
@@ -447,9 +451,12 @@ impl RenderOnce for ListItem {
                                 h_flex()
                                     .flex_shrink_1()
                                     .overflow_hidden()
-                                    .visible_on_hover("list_item")
+                                    .when(can_hover, |this| this.visible_on_hover("list_item"))
                                     .child(end_slot),
                             ),
+                        EndSlotVisibility::SwapOnHover(hover_slot) if !can_hover => {
+                            this.child(h_flex().flex_shrink_1().overflow_hidden().child(hover_slot))
+                        }
                         EndSlotVisibility::SwapOnHover(hover_slot) => this.child(
                             h_flex()
                                 .relative()

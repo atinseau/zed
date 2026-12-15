@@ -281,6 +281,63 @@ async fn test_close_selected_item(cx: &mut gpui::TestAppContext) {
     assert_tab_switcher_is_closed(workspace, cx);
 }
 
+#[gpui::test]
+async fn test_close_any_item_with_a_coarse_pointer(cx: &mut gpui::TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "1.txt": "First file",
+                "2.txt": "Second file",
+                "3.txt": "Third file",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    let tab_1 = open_buffer("1.txt", &workspace, cx).await;
+    let tab_2 = open_buffer("2.txt", &workspace, cx).await;
+    let tab_3 = open_buffer("3.txt", &workspace, cx).await;
+
+    // A mouse reveals the close buttons of the rows that are not selected on hover.
+    let tab_switcher = open_tab_switcher(false, &workspace, cx);
+    tab_switcher.update(cx, |tab_switcher, _| {
+        assert_match_at_position(tab_switcher, 0, tab_3.boxed_clone());
+        assert_match_selection(tab_switcher, 1, tab_2.boxed_clone());
+        assert_match_at_position(tab_switcher, 2, tab_1.boxed_clone());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tab-switcher-indicator-2").is_some());
+
+    // A finger cannot hover, so every row shows its close button.
+    cx.simulate_primary_pointer_change(true);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tab-switcher-indicator-2").is_none());
+    let close_button = cx
+        .debug_bounds("tab-switcher-close-button-2")
+        .expect("the last row shows its close button");
+
+    cx.simulate_click(close_button.center(), Modifiers::none());
+    cx.run_until_parked();
+    tab_switcher.update(cx, |tab_switcher, _| {
+        let remaining = tab_switcher
+            .delegate
+            .matches
+            .iter()
+            .map(|tab_match| tab_match.item.item_id())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining.len(), 2);
+        assert!(!remaining.contains(&tab_1.item_id()), "1.txt is closed");
+    });
+}
+
 fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
     cx.update(|cx| {
         let state = AppState::test(cx);

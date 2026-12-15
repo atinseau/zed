@@ -886,11 +886,13 @@ impl PickerDelegate for TabSwitcherDelegate {
         };
         let indicator = h_flex()
             .flex_shrink_0()
+            .debug_selector(move || format!("tab-switcher-indicator-{ix}"))
             .children(indicator)
             .child(div().w_2())
             .into_any_element();
         let close_button = div()
             .id("close-button")
+            .debug_selector(move || format!("tab-switcher-close-button-{ix}"))
             .on_mouse_up(
                 // We need this on_mouse_up here because on macOS you may have ctrl held
                 // down to open the menu, and a ctrl-click comes through as a right click.

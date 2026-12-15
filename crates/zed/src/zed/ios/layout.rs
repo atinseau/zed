@@ -11,7 +11,7 @@
 
 use gpui::{App, Context, Pixels, size};
 use settings::{Settings as _, SettingsStore};
-use theme_settings::{ThemeSettings, observe_buffer_font_size_adjustment};
+use theme_settings::{SystemTextPreferences, ThemeSettings, observe_buffer_font_size_adjustment};
 use workspace::Workspace;
 
 /// Columns of the buffer font, gutter included, that docks leave to the center. With the default
@@ -33,6 +33,9 @@ pub(crate) fn init(cx: &mut App) {
         }
         update_min_sizes(workspace, cx);
         cx.observe_global::<SettingsStore>(update_min_sizes)
+            .detach();
+        // The text size of the system scales the buffer font.
+        cx.observe_global::<SystemTextPreferences>(update_min_sizes)
             .detach();
         observe_buffer_font_size_adjustment(cx, update_min_sizes).detach();
     })

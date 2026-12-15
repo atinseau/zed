@@ -232,6 +232,12 @@ GPUI reports whether the primary pointer of a window is coarse, like the CSS med
 - A drag that starts within 16 points of a pane divider resizes the panes.
 - The `ios` block of the default settings frames the active pane of a split, and the tab switcher previews no tab before the user picks one.
 
+### Text size and contrast
+
+Zed follows the text size of the iOS settings, in Display & Brightness or in Accessibility, Display & Text Size. `Window::text_scale_factor` reports it, and `theme_settings` multiplies the font sizes of the interface, the editor and the other panels by it, after the user's settings and font size adjustments. The settings file keeps the sizes that the user chose.
+
+With Increase Contrast on, a dynamic `theme` setting uses its `light_high_contrast` and `dark_high_contrast` themes, see [Themes](../themes.md#increased-contrast). Without them, and with the default settings, the themes do not change.
+
 ## Extensions
 
 Zed installs extensions from the extension store as on the desktop, with the `auto_install_extensions` setting, the Extensions page and `zed://extension/<id>` links. It installs, upgrades, downgrades and uninstalls themes, icon themes, languages, grammars and snippets in `~/Library/Application Support/Zed/extensions` inside the app container.

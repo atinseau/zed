@@ -2231,6 +2231,7 @@ impl Workspace {
                 let window_appearance = window.appearance();
 
                 *SystemAppearance::global_mut(cx) = SystemAppearance(window_appearance.into());
+                theme_settings::follow_system_text_preferences(window, cx);
 
                 theme_settings::reload_theme(cx);
                 theme_settings::reload_icon_theme(cx);
@@ -2248,6 +2249,10 @@ impl Workspace {
         cx.defer_in(window, move |this, window, cx| {
             this.update_window_title(window, cx);
             this.show_initial_notifications(cx);
+            // The window reports the text size and contrast of the system from its creation.
+            if theme_settings::follow_system_text_preferences(window, cx) {
+                theme_settings::reload_theme(cx);
+            }
         });
 
         let center = PaneGroup::new(center_pane.clone());

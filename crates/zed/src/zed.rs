@@ -2847,7 +2847,10 @@ pub(crate) fn eager_load_active_theme_and_icon_theme(fs: Arc<dyn Fs>, cx: &mut A
         IconTheme((PathBuf, PathBuf)),
     }
 
-    let theme_name = theme_settings.theme.name(appearance);
+    let increased_contrast = theme_settings::SystemTextPreferences::global(cx).increased_contrast;
+    let theme_name = theme_settings
+        .theme
+        .name_for_contrast(appearance, increased_contrast);
     let icon_theme_name = theme_settings.icon_theme.name(appearance);
     let themes_to_load = [
         theme_registry

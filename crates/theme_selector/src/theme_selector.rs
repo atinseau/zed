@@ -454,6 +454,8 @@ fn override_global_theme(
                 mode: original_mode,
                 light: original_light,
                 dark: original_dark,
+                light_high_contrast,
+                dark_high_contrast,
             },
             ThemeSelection::Dynamic { .. },
         ) => {
@@ -469,6 +471,8 @@ fn override_global_theme(
                 theme_name,
                 original_light,
                 original_dark,
+                light_high_contrast,
+                dark_high_contrast,
             );
 
             curr_theme_settings.theme = updated_theme;
@@ -513,18 +517,24 @@ fn retain_original_opposing_theme(
     theme_name: ThemeName,
     original_light: &ThemeName,
     original_dark: &ThemeName,
+    light_high_contrast: &Option<ThemeName>,
+    dark_high_contrast: &Option<ThemeName>,
 ) -> ThemeSelection {
     if new_theme_is_light {
         ThemeSelection::Dynamic {
             mode: new_mode,
             light: theme_name,
             dark: original_dark.clone(),
+            light_high_contrast: light_high_contrast.clone(),
+            dark_high_contrast: dark_high_contrast.clone(),
         }
     } else {
         ThemeSelection::Dynamic {
             mode: new_mode,
             light: original_light.clone(),
             dark: theme_name,
+            light_high_contrast: light_high_contrast.clone(),
+            dark_high_contrast: dark_high_contrast.clone(),
         }
     }
 }

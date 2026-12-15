@@ -73,6 +73,24 @@ You are required to set both `light` and `dark` themes manually after the first 
 After that, toggling updates only `theme.mode`.
 If `light` and `dark` are the same theme, the first toggle may not produce a visible UI change until you set different values for `light` and `dark`.
 
+### Increased Contrast
+
+A dynamic theme selection can name a theme for each mode to use while the system asks for more contrast, such as with "Increase Contrast" in the accessibility settings of iOS:
+
+```json [settings]
+{
+  "theme": {
+    "mode": "system",
+    "light": "One Light",
+    "dark": "One Dark",
+    "light_high_contrast": "Gruvbox Light Hard",
+    "dark_high_contrast": "Gruvbox Dark Hard"
+  }
+}
+```
+
+Without `light_high_contrast` or `dark_high_contrast`, the mode keeps its usual theme. Only iOS reports this preference for now.
+
 ## Theme Overrides
 
 To override specific attributes of a theme, use the `theme_overrides` setting.

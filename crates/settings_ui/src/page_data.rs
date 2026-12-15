@@ -583,7 +583,7 @@ fn appearance_page() -> SettingsPage {
                                 settings::ThemeSelectionDiscriminants::Static => {
                                     let name = match settings_value {
                                         settings::ThemeSelection::Static(_) => return,
-                                        settings::ThemeSelection::Dynamic { mode, light, dark } => {
+                                        settings::ThemeSelection::Dynamic { mode, light, dark, .. } => {
                                             match mode {
                                                 theme_settings::ThemeAppearanceMode::Light => light.clone(),
                                                 theme_settings::ThemeAppearanceMode::Dark => dark.clone(),
@@ -609,6 +609,8 @@ fn appearance_page() -> SettingsPage {
                                         mode: settings::ThemeAppearanceMode::System,
                                         light: static_name.clone(),
                                         dark: static_name,
+                                        light_high_contrast: None,
+                                        dark_high_contrast: None,
                                     }
                                 },
                             };

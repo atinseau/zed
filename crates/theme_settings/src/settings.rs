@@ -159,6 +159,12 @@ pub enum ThemeSelection {
         light: ThemeName,
         /// The theme to use for dark mode.
         dark: ThemeName,
+        /// The theme to use for light mode while the user asks the system for more contrast.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light_high_contrast: Option<ThemeName>,
+        /// The theme to use for dark mode while the user asks the system for more contrast.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dark_high_contrast: Option<ThemeName>,
     },
 }
 
@@ -166,9 +172,19 @@ impl From<settings::ThemeSelection> for ThemeSelection {
     fn from(selection: settings::ThemeSelection) -> Self {
         match selection {
             settings::ThemeSelection::Static(theme) => ThemeSelection::Static(theme),
-            settings::ThemeSelection::Dynamic { mode, light, dark } => {
-                ThemeSelection::Dynamic { mode, light, dark }
-            }
+            settings::ThemeSelection::Dynamic {
+                mode,
+                light,
+                dark,
+                light_high_contrast,
+                dark_high_contrast,
+            } => ThemeSelection::Dynamic {
+                mode,
+                light,
+                dark,
+                light_high_contrast,
+                dark_high_contrast,
+            },
         }
     }
 }
@@ -176,16 +192,40 @@ impl From<settings::ThemeSelection> for ThemeSelection {
 impl ThemeSelection {
     /// Returns the theme name for the selected [ThemeMode].
     pub fn name(&self, system_appearance: Appearance) -> ThemeName {
+        self.name_for_contrast(system_appearance, false)
+    }
+
+    /// Returns the theme name for the selected [ThemeMode], and while `increased_contrast`, the
+    /// high contrast theme of that appearance if the selection names one.
+    pub fn name_for_contrast(
+        &self,
+        system_appearance: Appearance,
+        increased_contrast: bool,
+    ) -> ThemeName {
         match self {
             Self::Static(theme) => theme.clone(),
-            Self::Dynamic { mode, light, dark } => match mode {
-                ThemeAppearanceMode::Light => light.clone(),
-                ThemeAppearanceMode::Dark => dark.clone(),
-                ThemeAppearanceMode::System => match system_appearance {
-                    Appearance::Light => light.clone(),
-                    Appearance::Dark => dark.clone(),
-                },
-            },
+            Self::Dynamic {
+                mode,
+                light,
+                dark,
+                light_high_contrast,
+                dark_high_contrast,
+            } => {
+                let appearance = match mode {
+                    ThemeAppearanceMode::Light => Appearance::Light,
+                    ThemeAppearanceMode::Dark => Appearance::Dark,
+                    ThemeAppearanceMode::System => system_appearance,
+                };
+                let (theme, high_contrast_theme) = match appearance {
+                    Appearance::Light => (light, light_high_contrast),
+                    Appearance::Dark => (dark, dark_high_contrast),
+                };
+                high_contrast_theme
+                    .as_ref()
+                    .filter(|_| increased_contrast)
+                    .unwrap_or(theme)
+                    .clone()
+            }
         }
     }
 
@@ -276,7 +316,9 @@ pub fn set_theme(
         settings::ThemeSelection::Static(theme) => {
             *theme = theme_name;
         }
-        settings::ThemeSelection::Dynamic { mode, light, dark } => {
+        settings::ThemeSelection::Dynamic {
+            mode, light, dark, ..
+        } => {
             match theme_appearance {
                 Appearance::Light => *light = theme_name,
                 Appearance::Dark => *dark = theme_name,
@@ -328,6 +370,8 @@ pub fn set_mode(content: &mut SettingsContent, mode: ThemeAppearanceMode) {
                     mode: ThemeAppearanceMode::System,
                     light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
                     dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
+                    light_high_contrast: None,
+                    dark_high_contrast: None,
                 };
             }
             settings::ThemeSelection::Dynamic {
@@ -340,6 +384,8 @@ pub fn set_mode(content: &mut SettingsContent, mode: ThemeAppearanceMode) {
             mode,
             light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
             dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
+            light_high_contrast: None,
+            dark_high_contrast: None,
         });
     }
 
@@ -377,29 +423,38 @@ pub fn buffer_line_height_from_settings(value: settings::BufferLineHeight) -> Bu
 impl ThemeSettings {
     /// Returns the buffer font size.
     pub fn buffer_font_size(&self, cx: &App) -> Pixels {
-        let font_size = cx
-            .try_global::<BufferFontSize>()
+        scaled_font_size(self.unscaled_buffer_font_size(cx), cx)
+    }
+
+    /// The buffer font size before the text scale factor of the system.
+    fn unscaled_buffer_font_size(&self, cx: &App) -> Pixels {
+        cx.try_global::<BufferFontSize>()
             .map(|size| size.0)
-            .unwrap_or(self.buffer_font_size);
-        clamp_font_size(font_size)
+            .unwrap_or(self.buffer_font_size)
     }
 
     /// Returns the UI font size.
     pub fn ui_font_size(&self, cx: &App) -> Pixels {
-        let font_size = cx
-            .try_global::<UiFontSize>()
+        scaled_font_size(self.unscaled_ui_font_size(cx), cx)
+    }
+
+    /// The UI font size before the text scale factor of the system.
+    fn unscaled_ui_font_size(&self, cx: &App) -> Pixels {
+        cx.try_global::<UiFontSize>()
             .map(|size| size.0)
-            .unwrap_or(self.ui_font_size);
-        clamp_font_size(font_size)
+            .unwrap_or(self.ui_font_size)
     }
 
     /// Returns the agent panel font size. Falls back to the UI font size if unset.
     pub fn agent_ui_font_size(&self, cx: &App) -> Pixels {
+        scaled_font_size(self.unscaled_agent_ui_font_size(cx), cx)
+    }
+
+    fn unscaled_agent_ui_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<AgentUiFontSize>()
             .map(|size| size.0)
             .or(self.agent_ui_font_size)
-            .map(clamp_font_size)
-            .unwrap_or_else(|| self.ui_font_size(cx))
+            .unwrap_or_else(|| self.unscaled_ui_font_size(cx))
     }
 
     pub fn agent_ui_font_family(&self) -> &SharedString {
@@ -410,11 +465,14 @@ impl ThemeSettings {
 
     /// Returns the agent panel buffer font size.
     pub fn agent_buffer_font_size(&self, cx: &App) -> Pixels {
+        scaled_font_size(self.unscaled_agent_buffer_font_size(cx), cx)
+    }
+
+    fn unscaled_agent_buffer_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<AgentBufferFontSize>()
             .map(|size| size.0)
             .or(self.agent_buffer_font_size)
-            .map(clamp_font_size)
-            .unwrap_or_else(|| self.buffer_font_size(cx))
+            .unwrap_or_else(|| self.unscaled_buffer_font_size(cx))
     }
 
     pub fn agent_buffer_font_family(&self) -> &SharedString {
@@ -424,11 +482,14 @@ impl ThemeSettings {
     }
 
     pub fn git_commit_buffer_font_size(&self, cx: &App) -> Pixels {
+        scaled_font_size(self.unscaled_git_commit_buffer_font_size(cx), cx)
+    }
+
+    fn unscaled_git_commit_buffer_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<GitCommitBufferFontSize>()
             .map(|size| size.0)
             .or(self.git_commit_buffer_font_size)
-            .map(clamp_font_size)
-            .unwrap_or_else(|| self.buffer_font_size(cx))
+            .unwrap_or_else(|| self.unscaled_buffer_font_size(cx))
     }
 
     /// Returns the font family to use in the markdown preview,
@@ -465,11 +526,14 @@ impl ThemeSettings {
     /// Note: the fallback deliberately uses `self.ui_font_size` instead of `ui_font_size(cx)`,
     /// so that temporary UI zoom does not also resize the markdown preview.
     pub fn markdown_preview_font_size(&self, cx: &App) -> Pixels {
+        scaled_font_size(self.unscaled_markdown_preview_font_size(cx), cx)
+    }
+
+    fn unscaled_markdown_preview_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<MarkdownPreviewFontSize>()
             .map(|size| size.0)
             .or(self.markdown_preview_font_size)
-            .map(clamp_font_size)
-            .unwrap_or_else(|| clamp_font_size(self.ui_font_size))
+            .unwrap_or(self.ui_font_size)
     }
 
     /// Returns the buffer font size, read from the settings.
@@ -615,7 +679,7 @@ pub fn setup_ui_font(window: &mut Window, cx: &mut App) -> gpui::Font {
 
 /// Sets the adjusted UI font size.
 pub fn adjust_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+    let ui_font_size = clamp_font_size(ThemeSettings::get_global(cx).unscaled_ui_font_size(cx));
     let adjusted_size = cx
         .try_global::<UiFontSize>()
         .map_or(ui_font_size, |adjusted_size| adjusted_size.0);
@@ -633,7 +697,8 @@ pub fn reset_ui_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of agent responses in the agent panel.
 pub fn adjust_agent_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let agent_ui_font_size = ThemeSettings::get_global(cx).agent_ui_font_size(cx);
+    let agent_ui_font_size =
+        clamp_font_size(ThemeSettings::get_global(cx).unscaled_agent_ui_font_size(cx));
     let adjusted_size = cx
         .try_global::<AgentUiFontSize>()
         .map_or(agent_ui_font_size, |adjusted_size| adjusted_size.0);
@@ -651,7 +716,8 @@ pub fn reset_agent_ui_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of user messages in the agent panel.
 pub fn adjust_agent_buffer_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let agent_buffer_font_size = ThemeSettings::get_global(cx).agent_buffer_font_size(cx);
+    let agent_buffer_font_size =
+        clamp_font_size(ThemeSettings::get_global(cx).unscaled_agent_buffer_font_size(cx));
     let adjusted_size = cx
         .try_global::<AgentBufferFontSize>()
         .map_or(agent_buffer_font_size, |adjusted_size| adjusted_size.0);
@@ -668,7 +734,8 @@ pub fn reset_agent_buffer_font_size(cx: &mut App) {
 }
 
 pub fn adjust_git_commit_buffer_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let git_commit_buffer_font_size = ThemeSettings::get_global(cx).git_commit_buffer_font_size(cx);
+    let git_commit_buffer_font_size =
+        clamp_font_size(ThemeSettings::get_global(cx).unscaled_git_commit_buffer_font_size(cx));
     let adjusted_size = cx
         .try_global::<GitCommitBufferFontSize>()
         .map_or(git_commit_buffer_font_size, |adjusted_size| adjusted_size.0);
@@ -685,7 +752,8 @@ pub fn reset_git_commit_buffer_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of the markdown preview.
 pub fn adjust_markdown_preview_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let markdown_preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
+    let markdown_preview_font_size =
+        clamp_font_size(ThemeSettings::get_global(cx).unscaled_markdown_preview_font_size(cx));
     let adjusted_size = cx
         .try_global::<MarkdownPreviewFontSize>()
         .map_or(markdown_preview_font_size, |adjusted_size| adjusted_size.0);
@@ -699,6 +767,55 @@ pub fn reset_markdown_preview_font_size(cx: &mut App) {
         cx.remove_global::<MarkdownPreviewFontSize>();
         cx.refresh_windows();
     }
+}
+
+/// The text size and contrast that the user asks the system for, see
+/// [`follow_system_text_preferences`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemTextPreferences {
+    /// What font sizes are multiplied by, after the user's settings and adjustments.
+    pub text_scale_factor: f32,
+    /// Whether themes use their high contrast variant, see [`ThemeSelection::name_for_contrast`].
+    pub increased_contrast: bool,
+}
+
+impl Default for SystemTextPreferences {
+    fn default() -> Self {
+        Self {
+            text_scale_factor: 1.,
+            increased_contrast: false,
+        }
+    }
+}
+
+impl Global for SystemTextPreferences {}
+
+impl SystemTextPreferences {
+    /// Returns the preferences that Zed follows, the defaults until a window reports others.
+    pub fn global(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+}
+
+/// Follows the text size and the contrast that the user asks the system for in `window`, see
+/// [`Window::text_scale_factor`] and [`Window::prefers_increased_contrast`]. Returns whether
+/// they changed, in which case the theme should be reloaded.
+pub fn follow_system_text_preferences(window: &Window, cx: &mut App) -> bool {
+    let preferences = SystemTextPreferences {
+        text_scale_factor: window.text_scale_factor(),
+        increased_contrast: window.prefers_increased_contrast(),
+    };
+    if SystemTextPreferences::global(cx) == preferences {
+        return false;
+    }
+    cx.set_global(preferences);
+    cx.refresh_windows();
+    true
+}
+
+/// Multiplies a font size by the text scale factor of the system, and clamps it.
+fn scaled_font_size(size: Pixels, cx: &App) -> Pixels {
+    clamp_font_size(size * SystemTextPreferences::global(cx).text_scale_factor)
 }
 
 /// Ensures font size is within the valid range.
@@ -806,6 +923,61 @@ mod tests {
             colors,
             ..Default::default()
         }
+    }
+
+    #[gpui::test]
+    fn font_sizes_follow_the_text_scale_factor_of_the_system(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = ::settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            crate::init(crate::LoadThemes::JustBase, cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let sizes = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let settings = ThemeSettings::get_global(cx);
+                (settings.ui_font_size(cx), settings.buffer_font_size(cx))
+            })
+        };
+        let (ui_font_size, buffer_font_size) = sizes(cx);
+
+        cx.simulate_text_preferences_change(1.5, false);
+        cx.update(|window, cx| assert!(follow_system_text_preferences(window, cx)));
+        assert_eq!(sizes(cx), (ui_font_size * 1.5, buffer_font_size * 1.5));
+
+        // Adjustments apply to the size before the factor, which still applies once.
+        cx.update(|_, cx| adjust_ui_font_size(cx, |size| size + px(2.)));
+        assert_eq!(sizes(cx).0, (ui_font_size + px(2.)) * 1.5);
+
+        cx.simulate_text_preferences_change(1., false);
+        cx.update(|window, cx| assert!(follow_system_text_preferences(window, cx)));
+        assert_eq!(sizes(cx).0, ui_font_size + px(2.));
+    }
+
+    #[test]
+    fn high_contrast_themes_apply_only_while_asked_for() {
+        let name = |name: &str| ThemeName(name.into());
+        let selection = ThemeSelection::Dynamic {
+            mode: ThemeAppearanceMode::System,
+            light: name("Light"),
+            dark: name("Dark"),
+            light_high_contrast: Some(name("Light High Contrast")),
+            dark_high_contrast: None,
+        };
+        assert_eq!(selection.name(Appearance::Light), name("Light"));
+        assert_eq!(
+            selection.name_for_contrast(Appearance::Light, true),
+            name("Light High Contrast")
+        );
+        // Without a high contrast theme for dark mode, the dark theme stays.
+        assert_eq!(
+            selection.name_for_contrast(Appearance::Dark, true),
+            name("Dark")
+        );
+        assert_eq!(
+            ThemeSelection::Static(name("Static")).name_for_contrast(Appearance::Dark, true),
+            name("Static")
+        );
     }
 
     #[test]

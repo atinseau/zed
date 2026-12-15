@@ -338,6 +338,14 @@ pub enum ThemeSelection {
         light: ThemeName,
         /// The theme to use for dark mode.
         dark: ThemeName,
+        /// The theme to use for light mode while the user asks the system for more contrast,
+        /// such as with "Increase Contrast" on iOS. Falls back to `light` if unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light_high_contrast: Option<ThemeName>,
+        /// The theme to use for dark mode while the user asks the system for more contrast.
+        /// Falls back to `dark` if unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dark_high_contrast: Option<ThemeName>,
     },
 }
 
@@ -350,6 +358,8 @@ impl Default for ThemeSelection {
             mode: ThemeAppearanceMode::default(),
             light: ThemeName(DEFAULT_LIGHT_THEME.into()),
             dark: ThemeName(DEFAULT_DARK_THEME.into()),
+            light_high_contrast: None,
+            dark_high_contrast: None,
         }
     }
 }

@@ -238,6 +238,10 @@ Zed follows the text size of the iOS settings, in Display & Brightness or in Acc
 
 With Increase Contrast on, a dynamic `theme` setting uses its `light_high_contrast` and `dark_high_contrast` themes, see [Themes](../themes.md#increased-contrast). Without them, and with the default settings, the themes do not change.
 
+### VoiceOver
+
+`gpui_platform_ios` exposes the AccessKit tree of each window to VoiceOver, so VoiceOver reads and activates the elements that Zed labels, such as the panel buttons and the items of the status bar. As on the desktop, Zed builds this tree only when it starts with `ZED_EXPERIMENTAL_A11Y=1`, which `SIMCTL_CHILD_ZED_EXPERIMENTAL_A11Y=1 xcrun simctl launch` sets in the simulator. Icon buttons without a label, such as those of the tab bar, read as unnamed buttons.
+
 ## Extensions
 
 Zed installs extensions from the extension store as on the desktop, with the `auto_install_extensions` setting, the Extensions page and `zed://extension/<id>` links. It installs, upgrades, downgrades and uninstalls themes, icon themes, languages, grammars and snippets in `~/Library/Application Support/Zed/extensions` inside the app container.

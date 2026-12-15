@@ -11630,9 +11630,19 @@ fn click_project_entry(
     modifiers: Modifiers,
     cx: &mut VisualTestContext,
 ) {
+    let position = project_entry_center(panel, path, cx);
+    cx.simulate_click(position, modifiers);
+    cx.run_until_parked();
+}
+
+fn project_entry_center(
+    panel: &Entity<ProjectPanel>,
+    path: &str,
+    cx: &mut VisualTestContext,
+) -> Point<Pixels> {
     let entry_id = find_project_entry(panel, path, cx).expect("clicked entry should exist");
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    let position = panel.read_with(cx, |panel, cx| {
+    panel.read_with(cx, |panel, cx| {
         let worktree_id = panel
             .project
             .read(cx)
@@ -11658,9 +11668,7 @@ fn click_project_entry(
         bounds.origin
             + scroll.base_handle.offset()
             + point(bounds.size.width / 2., item_height * (index as f32 + 0.5))
-    });
-    cx.simulate_click(position, modifiers);
-    cx.run_until_parked();
+    })
 }
 
 pub(crate) fn select_path_with_mark(
@@ -12580,6 +12588,38 @@ async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext
         assert_eq!(
             context_menu.anchor, None,
             "mouse-deployed menus should not force an anchor"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_long_press_on_entry_opens_its_context_menu(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;
+    let cx = &mut cx;
+
+    let entry_id =
+        find_project_entry(&panel, "root/file_1.txt", cx).expect("file should exist for this test");
+    let position = project_entry_center(&panel, "root/file_1.txt", cx);
+
+    // A touch screen has no right click, so a long press clicks the secondary button.
+    for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
+        cx.simulate_event(gpui::LongPressEvent {
+            phase,
+            start_position: position,
+            position,
+        });
+    }
+
+    panel.update(cx, |panel, _| {
+        let context_menu = panel
+            .context_menu
+            .as_ref()
+            .expect("a long press should deploy the context menu");
+        assert_eq!(context_menu.position, position);
+        assert_eq!(
+            panel.selection.map(|selection| selection.entry_id),
+            Some(entry_id)
         );
     });
 }

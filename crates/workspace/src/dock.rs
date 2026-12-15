@@ -1713,6 +1713,8 @@ pub mod test {
         pub flexible: bool,
         pub activation_priority: u32,
         pub pane: Option<Entity<Pane>>,
+        /// The icon of the panel's button, which the panel has only with an icon.
+        pub icon: Option<ui::IconName>,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -1731,6 +1733,7 @@ pub mod test {
                 flexible: false,
                 activation_priority,
                 pane: None,
+                icon: None,
             }
         }
 
@@ -1825,11 +1828,11 @@ pub mod test {
         }
 
         fn icon(&self, _window: &Window, _: &App) -> Option<ui::IconName> {
-            None
+            self.icon
         }
 
         fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-            None
+            self.icon.map(|_| "Test Panel")
         }
 
         fn toggle_action(&self) -> Box<dyn Action> {

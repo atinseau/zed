@@ -151,7 +151,7 @@ pub use toolbar::{
     PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
 };
 pub use ui;
-use ui::{Window, prelude::*};
+use ui::{ScrollAxes, Scrollbars, Window, WithScrollbar, prelude::*};
 use url::Url;
 use util::{
     ResultExt, TryFutureExt,
@@ -13199,8 +13199,9 @@ fn inset_by_safe_area(
 
 /// Lays out `items` along a rail on `side`, away from the system status bar and the items
 /// that the platform shows at the start of the rail. The rail scrolls when the items do not
-/// fit between them.
-fn render_rail(side: RailSide, items: AnyElement, window: &Window) -> AnyElement {
+/// fit between them, and then shows a scrollbar, since a finger has no scroll wheel to find
+/// the items out of sight.
+fn render_rail(side: RailSide, items: AnyElement, window: &mut Window, cx: &mut App) -> AnyElement {
     let insets = window.insets();
     let safe_area = insets.safe_area;
     let bar_items_end = insets
@@ -13219,25 +13220,33 @@ fn render_rail(side: RailSide, items: AnyElement, window: &Window) -> AnyElement
             div()
                 .when_some(bar_items_end, |rail, end| rail.pt(end + px(8.)))
                 .pb(safe_area.bottom + px(8.)),
-            scrolling_area.overflow_y_scroll().child(
-                v_flex()
-                    .min_h_full()
-                    .justify_end()
-                    .items_center()
-                    .debug_selector(|| "workspace-rail-items".into())
-                    .child(items),
-            ),
+            scrolling_area
+                .child(
+                    v_flex()
+                        .min_h_full()
+                        .justify_end()
+                        .items_center()
+                        .debug_selector(|| "workspace-rail-items".into())
+                        .child(items),
+                )
+                .custom_scrollbars(Scrollbars::always_visible(ScrollAxes::Vertical), window, cx),
         ),
         Axis::Horizontal => (
             div().pl(bar_items_end.map_or(safe_area.left, |end| end.max(safe_area.left)) + px(16.)),
-            scrolling_area.overflow_x_scroll().child(
-                h_flex()
-                    .min_w_full()
-                    .h_full()
-                    .items_center()
-                    .debug_selector(|| "workspace-rail-items".into())
-                    .child(items),
-            ),
+            scrolling_area
+                .child(
+                    h_flex()
+                        .min_w_full()
+                        .h_full()
+                        .items_center()
+                        .debug_selector(|| "workspace-rail-items".into())
+                        .child(items),
+                )
+                .custom_scrollbars(
+                    Scrollbars::always_visible(ScrollAxes::Horizontal),
+                    window,
+                    cx,
+                ),
         ),
     };
     padding
@@ -13289,7 +13298,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         .zip(content.workspace())
         .map(|(side, workspace)| {
             let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
-            render_rail(side, panel_buttons, window)
+            render_rail(side, panel_buttons, window, cx)
         });
     let go_back = cx
         .try_global::<BackNavigation>()
@@ -15678,6 +15687,68 @@ mod tests {
         );
         assert_eq!(items.top(), px(433. + 8.));
         assert_eq!(items.bottom(), px(678. - 20. - 8.));
+    }
+
+    #[gpui::test]
+    async fn test_rail_shows_a_scrollbar_when_its_items_overflow(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(466.), px(678.)));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            for activation_priority in 0..8 {
+                let panel = cx.new(|cx| TestPanel {
+                    icon: Some(IconName::Folder),
+                    ..TestPanel::new(DockPosition::Right, activation_priority, cx)
+                });
+                workspace.add_panel(panel, window, cx);
+            }
+        });
+
+        // Scrollbar thumbs are the only thin quads in the rail.
+        let thin_quads_in_rail = |cx: &mut VisualTestContext, bar_items: Vec<Bounds<Pixels>>| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area: Edges {
+                    right: px(84.),
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                bar_items,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let rail = cx.debug_bounds("workspace-rail").expect("rail bounds");
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| {
+                        let width = quad.bounds.size.width.0 / scale;
+                        let origin = gpui::point(
+                            px(quad.bounds.origin.x.0 / scale),
+                            px(quad.bounds.origin.y.0 / scale),
+                        );
+                        width > 0. && width <= 8. && rail.contains(&origin)
+                    })
+                    .count()
+            })
+        };
+
+        assert_eq!(thin_quads_in_rail(cx, Vec::new()), 0);
+
+        // Below the bar items of an iPhone Duo, the eight buttons do not fit.
+        let bar_items = vec![Bounds::new(
+            gpui::point(px(399.), px(179.)),
+            gpui::size(px(38.), px(254.)),
+        )];
+        assert!(thin_quads_in_rail(cx, bar_items) > 0);
     }
 
     #[gpui::test]

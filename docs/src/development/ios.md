@@ -215,6 +215,17 @@ From iOS 27.1, an iPhone Duo shows the status bar and the navigation bar of a wi
 - In every window, a "More" button that GPUI adds after them. It opens the application menus of `crates/zed/src/zed/app_menus.rs` as a native menu, so every menu command can be reached by touch.
 - Below these items, the panel buttons, which the workspace shows in a rail along the reserved edge. `WindowInsets::bar_items` tells the rail where the items of the navigation bar end, and the rail scrolls when its buttons do not fit below them, as in a folded Duo.
 
+### Touch
+
+GPUI reports whether the primary pointer of a window is coarse, like the CSS media query `(pointer: coarse)`. It is coarse on iOS. Shared crates adapt to touch through `Window::primary_pointer_is_coarse` rather than the target platform, so desktop windows, whose pointer is fine, do not change.
+
+- Buttons take touches up to 44 × 44 points around them without growing, through `InteractiveElement::min_touch_target`. A touch only reaches that area when it lands on no other element that has one, so neighbors keep their own touches.
+- List items show what they reveal on hover, such as the close button of every row of the tab switcher.
+- Panes keep their new, split and zoom buttons when they lose the focus, and the tab bar and the rail show a scrollbar when their contents overflow.
+- A long press on a tab opens its menu. Moving the finger then closes the menu and drags the tab, which lifting the finger drops, as for any element with `on_drag`.
+- A drag that starts within 16 points of a pane divider resizes the panes.
+- The `ios` block of the default settings frames the active pane of a split, and the tab switcher previews no tab before the user picks one.
+
 ## Extensions
 
 Zed installs extensions from the extension store as on the desktop, with the `auto_install_extensions` setting, the Extensions page and `zed://extension/<id>` links. It installs, upgrades, downgrades and uninstalls themes, icon themes, languages, grammars and snippets in `~/Library/Application Support/Zed/extensions` inside the app container.

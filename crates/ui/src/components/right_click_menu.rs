@@ -242,6 +242,23 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                 let position = element_state.position.clone();
                 let child_bounds = prepaint_state.child_bounds;
 
+                // A long press that goes on to drag the element closes the menu it opened, as
+                // on iPadOS, see `Window::drag_with_long_press`.
+                window.on_mouse_event({
+                    let menu = menu.clone();
+                    move |event: &LongPressEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture
+                            && event.phase == TouchPhase::Moved
+                            && cx.has_active_drag()
+                        {
+                            let open_menu = menu.borrow().clone();
+                            if let Some(open_menu) = open_menu {
+                                open_menu.update(cx, |_, cx| cx.emit(DismissEvent));
+                            }
+                        }
+                    }
+                });
+
                 let deploy_menu = Rc::new(
                     move |pointer_position: Point<Pixels>, window: &mut Window, cx: &mut App| {
                         let Some(new_menu) = (builder)(window, cx) else {
@@ -320,8 +337,9 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, EventEmitter, FocusHandle, Focusable, Render, Styled as _,
-        TestAppContext, VisualTestContext, point, size,
+        AppContext as _, Context, EventEmitter, FocusHandle, Focusable, Render,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, VisualTestContext, point,
+        size,
     };
 
     use super::*;
@@ -362,6 +380,71 @@ mod tests {
                     }),
             )
         }
+    }
+
+    struct DraggedTrigger;
+
+    impl Render for DraggedTrigger {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(10.))
+        }
+    }
+
+    struct DraggableRightClickMenuTestView;
+
+    impl Render for DraggableRightClickMenuTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                right_click_menu("menu")
+                    .trigger(|_, _, _| {
+                        div()
+                            .id("trigger")
+                            .w(px(100.))
+                            .h(px(40.))
+                            .on_drag((), |_, _, _, cx| cx.new(|_| DraggedTrigger))
+                    })
+                    .menu(|_, cx| {
+                        cx.new(|cx| TestMenu {
+                            focus_handle: cx.focus_handle(),
+                        })
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn dragging_from_a_long_press_closes_its_menu(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| {
+            DraggableRightClickMenuTestView
+        });
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let start = point(px(30.), px(20.));
+        let long_press = |cx: &mut VisualTestContext, phase, position| {
+            cx.simulate_event(LongPressEvent {
+                phase,
+                start_position: start,
+                position,
+            });
+            for _ in 0..3 {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+        };
+        long_press(&mut cx, TouchPhase::Started, start);
+        assert!(
+            cx.debug_bounds("MENU").is_some(),
+            "the long press opens the menu"
+        );
+
+        long_press(&mut cx, TouchPhase::Moved, point(px(60.), px(20.)));
+        long_press(&mut cx, TouchPhase::Moved, point(px(90.), px(20.)));
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert!(
+            cx.debug_bounds("MENU").is_none(),
+            "dragging closes the menu"
+        );
     }
 
     #[gpui::test]

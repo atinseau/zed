@@ -3446,22 +3446,28 @@ impl Pane {
                                         }),
                                     )
                                 })
-                                .when_some(parent_abs_path, |menu, parent_abs_path| {
-                                    menu.entry(
-                                        "Open in Terminal",
-                                        Some(Box::new(OpenInTerminal)),
-                                        window.handler_for(&pane, move |_, window, cx| {
-                                            window.dispatch_action(
-                                                OpenTerminal {
-                                                    working_directory: parent_abs_path.clone(),
-                                                    local: false,
-                                                }
-                                                .boxed_clone(),
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                });
+                                // iOS cannot start processes, so its local projects have no
+                                // terminal.
+                                .when_some(
+                                    parent_abs_path
+                                        .filter(|_| !(is_local && cfg!(target_os = "ios"))),
+                                    |menu, parent_abs_path| {
+                                        menu.entry(
+                                            "Open in Terminal",
+                                            Some(Box::new(OpenInTerminal)),
+                                            window.handler_for(&pane, move |_, window, cx| {
+                                                window.dispatch_action(
+                                                    OpenTerminal {
+                                                        working_directory: parent_abs_path.clone(),
+                                                        local: false,
+                                                    }
+                                                    .boxed_clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    },
+                                );
                         } else {
                             menu = menu.map(pin_tab_entries);
                         }

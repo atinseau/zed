@@ -57,12 +57,12 @@ pub fn init(cx: &mut App) {
             workspace.register_action(TerminalPanel::new_terminal);
             workspace.register_action(TerminalPanel::open_terminal);
             workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-                if is_enabled_in_workspace(workspace, cx) {
+                if panel_opens_in_workspace(workspace, cx) {
                     workspace.toggle_panel_focus::<TerminalPanel>(window, cx);
                 }
             });
             workspace.register_action(|workspace, _: &Toggle, window, cx| {
-                if is_enabled_in_workspace(workspace, cx) {
+                if panel_opens_in_workspace(workspace, cx) {
                     if !workspace.toggle_panel_focus::<TerminalPanel>(window, cx) {
                         workspace.close_panel::<TerminalPanel>(window, cx);
                     }
@@ -274,7 +274,7 @@ impl TerminalPanel {
             self.serialize(cx);
         }
         cx.notify();
-        if self.active && self.has_no_terminals(cx) {
+        if self.active && self.has_no_terminals(cx) && !self.explains_missing_local_terminals(cx) {
             let working_directory = self
                 .workspace
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
@@ -298,15 +298,19 @@ impl TerminalPanel {
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
         let mut restored = false;
-        if let Some((database_id, serialization_key, kvp)) = workspace
-            .read_with(cx, |workspace, cx| {
-                workspace
-                    .database_id()
-                    .zip(TerminalPanel::serialization_key(workspace))
-                    .map(|(id, key)| (id, key, KeyValueStore::global(cx)))
-            })
-            .ok()
-            .flatten()
+        let lacks_terminals = workspace
+            .read_with(cx, |workspace, cx| lacks_local_terminals(workspace, cx))
+            .unwrap_or(false);
+        if !lacks_terminals
+            && let Some((database_id, serialization_key, kvp)) = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace
+                        .database_id()
+                        .zip(TerminalPanel::serialization_key(workspace))
+                        .map(|(id, key)| (id, key, KeyValueStore::global(cx)))
+                })
+                .ok()
+                .flatten()
             && let Some(serialized_panel) = cx
                 .background_spawn(async move { kvp.read_kvp(&serialization_key) })
                 .await
@@ -1232,6 +1236,16 @@ impl TerminalPanel {
             .is_some_and(|workspace| is_enabled_in_workspace(workspace.read(cx), cx))
     }
 
+    /// Whether the panel explains that a local project has no terminal. iOS cannot start
+    /// processes, so terminals run only on the host of a remote project there.
+    fn explains_missing_local_terminals(&self, cx: &App) -> bool {
+        self.has_no_terminals(cx)
+            && self
+                .workspace
+                .upgrade()
+                .is_some_and(|workspace| lacks_local_terminals(workspace.read(cx), cx))
+    }
+
     fn activate_pane_in_direction(
         &mut self,
         direction: SplitDirection,
@@ -1296,6 +1310,18 @@ pub fn prepare_task_for_spawn(
 
 fn is_enabled_in_workspace(workspace: &Workspace, cx: &App) -> bool {
     workspace.project().read(cx).supports_terminal(cx)
+}
+
+/// Whether the panel opens: where the project runs terminals, and for local projects on iOS,
+/// where the panel explains that they have none.
+fn panel_opens_in_workspace(workspace: &Workspace, cx: &App) -> bool {
+    is_enabled_in_workspace(workspace, cx) || lacks_local_terminals(workspace, cx)
+}
+
+/// Whether the project is local on iOS, which cannot start processes, so that it has no
+/// terminal and restores none.
+fn lacks_local_terminals(workspace: &Workspace, cx: &App) -> bool {
+    cfg!(target_os = "ios") && workspace.project().read(cx).is_local()
 }
 
 pub fn new_terminal_pane(
@@ -1496,6 +1522,42 @@ impl Render for TerminalPanel {
                 )
                 .child(Label::new(label).color(Color::Muted))
         });
+        let missing_local_terminals = self.explains_missing_local_terminals(cx).then(|| {
+            v_flex()
+                .absolute()
+                .inset_0()
+                .p_4()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .text_center()
+                .bg(cx.theme().colors().editor_background)
+                .child(Label::new("Terminals Run on a Remote Host"))
+                .child(
+                    div().max_w_112().child(
+                        Label::new(
+                            "Zed cannot start processes on this device, so local projects have \
+                             no terminal. Open a remote project to use the terminals of its host.",
+                        )
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    ),
+                )
+                .child(
+                    Button::new("open-remote-project", "Open Remote Project").on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(
+                                zed_actions::OpenRemote {
+                                    from_existing_connection: false,
+                                    create_new_window: None,
+                                }
+                                .boxed_clone(),
+                                cx,
+                            );
+                        },
+                    ),
+                )
+        });
         self.workspace
             .update(cx, |workspace, cx| {
                 registrar
@@ -1517,6 +1579,7 @@ impl Render for TerminalPanel {
                         cx,
                     ))
                     .children(restoring_placeholder)
+                    .children(missing_local_terminals)
             })
             .ok()
             .map(|div| {
@@ -1740,7 +1803,11 @@ impl Panel for TerminalPanel {
         if !active || old_active == active || self.restoring || !self.has_no_terminals(cx) {
             return;
         }
+        // The workspace activates the panel while it updates, so it is read once deferred.
         cx.defer_in(window, |this, window, cx| {
+            if this.explains_missing_local_terminals(cx) {
+                return;
+            }
             let Ok(kind) = this
                 .workspace
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
@@ -1779,7 +1846,9 @@ impl Panel for TerminalPanel {
     }
 
     fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {
-        if (self.is_enabled(cx) || !self.has_no_terminals(cx))
+        if (self.is_enabled(cx)
+            || !self.has_no_terminals(cx)
+            || self.explains_missing_local_terminals(cx))
             && TerminalSettings::get_global(cx).button
         {
             Some(IconName::TerminalAlt)
@@ -1952,6 +2021,46 @@ mod tests {
             ),
             "We want to show to the user the entire command spawned"
         );
+    }
+
+    #[cfg(target_os = "ios")]
+    #[gpui::test]
+    async fn explains_that_local_projects_have_no_terminal(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    cx.new(|cx| TerminalPanel::new(workspace, window, cx))
+                })
+            })
+            .unwrap();
+
+        window_handle
+            .update(cx, |_, window, cx| {
+                terminal_panel.update(cx, |terminal_panel, cx| {
+                    terminal_panel.set_active(true, window, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window_handle
+            .update(cx, |_, window, cx| {
+                terminal_panel.update(cx, |terminal_panel, cx| {
+                    assert!(terminal_panel.explains_missing_local_terminals(cx));
+                    assert!(terminal_panel.icon(window, cx).is_some());
+                    assert!(
+                        terminal_panel.has_no_terminals(cx)
+                            && terminal_panel.pending_terminals_to_add == 0,
+                        "the panel should not try to start a terminal"
+                    );
+                })
+            })
+            .unwrap();
     }
 
     #[gpui::test]

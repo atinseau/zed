@@ -200,6 +200,8 @@ pub fn deploy_context_menu(
 
         let focus = window.focused(cx);
         let has_reveal_target = editor.target_file(cx).is_some();
+        // iOS cannot start processes, so its local projects have no terminal.
+        let has_terminal = !(cfg!(target_os = "ios") && project.read(cx).is_local());
         let has_selections = editor
             .selections
             .all::<PointUtf16>(&display_map)
@@ -314,11 +316,13 @@ pub fn deploy_context_menu(
                 .when(is_svg, |builder| {
                     builder.action("Open SVG Preview", Box::new(OpenSvgPreview))
                 })
-                .action_disabled_when(
-                    !has_reveal_target,
-                    "Open in Terminal",
-                    Box::new(OpenInTerminal),
-                )
+                .when(has_terminal, |builder| {
+                    builder.action_disabled_when(
+                        !has_reveal_target,
+                        "Open in Terminal",
+                        Box::new(OpenInTerminal),
+                    )
+                })
                 .action_disabled_when(
                     !has_git_repo,
                     "Copy Permalink to Line",

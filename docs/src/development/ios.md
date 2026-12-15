@@ -75,7 +75,7 @@ Arguments after the bundle identifier reach Zed like command line arguments, for
 ### Touch and keyboard input in the simulator
 
 Since Xcode 27, simulators run in Device Hub, which has no I/O menu. A hardware keyboard is connected to the simulator, so iOS shows no software keyboard, and the "Capture Keyboard" toolbar button sends the keys of the Mac to the simulator while Device Hub is the active app. Holding Escape stops the capture.
-A click on the simulated screen is a tap. GPUI delivers a tap as a mouse down followed by a mouse up when the finger lifts, so buttons work with taps. See [Gaps in GPUI](#gaps-in-gpui) for the keys that a hardware keyboard cannot send to Zed.
+A click on the simulated screen is a tap. GPUI delivers a tap as a mouse down followed by a mouse up when the finger lifts, so buttons work with taps. The keys that Device Hub captures reach Zed as those of a hardware keyboard, so key bindings such as ⌘⇧P run. Device Hub sends the position of each key, so the keyboard layout of the simulator decides its character.
 
 ## Signing for devices
 
@@ -175,6 +175,7 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/extensions_ui` | The "Install Dev Extension" button is absent, and the `zed: install dev extension` and `zed: rebuild dev extension` actions are not registered. | Cargo, rustup and the Clang of the WASI SDK compile dev extensions, and an app cannot spawn processes. |
 | `crates/sandbox` | `Sandbox::can_create` and `Sandbox::wrap` return `SandboxError::UnsupportedPlatform`. | An app cannot spawn processes, so there is no command to sandbox. |
 | `crates/fs` | The `trash` crate is not a dependency. Moving a file to the trash fails with an explicit error, and "Delete" still removes it. File paths and exclusive renames use the same Darwin calls as macOS. | An iOS app has no system trash, and `trash` has no iOS backend. |
+| `crates/project` (`Project::supports_terminal`), `crates/terminal_view`, `crates/project_panel`, `crates/editor`, `crates/workspace` (tab menu) | Local projects have no terminal. The terminal panel of a local project explains that terminals run on the host of a remote project and opens the list of remote projects, restores no terminal of an earlier session, and "Open in Terminal" is absent from the menus of local files. Remote projects keep their terminals. | An app cannot spawn processes. |
 | `crates/settings/src/vscode_import.rs` | Terminal settings are not imported from VS Code. | VS Code has no iOS terminal settings, and an iOS app has no local shell. |
 | `crates/screen_capture`, `crates/livekit_client` | No screen can be shared. `screen_capture::sources` fails with an explicit error, and the frame type has no values. Remote video tracks still play. | Zed has no iOS screen capture backend. |
 | `crates/client/src/telemetry.rs` | Telemetry reports the OS as "iOS" with the version from `NSProcessInfo`, as on macOS. | iOS is a separate operating system with its own versions. |
@@ -273,11 +274,10 @@ The extension API calls that need a process or a desktop platform fail with an e
 
 These iOS behaviors depend on GPUI, which Zed takes from `zed-industries/gpui`:
 
-- `PlatformInfo::is_mac` is false on iOS, so `Modifiers::secondary` and `Modifiers::secondary_key` in `gpui/src/platform/keystroke.rs` use Control instead of Command. With a hardware keyboard, Control-click goes to a definition where Command-click does on macOS.
 - `prompt_for_paths` and `prompt_for_new_path` of `gpui_platform_ios` fail with "not yet implemented", so Zed uses its own path prompt.
 - `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so Zed leaves out the actions that depend on them, listed above.
 - `gpui_platform_ios` connects one window scene with one window.
-- `gpui_platform_ios` reports no key events. Its views implement neither `pressesBegan:` and `pressesEnded:` nor `keyCommands`, so a hardware keyboard reaches Zed only as text input, through `insertText:` and `deleteBackward` of its `UIKeyInput` view, and only while a text input has the focus. Key bindings never run: Command and Control shortcuts such as ⌘S or ⌘⇧P, Escape, the arrow keys and every other key that the keymap binds. Return arrives as a line break, which editors handle as enter, see above.
+- UIKit does not repeat the presses of a held key, so a held arrow key or shortcut acts once.
 - `set_menus` of `gpui_platform_ios` shows the application menus only behind the "More" item of the navigation bar.
 - `App::set_window_appearance` does nothing on iOS, so the system interface of the window, such as the software keyboard, follows the system appearance and not the theme. Zed sets the status bar style through `gpui_platform_ios::ios::set_status_bar_style`, which `gpui_platform` does not re-export.
 - Text elements report their unwrapped width as their minimum content width, unlike CSS, where the minimum is the longest word. A flexible element with text therefore cannot become narrower than its longest line unless its minimum width is zero or it clips its overflow.

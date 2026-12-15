@@ -2417,8 +2417,11 @@ impl Project {
     }
 
     #[inline]
+    /// Whether the project can run terminals, which start a process on the machine of the
+    /// project. iOS cannot start processes, so its local projects have none, and its remote
+    /// projects run their terminals on the host.
     pub fn supports_terminal(&self, _cx: &App) -> bool {
-        self.is_local() || self.is_via_remote_server()
+        (self.is_local() && !cfg!(target_os = "ios")) || self.is_via_remote_server()
     }
 
     #[inline]

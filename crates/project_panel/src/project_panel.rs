@@ -1219,7 +1219,11 @@ impl ProjectPanel {
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
                             })
-                            .action("Open in Terminal", Box::new(OpenInTerminal))
+                            // iOS cannot start processes, so its local projects have no
+                            // terminal.
+                            .when(!(is_local && cfg!(target_os = "ios")), |menu| {
+                                menu.action("Open in Terminal", Box::new(OpenInTerminal))
+                            })
                             .when(is_markdown, |menu| {
                                 menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                             })

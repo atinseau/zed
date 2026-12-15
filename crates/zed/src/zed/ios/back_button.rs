@@ -1,49 +1,75 @@
-//! A native back button at the head of the rail of iOS windows, and the back gesture.
+//! The back button of iOS windows and the back gesture.
 //!
-//! iOS apps have no window controls or menu bar, so without a button a window that Zed
-//! opens over the workspace, such as the settings, could not be left. The button closes
-//! what the window shows over its content, or goes back in the active pane. The swipe from
-//! the leading edge of the screen does the same.
+//! iOS apps have no window controls or menu bar, so without a back button a window that Zed
+//! opens over the workspace, such as the settings, could not be left. The button closes what
+//! the window shows over its content, or goes back in the active pane. iOS shows it in the
+//! navigation bar of the window, which the vertical bar holds on the side of an iPhone Duo.
+//! The swipe from the leading edge of the screen does the same.
 
-use std::{cell::Cell, ptr::NonNull};
-
-use block2::RcBlock;
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
-use gpui::{
-    AnyElement, App, Entity, Global, IntoElement as _, NativeView, ParentElement as _, Styled as _,
-    Subscription, Task, Window, WindowId, div, px,
-};
-use objc2::{MainThreadMarker, rc::Retained};
-use objc2_foundation::NSString;
-use objc2_ui_kit::{
-    NSObjectUIAccessibility as _, UIAction, UIButton, UIButtonType, UIControl, UIControlState,
-    UIImage, UIImageSymbolConfiguration, UIImageSymbolWeight,
-};
-use theme::ActiveTheme as _;
-use workspace::{BackNavigation, MultiWorkspace, RailLeadingItem, Workspace, dock::DockPosition};
-
-/// The size of the touch target, as recommended by Apple's Human Interface Guidelines.
-const BUTTON_SIZE: f32 = 48.;
+use gpui::{AnyWindowHandle, App, Entity, Global, Subscription, Window, WindowId};
+use gpui_platform_ios::ios::{NavigationBarItem, set_leading_navigation_bar_item};
+use util::ResultExt as _;
+use workspace::{BackNavigation, MultiWorkspace, Workspace, dock::DockPosition};
 
 pub(crate) fn init(cx: &mut App) {
-    let closed_windows = cx.on_window_closed(|cx, window_id| {
-        if let Some(buttons) = cx.try_global::<BackButtons>()
-            && buttons.buttons.contains_key(&window_id)
-        {
-            cx.global_mut::<BackButtons>().buttons.remove(&window_id);
+    // UIKit calls the button's handler outside GPUI's event dispatch, so a task handles presses.
+    let (presses_tx, mut presses_rx) = mpsc::unbounded::<AnyWindowHandle>();
+    cx.spawn(async move |cx| {
+        while let Some(window) = presses_rx.next().await {
+            window.update(cx, |_, window, cx| go_back(window, cx)).ok();
         }
+    })
+    .detach();
+
+    let closed_windows = cx.on_window_closed(|cx, window_id| {
+        cx.global_mut::<BackButtons>().shown.remove(&window_id);
     });
     cx.set_global(BackButtons {
-        buttons: HashMap::default(),
+        shown: HashMap::default(),
+        presses: presses_tx,
         _closed_windows: closed_windows,
     });
-    RailLeadingItem::set_global(render_back_button, cx);
     BackNavigation::set_global(
-        |workspace, window, cx| BackAction::for_window(workspace, window, cx).enabled(),
+        |workspace, window, cx| {
+            let action = BackAction::for_window(workspace, window, cx);
+            show_back_button(action, window, cx);
+            action.enabled()
+        },
         go_back,
         cx,
     );
+}
+
+/// The back button shown in each window.
+struct BackButtons {
+    shown: HashMap<WindowId, BackAction>,
+    presses: mpsc::UnboundedSender<AnyWindowHandle>,
+    _closed_windows: Subscription,
+}
+
+impl Global for BackButtons {}
+
+fn show_back_button(action: BackAction, window: &Window, cx: &mut App) {
+    let window_handle = window.window_handle();
+    let buttons = cx.global_mut::<BackButtons>();
+    if buttons.shown.insert(window_handle.window_id(), action) == Some(action) {
+        return;
+    }
+    let presses = buttons.presses.clone();
+    set_leading_navigation_bar_item(
+        window,
+        Some(NavigationBarItem {
+            system_image: action.symbol_name().to_string(),
+            title: action.title().to_string(),
+            enabled: action.enabled(),
+            on_press: Box::new(move || {
+                presses.unbounded_send(window_handle).ok();
+            }),
+        }),
+    )
+    .log_err();
 }
 
 fn go_back(window: &mut Window, cx: &mut App) {
@@ -51,22 +77,12 @@ fn go_back(window: &mut Window, cx: &mut App) {
     BackAction::for_window(workspace.as_ref(), window, cx).perform(window, cx);
 }
 
-struct BackButtons {
-    buttons: HashMap<WindowId, BackButton>,
-    _closed_windows: Subscription,
+fn workspace_in(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+    Some(multi_workspace.read(cx).workspace().clone())
 }
 
-impl Global for BackButtons {}
-
-struct BackButton {
-    native_view: NativeView,
-    button: Retained<UIButton>,
-    main_thread: MainThreadMarker,
-    action: Cell<Option<BackAction>>,
-    _presses: Task<()>,
-}
-
-/// What the button does in a window, which decides its symbol.
+/// What the back button does in a window, which decides its symbol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackAction {
     CloseWindow,
@@ -130,7 +146,7 @@ impl BackAction {
         }
     }
 
-    fn accessibility_label(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             BackAction::CloseWindow | BackAction::CloseModal | BackAction::CloseDock(_) => "Close",
             BackAction::GoBack { .. } => "Back",
@@ -142,111 +158,5 @@ impl BackAction {
             BackAction::GoBack { enabled } => enabled,
             BackAction::CloseWindow | BackAction::CloseModal | BackAction::CloseDock(_) => true,
         }
-    }
-}
-
-fn workspace_in(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
-    let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
-    Some(multi_workspace.read(cx).workspace().clone())
-}
-
-fn render_back_button(
-    workspace: Option<&Entity<Workspace>>,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let window_id = window.window_handle().window_id();
-    let has_button = cx
-        .try_global::<BackButtons>()
-        .is_some_and(|buttons| buttons.buttons.contains_key(&window_id));
-    if !has_button {
-        match BackButton::new(window, cx) {
-            Ok(button) => {
-                cx.global_mut::<BackButtons>()
-                    .buttons
-                    .insert(window_id, button);
-            }
-            Err(error) => {
-                log::error!("failed to create the back button: {error:#}");
-                return div().into_any_element();
-            }
-        }
-    }
-
-    let action = BackAction::for_window(workspace, window, cx);
-    let background = cx.theme().colors().title_bar_background;
-    let Some(button) = cx.global::<BackButtons>().buttons.get(&window_id) else {
-        return div().into_any_element();
-    };
-    button.update(action);
-    let native_view = button.native_view.clone();
-    native_view.set_background(background, cx);
-    div()
-        .size(px(BUTTON_SIZE))
-        .child(native_view)
-        .into_any_element()
-}
-
-impl BackButton {
-    fn new(window: &mut Window, cx: &mut App) -> anyhow::Result<Self> {
-        let main_thread =
-            MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("not on the main thread"))?;
-        // UIKit calls the handler while GPUI may be updating the app, so the press is
-        // handled by a task.
-        let (presses_tx, mut presses_rx) = mpsc::unbounded::<()>();
-        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-            presses_tx.unbounded_send(()).ok();
-        });
-        // SAFETY: The handler is a live block, which UIKit copies.
-        let action = unsafe { UIAction::actionWithHandler(RcBlock::as_ptr(&handler), main_thread) };
-        let button = UIButton::buttonWithType_primaryAction(
-            UIButtonType::System,
-            Some(&action),
-            main_thread,
-        );
-        button.setPreferredSymbolConfiguration_forImageInState(
-            Some(
-                &UIImageSymbolConfiguration::configurationWithPointSize_weight(
-                    22.,
-                    UIImageSymbolWeight::Semibold,
-                ),
-            ),
-            UIControlState::Normal,
-        );
-
-        // SAFETY: The button is a live `UIView` outside any view hierarchy.
-        let native_view = unsafe { NativeView::new(NonNull::from(&*button).cast(), window, cx)? };
-
-        let window_handle = window.window_handle();
-        let presses = cx.spawn(async move |cx| {
-            while presses_rx.next().await.is_some() {
-                window_handle
-                    .update(cx, |_, window, cx| go_back(window, cx))
-                    .ok();
-            }
-        });
-
-        Ok(Self {
-            native_view,
-            button,
-            main_thread,
-            action: Cell::new(None),
-            _presses: presses,
-        })
-    }
-
-    fn update(&self, action: BackAction) {
-        if self.action.replace(Some(action)) == Some(action) {
-            return;
-        }
-        let image = UIImage::systemImageNamed(&NSString::from_str(action.symbol_name()));
-        self.button
-            .setImage_forState(image.as_deref(), UIControlState::Normal);
-        let control: &UIControl = &self.button;
-        control.setEnabled(action.enabled());
-        self.button.setAccessibilityLabel(
-            Some(&NSString::from_str(action.accessibility_label())),
-            self.main_thread,
-        );
     }
 }

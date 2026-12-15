@@ -13064,30 +13064,6 @@ pub fn client_side_decorations(
 /// room for the system status bar only. The side of an iPhone Duo is 84 points thick.
 const MIN_RAIL_THICKNESS: Pixels = px(72.);
 
-/// The length that the system status bar takes at the start of a rail. On the side of an
-/// iPhone Duo, it shows the time and the connectivity indicators in a column, below the
-/// camera housing when the phone is folded, which takes 160 points in all.
-const RAIL_STATUS_BAR_LENGTH: Pixels = px(168.);
-
-/// Builds the item that leads the rail of every window, such as a button that closes what
-/// the window shows. It is given the workspace of the window, which windows other than
-/// workspaces don't have. See [`rail_side`].
-#[derive(Clone)]
-pub struct RailLeadingItem(
-    Rc<dyn Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> AnyElement>,
-);
-
-impl Global for RailLeadingItem {}
-
-impl RailLeadingItem {
-    pub fn set_global(
-        build: impl Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> AnyElement + 'static,
-        cx: &mut App,
-    ) {
-        cx.set_global(Self(Rc::new(build)));
-    }
-}
-
 /// Goes back from what a window shows when the user makes the platform's back gesture,
 /// such as the swipe from the leading edge of the screen on iOS. Windows only claim the
 /// gesture while `can_go_back` holds, so the platform keeps it otherwise.
@@ -13100,8 +13076,9 @@ pub struct BackNavigation {
 impl Global for BackNavigation {}
 
 impl BackNavigation {
-    /// `can_go_back` is given the workspace of the window, which windows other than
-    /// workspaces don't have.
+    /// `can_go_back` is called each time a window renders, so it can also update a back
+    /// button that the platform shows. It is given the workspace of the window, which
+    /// windows other than workspaces don't have.
     pub fn set_global(
         can_go_back: impl Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> bool + 'static,
         go_back: impl Fn(&mut Window, &mut App) + 'static,
@@ -13190,29 +13167,18 @@ fn inset_by_safe_area(
         .into_any_element()
 }
 
-/// Lays out a rail on `side`, with `leading_item` right after the system status bar and
-/// `trailing_item` at the other end.
-fn render_rail(
-    side: RailSide,
-    leading_item: Option<AnyElement>,
-    trailing_item: Option<AnyElement>,
-    window: &Window,
-) -> AnyElement {
+/// Lays out `items` along a rail on `side`, away from the system status bar and the items
+/// that the platform shows at the start of the rail.
+fn render_rail(side: RailSide, items: AnyElement, window: &Window) -> AnyElement {
     let safe_area = window.insets().safe_area;
     match side.axis() {
-        Axis::Vertical => v_flex()
-            .pt(RAIL_STATUS_BAR_LENGTH)
-            .pb(safe_area.bottom + px(8.)),
-        Axis::Horizontal => h_flex()
-            .pl(safe_area.left + px(16.))
-            .pr(RAIL_STATUS_BAR_LENGTH),
+        Axis::Vertical => v_flex().justify_end().pb(safe_area.bottom + px(8.)),
+        Axis::Horizontal => h_flex().pl(safe_area.left + px(16.)),
     }
     .size_full()
     .items_center()
-    .justify_between()
     .debug_selector(|| "workspace-rail".into())
-    .child(div().children(leading_item))
-    .child(div().children(trailing_item))
+    .child(items)
     .into_any_element()
 }
 
@@ -13254,14 +13220,9 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let rail = rail_side(window).map(|side| {
-        let leading_item = cx
-            .try_global::<RailLeadingItem>()
-            .cloned()
-            .map(|item| (item.0)(workspace, window, cx));
-        let panel_buttons =
-            workspace.map(|workspace| workspace.read(cx).rail_panel_buttons(side.axis()));
-        render_rail(side, leading_item, panel_buttons, window)
+    let rail = rail_side(window).zip(workspace).map(|(side, workspace)| {
+        let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
+        render_rail(side, panel_buttons, window)
     });
     let go_back = cx
         .try_global::<BackNavigation>()
@@ -15549,17 +15510,6 @@ mod tests {
         let (_multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         cx.simulate_resize(gpui::size(px(466.), px(678.)));
-        cx.update(|_, cx| {
-            RailLeadingItem::set_global(
-                |_, _, _| {
-                    div()
-                        .size(px(44.))
-                        .debug_selector(|| "rail-leading-item".into())
-                        .into_any_element()
-                },
-                cx,
-            )
-        });
 
         let rail_bounds_with_safe_area = |cx: &mut VisualTestContext, safe_area: Edges<Pixels>| {
             cx.simulate_insets_change(gpui::WindowInsets {
@@ -15596,13 +15546,6 @@ mod tests {
         .expect("rail bounds");
         assert_eq!(rail.origin.x, px(466. - 84.));
         assert_eq!(rail.size, gpui::size(px(84.), px(678.)));
-        let leading_item = cx
-            .debug_bounds("rail-leading-item")
-            .expect("leading item bounds");
-        assert_eq!(
-            leading_item.origin,
-            gpui::point(px(466. - 84. + 20.), RAIL_STATUS_BAR_LENGTH)
-        );
 
         let rail = rail_bounds_with_safe_area(
             cx,

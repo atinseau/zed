@@ -233,25 +233,7 @@ nix = { workspace = true, features = ["user"] }
 
 # Zed chooses the style of the iOS status bar, which GPUI exposes only in this crate.
 [target.'cfg(target_os = "ios")'.dependencies]
-block2.workspace = true
 gpui_platform_ios.workspace = true
-objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSString"] }
-objc2-ui-kit = { workspace = true, features = [
-    "std",
-    "block2",
-    "objc2-core-foundation",
-    "UIAccessibility",
-    "UIAction",
-    "UIButton",
-    "UIControl",
-    "UIImage",
-    "UIImageConfiguration",
-    "UIImageSymbolConfiguration",
-    "UIMenuElement",
-    "UIResponder",
-    "UIView",
-] }
 
 # Crash reports on iOS come from MetricKit, and `minidump-writer` and
 # `crash-handler` have no iOS backend.

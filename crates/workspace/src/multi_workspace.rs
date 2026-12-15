@@ -28,7 +28,7 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    OpenOptions, OpenVisible, Panel, WindowContent, Workspace, WorkspaceId,
     client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
 };
 
@@ -2408,7 +2408,7 @@ impl Render for MultiWorkspace {
                         .clone()
                         .map(|popup| deferred(popup).with_priority(3)),
                 ),
-            Some(&workspace),
+            WindowContent::Workspace(&workspace),
             rounded_corners,
             window,
             cx,

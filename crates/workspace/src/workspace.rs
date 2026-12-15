@@ -13045,9 +13045,21 @@ pub fn client_side_decorations(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
+    client_side_decorations_with_navigation(element, false, window, cx)
+}
+
+/// Like [`client_side_decorations`], for a window whose content handles [`GoBack`] while
+/// `can_go_back` holds, such as to leave a sub-page. The platform's back button and back
+/// gesture then go back in the window instead of closing it. See [`BackNavigation`].
+pub fn client_side_decorations_with_navigation(
+    element: impl IntoElement,
+    can_go_back: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
     client_side_decorations_with_rounded_corners(
         element,
-        None,
+        WindowContent::View { can_go_back },
         Corners {
             top_left: true,
             top_right: true,
@@ -13064,12 +13076,31 @@ pub fn client_side_decorations(
 /// room for the system status bar only. The side of an iPhone Duo is 84 points thick.
 const MIN_RAIL_THICKNESS: Pixels = px(72.);
 
+/// What a window shows, for [`BackNavigation`].
+#[derive(Clone, Copy)]
+pub enum WindowContent<'a> {
+    Workspace(&'a Entity<Workspace>),
+    /// Another view, which handles [`GoBack`] while `can_go_back` holds.
+    View {
+        can_go_back: bool,
+    },
+}
+
+impl<'a> WindowContent<'a> {
+    fn workspace(self) -> Option<&'a Entity<Workspace>> {
+        match self {
+            WindowContent::Workspace(workspace) => Some(workspace),
+            WindowContent::View { .. } => None,
+        }
+    }
+}
+
 /// Goes back from what a window shows when the user makes the platform's back gesture,
 /// such as the swipe from the leading edge of the screen on iOS. Windows only claim the
 /// gesture while `can_go_back` holds, so the platform keeps it otherwise.
 #[derive(Clone)]
 pub struct BackNavigation {
-    can_go_back: Rc<dyn Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> bool>,
+    can_go_back: Rc<dyn Fn(WindowContent<'_>, &mut Window, &mut App) -> bool>,
     go_back: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
@@ -13077,10 +13108,9 @@ impl Global for BackNavigation {}
 
 impl BackNavigation {
     /// `can_go_back` is called each time a window renders, so it can also update a back
-    /// button that the platform shows. It is given the workspace of the window, which
-    /// windows other than workspaces don't have.
+    /// button that the platform shows. It is given what the window shows.
     pub fn set_global(
-        can_go_back: impl Fn(Option<&Entity<Workspace>>, &mut Window, &mut App) -> bool + 'static,
+        can_go_back: impl Fn(WindowContent<'_>, &mut Window, &mut App) -> bool + 'static,
         go_back: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut App,
     ) {
@@ -13215,19 +13245,21 @@ pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
 
 pub(crate) fn client_side_decorations_with_rounded_corners(
     element: impl IntoElement,
-    workspace: Option<&Entity<Workspace>>,
+    content: WindowContent<'_>,
     rounded_corners: Corners<bool>,
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let rail = rail_side(window).zip(workspace).map(|(side, workspace)| {
-        let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
-        render_rail(side, panel_buttons, window)
-    });
+    let rail = rail_side(window)
+        .zip(content.workspace())
+        .map(|(side, workspace)| {
+            let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
+            render_rail(side, panel_buttons, window)
+        });
     let go_back = cx
         .try_global::<BackNavigation>()
         .cloned()
-        .filter(|navigation| (navigation.can_go_back)(workspace, window, cx))
+        .filter(|navigation| (navigation.can_go_back)(content, window, cx))
         .map(|navigation| navigation.go_back);
     let decorations = window.window_decorations();
     let is_resizable = window.is_resizable();
@@ -15447,8 +15479,11 @@ mod tests {
             BackNavigation::set_global(
                 {
                     let can_go_back = can_go_back.clone();
-                    move |workspace, _, _| {
-                        assert!(workspace.is_some(), "a workspace window has a workspace");
+                    move |content: WindowContent<'_>, _, _| {
+                        assert!(
+                            matches!(content, WindowContent::Workspace(_)),
+                            "a workspace window shows its workspace"
+                        );
                         can_go_back.get()
                     }
                 },

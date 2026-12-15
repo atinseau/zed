@@ -2,16 +2,19 @@
 //!
 //! iOS apps have no window controls or menu bar, so without a back button a window that Zed
 //! opens over the workspace, such as the settings, could not be left. The button closes what
-//! the window shows over its content, or goes back in the active pane. iOS shows it in the
-//! navigation bar of the window, which the vertical bar holds on the side of an iPhone Duo.
-//! The swipe from the leading edge of the screen does the same.
+//! the window shows over its content, goes back in the active pane or in the window, or
+//! closes the window. iOS shows it in the navigation bar of the window, which the vertical
+//! bar holds on the side of an iPhone Duo. The swipe from the leading edge of the screen
+//! does the same.
 
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{AnyWindowHandle, App, Entity, Global, Subscription, Window, WindowId};
 use gpui_platform_ios::ios::{NavigationBarItem, set_leading_navigation_bar_item};
 use util::ResultExt as _;
-use workspace::{BackNavigation, MultiWorkspace, Workspace, dock::DockPosition};
+use workspace::{
+    BackNavigation, GoBack, MultiWorkspace, WindowContent, Workspace, dock::DockPosition,
+};
 
 pub(crate) fn init(cx: &mut App) {
     // UIKit calls the button's handler outside GPUI's event dispatch, so a task handles presses.
@@ -32,8 +35,8 @@ pub(crate) fn init(cx: &mut App) {
         _closed_windows: closed_windows,
     });
     BackNavigation::set_global(
-        |workspace, window, cx| {
-            let action = BackAction::for_window(workspace, window, cx);
+        |content, window, cx| {
+            let action = BackAction::for_window(content, window, cx);
             show_back_button(action, window, cx);
             action.enabled()
         },
@@ -73,8 +76,17 @@ fn show_back_button(action: BackAction, window: &Window, cx: &mut App) {
 }
 
 fn go_back(window: &mut Window, cx: &mut App) {
-    let workspace = workspace_in(window, cx);
-    BackAction::for_window(workspace.as_ref(), window, cx).perform(window, cx);
+    let action = match workspace_in(window, cx) {
+        Some(workspace) => BackAction::for_window(WindowContent::Workspace(&workspace), window, cx),
+        // Other windows tell whether they can go back when they render.
+        None => cx
+            .global::<BackButtons>()
+            .shown
+            .get(&window.window_handle().window_id())
+            .copied()
+            .unwrap_or(BackAction::CloseWindow),
+    };
+    action.perform(window, cx);
 }
 
 fn workspace_in(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -88,19 +100,21 @@ enum BackAction {
     CloseWindow,
     CloseModal,
     CloseDock(DockPosition),
-    GoBack { enabled: bool },
+    GoBack {
+        enabled: bool,
+    },
+    /// Goes back in a window that is not a workspace, such as from a page of the settings.
+    GoBackInWindow,
 }
 
 impl BackAction {
-    /// What the button does in `window`, whose workspace is `workspace`. The root view of
-    /// a window can't be read while the window renders, so it is given separately.
-    fn for_window(
-        workspace: Option<&Entity<Workspace>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        let Some(workspace) = workspace else {
-            return BackAction::CloseWindow;
+    /// What the button does in `window`, which shows `content`. The root view of a window
+    /// can't be read while the window renders, so its content is given separately.
+    fn for_window(content: WindowContent<'_>, window: &mut Window, cx: &mut App) -> Self {
+        let workspace = match content {
+            WindowContent::Workspace(workspace) => workspace,
+            WindowContent::View { can_go_back: true } => return BackAction::GoBackInWindow,
+            WindowContent::View { can_go_back: false } => return BackAction::CloseWindow,
         };
         workspace.update(cx, |workspace, cx| {
             if workspace.has_active_modal(window, cx) {
@@ -133,30 +147,34 @@ impl BackAction {
             }
             BackAction::GoBack { enabled } => {
                 if enabled {
-                    window.dispatch_action(Box::new(workspace::GoBack), cx);
+                    window.dispatch_action(Box::new(GoBack), cx);
                 }
             }
+            BackAction::GoBackInWindow => window.dispatch_action(Box::new(GoBack), cx),
         }
     }
 
     fn symbol_name(self) -> &'static str {
         match self {
             BackAction::CloseWindow | BackAction::CloseModal | BackAction::CloseDock(_) => "xmark",
-            BackAction::GoBack { .. } => "chevron.backward",
+            BackAction::GoBack { .. } | BackAction::GoBackInWindow => "chevron.backward",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
             BackAction::CloseWindow | BackAction::CloseModal | BackAction::CloseDock(_) => "Close",
-            BackAction::GoBack { .. } => "Back",
+            BackAction::GoBack { .. } | BackAction::GoBackInWindow => "Back",
         }
     }
 
     fn enabled(self) -> bool {
         match self {
             BackAction::GoBack { enabled } => enabled,
-            BackAction::CloseWindow | BackAction::CloseModal | BackAction::CloseDock(_) => true,
+            BackAction::CloseWindow
+            | BackAction::CloseModal
+            | BackAction::CloseDock(_)
+            | BackAction::GoBackInWindow => true,
         }
     }
 }

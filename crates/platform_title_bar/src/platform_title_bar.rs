@@ -3,9 +3,9 @@ mod system_window_tabs;
 mod title_bar_settings;
 
 use gpui::{
-    Action, AnyElement, App, Context, Decorations, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    WindowButtonLayout, WindowControlArea, div, px,
+    Action, AnyElement, App, Bounds, Context, Decorations, Entity, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, WindowButtonLayout, WindowControlArea, canvas, div, px,
 };
 use project::DisableAiSettings;
 use settings::Settings;
@@ -15,7 +15,7 @@ use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
+use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide, rounded_corner_padding};
 
 use crate::platforms::{platform_linux, platform_windows};
 
@@ -78,6 +78,8 @@ pub struct PlatformTitleBar {
     system_window_tabs: Option<Entity<SystemWindowTabs>>,
     button_layout: Option<WindowButtonLayout>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+    /// Where the title bar was drawn, to keep its contents clear of rounded display corners.
+    bounds: Bounds<Pixels>,
 }
 
 impl PlatformTitleBar {
@@ -93,6 +95,7 @@ impl PlatformTitleBar {
             system_window_tabs,
             button_layout: None,
             multi_workspace: None,
+            bounds: Bounds::default(),
         }
     }
 
@@ -241,6 +244,7 @@ impl Render for PlatformTitleBar {
 
         let button_layout = self.effective_button_layout(&decorations, cx);
         let sidebar = self.sidebar_render_state(cx);
+        let corner_padding = rounded_corner_padding(self.bounds, window);
 
         let title_bar = h_flex()
             .window_control_area(WindowControlArea::Drag)
@@ -314,6 +318,12 @@ impl Render for PlatformTitleBar {
                     this.pl_2()
                 }
             })
+            .when(corner_padding.left > Pixels::ZERO, |this| {
+                this.pl(corner_padding.left)
+            })
+            .when(corner_padding.right > Pixels::ZERO, |this| {
+                this.pr(corner_padding.right)
+            })
             .map(|el| match decorations {
                 Decorations::Server => el,
                 Decorations::Client { tiling, .. } => el
@@ -345,6 +355,28 @@ impl Render for PlatformTitleBar {
                     .overflow_x_hidden()
                     .w_full()
                     .children(children),
+            )
+            .child(
+                canvas(
+                    {
+                        let title_bar = cx.entity().downgrade();
+                        move |bounds, _, cx| {
+                            title_bar
+                                .update(cx, |title_bar, cx| {
+                                    if title_bar.bounds != bounds {
+                                        title_bar.bounds = bounds;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
             .when(
                 !window.is_fullscreen() && !window.is_simple_fullscreen(),

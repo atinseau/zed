@@ -13256,6 +13256,29 @@ fn render_rail(side: RailSide, items: AnyElement, window: &mut Window, cx: &mut 
         .into_any_element()
 }
 
+/// Returns the space that a row of controls at `bounds` needs on its left and on its right to
+/// keep them clear of the rounded corners of the display, such as those of an iPhone, measured
+/// at the middle of its height. `bounds` come from the previous frame, and the row keeps its
+/// height, so the padding does not move the row. Desktop windows report no corner radii and
+/// need no padding.
+pub fn rounded_corner_padding(bounds: Bounds<Pixels>, window: &Window) -> Edges<Pixels> {
+    let insets = window.insets();
+    let viewport = window.viewport_size();
+    let from_top = bounds.center().y;
+    let from_bottom = viewport.height - from_top;
+    let left = insets
+        .rounded_corner_inset(gpui::Anchor::TopLeft, from_top)
+        .max(insets.rounded_corner_inset(gpui::Anchor::BottomLeft, from_bottom));
+    let right = insets
+        .rounded_corner_inset(gpui::Anchor::TopRight, from_top)
+        .max(insets.rounded_corner_inset(gpui::Anchor::BottomRight, from_bottom));
+    Edges {
+        left: (left - bounds.left()).max(Pixels::ZERO),
+        right: (right - (viewport.width - bounds.right())).max(Pixels::ZERO),
+        ..Default::default()
+    }
+}
+
 /// Returns the space that [`client_side_decorations`] leaves between the edges of `window`
 /// and the content: the shadow and the border of client-side decorations on the edges that
 /// are not tiled, then the safe area.
@@ -15797,6 +15820,56 @@ mod tests {
             pane_width(cx, &left)
         );
         assert!(pane_width(cx, &right) < pane_width(cx, &left));
+    }
+
+    #[gpui::test]
+    async fn test_status_bar_stays_clear_of_rounded_corners(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (_multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(951.), px(669.)));
+
+        let left_tools_with_radius = |cx: &mut VisualTestContext, radius: Pixels| {
+            cx.simulate_insets_change(gpui::WindowInsets {
+                safe_area: Edges {
+                    top: px(20.),
+                    ..Default::default()
+                },
+                corner_radii: gpui::Corners::all(radius),
+                ..Default::default()
+            });
+            // The status bar learns where it is when it draws, then makes room.
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            cx.debug_bounds("status-bar-left-tools")
+                .expect("status bar bounds")
+        };
+
+        let square = left_tools_with_radius(cx, px(0.));
+        assert!(square.left() < px(10.));
+
+        // The corners of an unfolded iPhone Duo have a radius of 55 points.
+        let rounded = left_tools_with_radius(cx, px(55.));
+        let corner = gpui::WindowInsets {
+            corner_radii: gpui::Corners::all(px(55.)),
+            ..Default::default()
+        }
+        .rounded_corner_inset(gpui::Anchor::BottomLeft, px(669.) - rounded.center().y);
+        assert!(corner > px(10.));
+        assert!(
+            rounded.left() >= corner,
+            "{rounded:?} must start after {corner:?}"
+        );
+        assert_eq!(rounded.bottom(), square.bottom());
+
+        // The padding does not move the status bar, so it stays put.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("status-bar-left-tools"), Some(rounded));
     }
 
     #[gpui::test]

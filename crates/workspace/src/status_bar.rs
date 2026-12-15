@@ -1,10 +1,11 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar, rounded_corner_padding,
     sidebar_side_context_menu,
 };
 use gpui::{
-    Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
-    ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
+    Anchor, AnyView, App, Bounds, Context, Decorations, Entity, FocusHandle, Focusable,
+    IntoElement, ParentElement, Pixels, Render, Role, SharedString, Styled, Subscription,
+    WeakEntity, Window, canvas,
 };
 use settings::{SettingsContent, update_settings_file};
 use std::sync::Arc;
@@ -102,6 +103,8 @@ pub struct StatusBar {
     active_pane: Entity<Pane>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     focus_handle: FocusHandle,
+    /// Where the status bar was drawn, to keep its items clear of rounded display corners.
+    bounds: Bounds<Pixels>,
     _observe_active_pane: Subscription,
 }
 
@@ -114,6 +117,7 @@ impl Focusable for StatusBar {
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = SidebarStatus::query(&self.multi_workspace, cx);
+        let corner_padding = rounded_corner_padding(self.bounds, window);
 
         h_flex()
             .id("status-bar")
@@ -150,6 +154,12 @@ impl Render for StatusBar {
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
             .p(DynamicSpacing::Base04.rems(cx))
+            .when(corner_padding.left > Pixels::ZERO, |el| {
+                el.pl(corner_padding.left)
+            })
+            .when(corner_padding.right > Pixels::ZERO, |el| {
+                el.pr(corner_padding.right)
+            })
             .bg(cx.theme().colors().status_bar_background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,
@@ -182,6 +192,28 @@ impl Render for StatusBar {
             })
             .child(self.render_left_tools(&sidebar, cx))
             .child(self.render_right_tools(&sidebar, cx))
+            .child(
+                canvas(
+                    {
+                        let status_bar = cx.entity().downgrade();
+                        move |bounds, _, cx| {
+                            status_bar
+                                .update(cx, |status_bar, cx| {
+                                    if status_bar.bounds != bounds {
+                                        status_bar.bounds = bounds;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
     }
 }
 
@@ -192,6 +224,7 @@ impl StatusBar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
+            .debug_selector(|| "status-bar-left-tools".into())
             .gap_1()
             .min_w_0()
             .overflow_x_hidden()
@@ -335,6 +368,7 @@ impl StatusBar {
             active_pane: active_pane.clone(),
             multi_workspace,
             focus_handle: cx.focus_handle(),
+            bounds: Bounds::default(),
             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
                 this.update_active_pane_item(window, cx)
             }),

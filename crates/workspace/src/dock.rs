@@ -277,14 +277,9 @@ pub struct Dock {
     panel_entries: Vec<PanelEntry>,
     workspace: WeakEntity<Workspace>,
     is_open: bool,
-    /// Whether the dock was last opened through [`Dock::set_open`], which is how
-    /// user commands open docks, rather than by restoring a session or by a
-    /// panel that starts open.
-    opened_explicitly: bool,
-    /// Whether the workspace closed the dock because it left the center smaller than
-    /// [`Workspace::min_center_size`]. For the user, such a dock is still open: the
-    /// workspace saves it open and opens it again once it fits.
-    closed_for_space: bool,
+    /// Whether the open dock shows over the center instead of beside it, because it would
+    /// leave the center smaller than [`Workspace::min_center_size`].
+    floating: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
@@ -476,8 +471,7 @@ impl Dock {
                 panel_entries: Default::default(),
                 active_panel_index: None,
                 is_open: false,
-                opened_explicitly: false,
-                closed_for_space: false,
+                floating: false,
                 focus_handle: focus_handle.clone(),
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
@@ -602,22 +596,15 @@ impl Dock {
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.restoration.discard_pending();
-            self.opened_explicitly = open;
         }
         self.set_open_internal(open, window, cx);
     }
 
-    pub(crate) fn set_open_internal(
-        &mut self,
-        open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.closed_for_space = false;
+    fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.is_open = open;
             if !open {
-                self.opened_explicitly = false;
+                self.floating = false;
             }
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(open, window, cx);
@@ -627,32 +614,20 @@ impl Dock {
         }
     }
 
-    pub(crate) fn opened_explicitly(&self) -> bool {
-        self.opened_explicitly
+    /// Whether the open dock shows over the center instead of beside it, because it would
+    /// leave the center smaller than [`Workspace::min_center_size`]. A closed dock never
+    /// floats.
+    pub fn is_floating(&self) -> bool {
+        self.is_open && self.floating
     }
 
-    /// Returns whether the dock was opened explicitly since the last call.
-    pub(crate) fn take_opened_explicitly(&mut self) -> bool {
-        std::mem::take(&mut self.opened_explicitly)
-    }
-
-    /// Returns whether the workspace closed the dock because it left the center smaller than
-    /// [`Workspace::min_center_size`]. Opening or closing the dock in any other way, for
-    /// example with a command or by restoring a session, clears this.
-    pub fn is_closed_for_space(&self) -> bool {
-        self.closed_for_space
-    }
-
-    /// Closes the dock because it leaves the center smaller than
-    /// [`Workspace::min_center_size`].
-    pub(crate) fn close_for_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_open_internal(false, window, cx);
-        self.closed_for_space = true;
-    }
-
-    /// Keeps the dock closed if it was closed for space.
-    pub(crate) fn forget_closed_for_space(&mut self) {
-        self.closed_for_space = false;
+    /// Shows the open dock over the center or beside it, see [`Self::is_floating`].
+    pub(crate) fn set_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
+        let floating = floating && self.is_open;
+        if self.floating != floating {
+            self.floating = floating;
+            cx.notify();
+        }
     }
 
     pub fn set_panel_zoomed(

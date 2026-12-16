@@ -158,7 +158,7 @@ When a feature cannot work on iOS, it is absent from the interface or it fails w
 | `crates/project_panel`, `crates/editor`, `crates/image_viewer`, `crates/outline_panel`, `crates/workspace` (tab menu, file that cannot be opened), `crates/snippets_ui`, `crates/zed` | "Reveal in File Manager", "Open in Default App", `snippets: open folder` and `workspace: reveal log in file manager` are absent from menus, buttons and the command palette, and their key bindings do nothing. | `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, see below. |
 | `crates/workspace` | The error about a database changed by a newer version of Zed offers "Dismiss" instead of "Check for Updates". | The App Store updates the app. |
 | `crates/workspace/src/workspace.rs` (`client_side_decorations`) | The window content stays inside the safe area that GPUI reports, and the reserved areas show the title bar background. Desktop windows report no safe area, so nothing changes there. | The status bar, the camera housing and the home indicator cover parts of the screen. |
-| `crates/zed/src/zed/ios/layout.rs`, `crates/workspace` (`Workspace::set_min_center_size`, `Workspace::set_min_pane_size`) | Docks and the thread sidebar leave at least 60 columns and 8 lines of the buffer font to the center, and the center shows the active pane alone while the panes of a split do not all get 40 columns and 8 lines. When the window shrinks, the docks that would leave less close, and they open again when it grows. A dock opened with its panel button, a key binding or a command stays open until the window shrinks. The session saves the docks closed this way as open. See [Window layout](#window-layout). Desktop workspaces set no minimum, so their docks never close by themselves. | The window changes size when the device rotates and when an iPhone Duo folds or unfolds, and the project panel alone takes half of a folded iPhone Duo. |
+| `crates/zed/src/zed/ios/layout.rs`, `crates/workspace` (`Workspace::set_min_center_size`, `Workspace::set_min_pane_size`) | Docks and the thread sidebar leave at least 60 columns and 8 lines of the buffer font to the center, and the center shows the active pane alone while the panes of a split do not all get 40 columns and 8 lines. The docks that would leave less show over the center instead of beside it, the most recently opened ones first, and take their place beside it again when the window grows. See [Window layout](#window-layout). Desktop workspaces set no minimum, so their docks always show beside the center. | The window changes size when the device rotates and when an iPhone Duo folds or unfolds, and the project panel alone takes half of a folded iPhone Duo. |
 | `crates/workspace/src/modal_layer.rs`, `crates/picker/src/shape.rs` | Modals stay inside the window content, which excludes the safe area and client-side decorations, with a margin of half a rem on each side. Wider modals, such as the Restricted Mode prompt, shrink to that width. Pickers, such as the command palette and the file finder, open at 34 rems, or at the width of the modal layer when the window is narrower, and keep their size wherever they fit. This applies on every platform. | A folded iPhone Duo is 466 points wide, less than the Restricted Mode prompt (40 rems) and the pickers. |
 | `crates/ui/src/traits/styled_ext.rs` (`elevation_3`), `crates/remote_connection` | Modal surfaces have a minimum width of zero, so the modal layer narrows any modal of a fixed width, such as the remote connection modal (34 rems), and its labels truncate or wrap. Without it, a modal could not become narrower than its longest line of text, because GPUI measures text without wrapping when it computes the minimum width of its content. This applies on every platform. | Same width of a folded iPhone Duo. |
 | `crates/editor/src/input.rs` (`EntityInputHandler for Editor`) | Editors report the length of their document in UTF-16 code units. A line break that an editor receives alone as text input is the return key: it runs the action bound to enter, such as `menu::Confirm` in pickers, in the project search and in the SSH prompts, `editor::ConfirmRename`, `editor::ConfirmCompletion` or `editor::Newline`, and the editor inserts it as text only when no binding handles it. This applies on every platform, where desktop keyboards deliver enter as a key event. | The text input view of `gpui_platform_ios` takes the keyboard only for a focused input handler whose selection lies within a document of known length. iOS keyboards deliver their return key as text. |
@@ -190,22 +190,21 @@ The minimum is 60 columns of the buffer font, gutter included, and 8 lines, so i
 
 The workspace keeps this minimum with the following rules.
 
-- When the workspace shrinks, the side docks that would leave the center narrower than the minimum close, the least recently opened first. The bottom dock closes when it would leave the center lower than the minimum.
-- The docks closed this way open again as soon as they fit, the most recently opened first. Closing another dock can also make room for them.
-- A dock that the user opens, with its button in the status bar, a key binding or a command, stays open even if the center becomes smaller than the minimum, until the workspace shrinks. It closes the other docks that no longer fit beside it.
-- Docks restored from the last session and panels that start open follow the same rules as docks in a shrinking workspace.
-- Docks keep their sizes. A zoomed panel covers the center, so it closes no dock.
+- Along each axis, the open docks take their place beside the center in the order in which they opened, as long as the center keeps the minimum. The others show over the center, at their edge and with their size, with a shadow. Opening a dock therefore never moves or hides the docks already open, and every open dock shows.
+- When the workspace changes size, for example when the device rotates or folds, the docks take their places again with the same rule. No dock closes.
+- A dock that shows over the center closes when the user touches the center, as the sidebars of iPadOS do. Like a zoomed panel, it also closes when a pane of the center gets the focus and when another dock opens.
+- Docks keep their sizes. A zoomed panel covers the center, so it takes no place beside it.
 
 With the default settings, this table shows where the project panel (240 points wide) and a bottom dock of 320 points fit beside the minimum center.
 
 | Posture | Project panel | Bottom dock |
 | --- | --- | --- |
-| Folded, portrait | Does not fit. Its button still opens it beside a narrow editor. | Fits |
-| Folded, landscape | Does not fit | Does not fit |
-| Unfolded, portrait | Does not fit | Fits |
+| Folded, portrait | Does not fit, so it shows over the editor | Fits |
+| Folded, landscape | Shows over the editor | Shows over the editor |
+| Unfolded, portrait | Shows over the editor | Fits |
 | Unfolded, landscape | Fits | Fits |
 
-A dock closed for space stays open for the user. `Workspace::capture_dock_state` reports it open, so the saved session and a worktree switch keep it open, and the next launch in a posture where it fits shows it. Closing such a dock with a command, for example `workspace: close all docks`, saves it closed, and it no longer opens by itself.
+A dock that shows over the center is open, so its panel button, the back button and the saved session treat it as any open dock.
 
 The thread sidebar follows the same rules. It hides while it would leave the workspace narrower than the minimum center, before any dock closes, and shows again once it fits. Its button shows it until the window gets narrower, and the session keeps it open.
 

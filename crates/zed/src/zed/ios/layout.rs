@@ -4,10 +4,9 @@
 //! unfolds, from 466 points wide folded in portrait to 951 points unfolded in landscape.
 //! Docks keep the sizes the user gives them, so a narrow window leaves little room to the
 //! editor. Workspaces therefore keep a minimum center size, measured in columns and lines of
-//! the buffer font: docks and the thread sidebar that would leave less close when the window
-//! shrinks, and open again when it grows. The panel buttons of the status bar still open any
-//! dock. Likewise, the center shows the active pane alone while the panes of a split do not
-//! all get a minimum pane size.
+//! the buffer font: the docks that would leave less show over the center, as the sidebars of
+//! iPadOS do, and take their place beside it again when the window grows. Likewise, the center
+//! shows the active pane alone while the panes of a split do not all get a minimum pane size.
 
 use gpui::{App, Context, Pixels, size};
 use settings::{Settings as _, SettingsStore};

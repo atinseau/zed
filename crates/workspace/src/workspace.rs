@@ -1754,7 +1754,6 @@ pub struct Workspace {
     bounds: Bounds<Pixels>,
     min_center_size: Option<Size<Pixels>>,
     min_pane_size: Option<Size<Pixels>>,
-    dock_fit: DockFit,
     pub centered_layout: bool,
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
@@ -1794,23 +1793,6 @@ pub struct Workspace {
 }
 
 impl EventEmitter<Event> for Workspace {}
-
-/// Docks that [`Workspace::set_min_center_size`] closes and opens again.
-#[derive(Default)]
-struct DockFit {
-    /// Docks opened explicitly since the workspace last shrank along their axis. They stay open.
-    kept_open: Vec<DockPosition>,
-    /// Docks in the order they were last opened explicitly, most recent last.
-    recently_opened: Vec<DockPosition>,
-    /// The workspace size and the open docks when docks were last fitted.
-    fitted: Option<(Size<Pixels>, [bool; 3])>,
-}
-
-impl DockFit {
-    fn recency(&self, position: DockPosition) -> Option<usize> {
-        self.recently_opened.iter().position(|p| *p == position)
-    }
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ViewId {
@@ -2253,9 +2235,7 @@ impl Workspace {
         for dock in [&left_dock, &bottom_dock, &right_dock] {
             subscriptions.push(cx.observe(dock, |this, dock, cx| {
                 let dock = dock.read(cx);
-                // A dock that closes for lack of space opens again in its place.
-                let open = dock.is_open() || dock.is_closed_for_space();
-                this.track_opened_panel(OpenedPanel::Dock(dock.position()), open);
+                this.track_opened_panel(OpenedPanel::Dock(dock.position()), dock.is_open());
             }));
         }
 
@@ -2322,7 +2302,6 @@ impl Workspace {
             bounds: Default::default(),
             min_center_size: None,
             min_pane_size: None,
-            dock_fit: DockFit::default(),
             centered_layout: false,
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
@@ -2673,12 +2652,9 @@ impl Workspace {
         [&self.left_dock, &self.bottom_dock, &self.right_dock]
     }
 
-    /// Captures the docks as the user arranged them. A dock closed because it left the center
-    /// smaller than [`Self::min_center_size`] is captured open, so it opens again once it fits.
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
-        let visible = |dock: &Dock| dock.is_open() || dock.is_closed_for_space();
         let left_dock = self.left_dock.read(cx);
-        let left_visible = visible(left_dock);
+        let left_visible = left_dock.is_open();
         let left_active_panel = left_dock
             .active_panel()
             .map(|panel| panel.persistent_name().to_string());
@@ -2687,14 +2663,14 @@ impl Workspace {
         let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
 
         let right_dock = self.right_dock.read(cx);
-        let right_visible = visible(right_dock);
+        let right_visible = right_dock.is_open();
         let right_active_panel = right_dock
             .active_panel()
             .map(|panel| panel.persistent_name().to_string());
         let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
 
         let bottom_dock = self.bottom_dock.read(cx);
-        let bottom_visible = visible(bottom_dock);
+        let bottom_visible = bottom_dock.is_open();
         let bottom_active_panel = bottom_dock
             .active_panel()
             .map(|panel| panel.persistent_name().to_string());
@@ -3011,24 +2987,21 @@ impl Workspace {
     /// Sets the smallest size that open docks leave to the center, where the panes are.
     /// `None`, the default, lets docks take any size.
     ///
-    /// When the workspace changes size, the docks that would leave the center smaller are
-    /// closed, the least recently opened first, and they open again once they fit. A dock
-    /// opened explicitly, for example with its panel button, stays open until the workspace
-    /// shrinks, and closes the other docks that no longer fit beside it. Docks keep their
-    /// sizes. The docks closed this way stay open in [`Self::capture_dock_state`], so the
-    /// saved session keeps them open. Removing the minimum size leaves them closed.
+    /// Along each axis, the open docks take their place beside the center in the order in which
+    /// they opened, as long as the center keeps this size. The others show over the center, at
+    /// their edge and with their size, see [`Dock::is_floating`], so opening a dock never moves
+    /// the docks already open, and every open dock shows. The docks take their places again when
+    /// the workspace changes size. A floating dock closes when the user presses the center, when
+    /// a pane of the center gets the focus, or when another dock opens, as a zoomed dock does.
     pub fn set_min_center_size(&mut self, size: Option<Size<Pixels>>, cx: &mut Context<Self>) {
         if self.min_center_size == size {
             return;
         }
         self.min_center_size = size;
         if size.is_none() {
-            self.dock_fit = DockFit::default();
             for dock in self.all_docks() {
-                dock.update(cx, |dock, _| dock.forget_closed_for_space());
+                dock.update(cx, |dock, cx| dock.set_floating(false, cx));
             }
-        } else {
-            self.dock_fit.fitted = None;
         }
         cx.notify();
     }
@@ -3048,35 +3021,41 @@ impl Workspace {
         }
     }
 
-    fn open_docks(&self, cx: &App) -> [bool; 3] {
-        [&self.left_dock, &self.right_dock, &self.bottom_dock].map(|dock| dock.read(cx).is_open())
-    }
-
-    fn dock_fit_needed(&self, cx: &App) -> bool {
+    fn dock_fit_needed(&self) -> bool {
         self.min_center_size.is_some()
             && self.bounds.size.width > Pixels::ZERO
             && self.bounds.size.height > Pixels::ZERO
-            && (self.dock_fit.fitted != Some((self.bounds.size, self.open_docks(cx)))
-                || self
-                    .all_docks()
-                    .iter()
-                    .any(|dock| dock.read(cx).opened_explicitly()))
     }
 
-    /// Docks taking space beside or below the center. A zoomed dock covers the center instead.
+    /// Docks taking space beside or below the center. A zoomed dock covers the center instead,
+    /// and a floating dock shows over it.
     fn docks_taking_space(&self, axis: Axis, cx: &App) -> Vec<DockPosition> {
+        self.open_docks_along(axis, cx)
+            .into_iter()
+            .filter(|position| !self.dock_at_position(*position).read(cx).is_floating())
+            .collect()
+    }
+
+    /// The open docks along `axis`, except a zoomed one, in the order in which they opened.
+    fn open_docks_along(&self, axis: Axis, cx: &App) -> Vec<DockPosition> {
         let positions: &[DockPosition] = match axis {
             Axis::Horizontal => &[DockPosition::Left, DockPosition::Right],
             Axis::Vertical => &[DockPosition::Bottom],
         };
-        positions
+        let mut open = positions
             .iter()
             .copied()
             .filter(|position| {
                 self.zoomed_position != Some(*position)
                     && self.dock_at_position(*position).read(cx).is_open()
             })
-            .collect()
+            .collect::<Vec<_>>();
+        open.sort_by_key(|position| {
+            self.opened_panels
+                .iter()
+                .position(|panel| *panel == OpenedPanel::Dock(*position))
+        });
+        open
     }
 
     /// The size left to the center along `axis` when the docks at `positions` are open.
@@ -3114,97 +3093,52 @@ impl Workspace {
         available * (center_column_count / (center_column_count + flex))
     }
 
-    /// Closes and reopens docks so that the center keeps [`Self::min_center_size`].
+    /// Places the open docks beside the center or over it, so that the center keeps
+    /// [`Self::min_center_size`], see [`Self::set_min_center_size`].
     fn fit_docks_to_min_center_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(min_size) = self.min_center_size else {
             return;
         };
-        let size = self.bounds.size;
-        if size.width <= Pixels::ZERO || size.height <= Pixels::ZERO {
-            return;
-        }
         if self.fit_sidebar_to_min_center_width(min_size.width, cx) {
             // The workspace changes size once the sidebar shows or hides, which fits the docks.
-            self.dock_fit.fitted = None;
             cx.notify();
             return;
         }
-        if let Some((fitted_size, _)) = self.dock_fit.fitted {
-            self.dock_fit.kept_open.retain(|position| {
-                size.along(position.axis()) >= fitted_size.along(position.axis())
-            });
-        }
 
-        let docks = [
-            self.left_dock.clone(),
-            self.right_dock.clone(),
-            self.bottom_dock.clone(),
-        ];
-        for dock in &docks {
-            let position = dock.read(cx).position();
-            if dock.update(cx, |dock, _| dock.take_opened_explicitly()) {
-                let fit = &mut self.dock_fit;
-                fit.recently_opened.retain(|p| *p != position);
-                fit.recently_opened.push(position);
-                if !fit.kept_open.contains(&position) {
-                    fit.kept_open.push(position);
-                }
-            }
-        }
-        let [left_open, right_open, bottom_open] = self.open_docks(cx);
-        self.dock_fit.kept_open.retain(|position| match position {
-            DockPosition::Left => left_open,
-            DockPosition::Right => right_open,
-            DockPosition::Bottom => bottom_open,
-        });
-
-        let mut focus_center = false;
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let min_size = min_size.along(axis);
-            loop {
-                let open = self.docks_taking_space(axis, cx);
-                if self.center_size_beside_docks(axis, &open, window, cx) >= min_size {
-                    break;
+            let mut beside_center = Vec::new();
+            for position in self.open_docks_along(axis, cx) {
+                beside_center.push(position);
+                let floating =
+                    self.center_size_beside_docks(axis, &beside_center, window, cx) < min_size;
+                if floating {
+                    beside_center.pop();
                 }
-                let Some(position) = open
-                    .into_iter()
-                    .filter(|position| !self.dock_fit.kept_open.contains(position))
-                    .min_by_key(|position| self.dock_fit.recency(*position))
-                else {
-                    break;
-                };
-                let dock = self.dock_at_position(position).clone();
-                focus_center |= dock.focus_handle(cx).contains_focused(window, cx);
-                dock.update(cx, |dock, cx| dock.close_for_space(window, cx));
-            }
-
-            let mut closed = self
-                .all_docks()
-                .into_iter()
-                .map(|dock| dock.read(cx))
-                .filter(|dock| dock.is_closed_for_space() && dock.position().axis() == axis)
-                .map(|dock| dock.position())
-                .collect::<Vec<_>>();
-            closed.sort_by_key(|position| std::cmp::Reverse(self.dock_fit.recency(*position)));
-            for position in closed {
-                let dock = self.dock_at_position(position).clone();
-                if dock.read(cx).active_panel().is_none() {
-                    continue;
-                }
-                let mut open = self.docks_taking_space(axis, cx);
-                open.push(position);
-                if self.center_size_beside_docks(axis, &open, window, cx) >= min_size {
-                    dock.update(cx, |dock, cx| dock.set_open_internal(true, window, cx));
-                }
+                self.dock_at_position(position)
+                    .update(cx, |dock, cx| dock.set_floating(floating, cx));
             }
         }
+    }
 
-        if focus_center {
-            self.active_pane
-                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+    /// Closes the floating docks, except the one at `except`, see [`Dock::is_floating`].
+    /// Returns whether a closed dock had the focus.
+    fn close_floating_docks(
+        &mut self,
+        except: Option<DockPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut had_focus = false;
+        for dock in self.all_docks() {
+            dock.update(cx, |dock, cx| {
+                if dock.is_floating() && Some(dock.position()) != except {
+                    had_focus |= dock.focus_handle(cx).contains_focused(window, cx);
+                    dock.set_open(false, window, cx);
+                }
+            });
         }
-        self.dock_fit.fitted = Some((size, self.open_docks(cx)));
-        cx.notify();
+        had_focus
     }
 
     pub fn is_edited(&self) -> bool {
@@ -5534,6 +5468,9 @@ impl Workspace {
                 }
             });
         }
+
+        // A floating dock shows over the center, so it closes too.
+        focus_center |= self.close_floating_docks(dock_to_reveal, window, cx);
 
         if focus_center {
             self.active_pane
@@ -9497,10 +9434,35 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) {
+        if self.zoomed_position == Some(position) || dock.read(cx).is_floating() {
             return None;
         }
+        Some(self.render_dock_container(position, dock, false, window, cx))
+    }
 
+    /// Renders the dock at `position` over the center, at its edge, when it floats, see
+    /// [`Dock::is_floating`].
+    fn render_floating_dock(
+        &self,
+        position: DockPosition,
+        dock: &Entity<Dock>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Stateful<Div>> {
+        if self.zoomed_position == Some(position) || !dock.read(cx).is_floating() {
+            return None;
+        }
+        Some(self.render_dock_container(position, dock, true, window, cx))
+    }
+
+    fn render_dock_container(
+        &self,
+        position: DockPosition,
+        dock: &Entity<Dock>,
+        floating: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
         let leader_border = dock.read(cx).active_panel().and_then(|panel| {
             let pane = panel.pane(cx)?;
             let follower_states = &self.follower_states;
@@ -9541,7 +9503,22 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
+        if floating {
+            // The dock takes the size that it would take beside the center, up to the size of
+            // the workspace, over the center.
+            let axis = position.axis();
+            let extent = (self.bounds.size.along(axis)
+                - self.center_size_beside_docks(axis, &[position], window, cx))
+            .max(Pixels::ZERO);
+            container = match position {
+                DockPosition::Left => container.top_0().bottom_0().left_0().w(extent),
+                DockPosition::Right => container.top_0().bottom_0().right_0().w(extent),
+                DockPosition::Bottom => container.left_0().right_0().bottom_0().h(extent),
+            }
+            .absolute()
+            .occlude()
+            .shadow_lg();
+        } else if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
@@ -9582,7 +9559,7 @@ impl Workspace {
             }
         }
 
-        Some(container)
+        container
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -9737,12 +9714,28 @@ impl Workspace {
             .maximized_pane
             .clone()
             .or_else(|| self.pane_shown_alone_for_space(window, cx));
+        let has_floating_docks = self
+            .all_docks()
+            .iter()
+            .any(|dock| dock.read(cx).is_floating());
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
             .aria_label("Editor")
             .when(window.is_a11y_active(), |this| {
                 this.track_focus(&self.region_focus_handles.editor)
+            })
+            // A floating dock covers the center, so pressing the center closes it, even when the
+            // center already has the focus. The press still reaches the center.
+            .when(has_floating_docks, |this| {
+                let workspace = self.weak_self.clone();
+                this.capture_any_mouse_down(move |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.close_floating_docks(None, window, cx);
+                        })
+                        .ok();
+                })
             })
             .size_full()
             .child(self.center.render(
@@ -10883,7 +10876,7 @@ impl Render for Workspace {
                                                 });
                                             }
 
-                                            if this.dock_fit_needed(cx) {
+                                            if this.dock_fit_needed() {
                                                 cx.defer_in(window, |this, window, cx| {
                                                     this.fit_docks_to_min_center_size(window, cx)
                                                 });
@@ -11177,6 +11170,17 @@ impl Render for Workspace {
                                         )),
                                 }
                             })
+                            .children(
+                                [
+                                    (DockPosition::Left, &self.left_dock),
+                                    (DockPosition::Bottom, &self.bottom_dock),
+                                    (DockPosition::Right, &self.right_dock),
+                                ]
+                                .into_iter()
+                                .filter_map(|(position, dock)| {
+                                    self.render_floating_dock(position, dock, window, cx)
+                                }),
+                            )
                             .children(self.zoomed.as_ref().and_then(|view| {
                                 let zoomed_view = view.upgrade()?;
                                 let zoomed_element = match zoomed_paddings {
@@ -19169,8 +19173,28 @@ mod tests {
         });
     }
 
+    /// Whether the left, right and bottom docks are open.
     fn open_docks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> [bool; 3] {
-        workspace.read_with(cx, |workspace, cx| workspace.open_docks(cx))
+        workspace.read_with(cx, |workspace, cx| {
+            [
+                &workspace.left_dock,
+                &workspace.right_dock,
+                &workspace.bottom_dock,
+            ]
+            .map(|dock| dock.read(cx).is_open())
+        })
+    }
+
+    /// Whether the left, right and bottom docks float over the center.
+    fn floating_docks(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> [bool; 3] {
+        workspace.read_with(cx, |workspace, cx| {
+            [
+                &workspace.left_dock,
+                &workspace.right_dock,
+                &workspace.bottom_dock,
+            ]
+            .map(|dock| dock.read(cx).is_floating())
+        })
     }
 
     #[gpui::test]
@@ -19220,7 +19244,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_min_center_size_closes_and_reopens_docks(cx: &mut TestAppContext) {
+    async fn test_min_center_size_floats_docks_that_do_not_fit(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
@@ -19240,44 +19264,37 @@ mod tests {
                 panel
             })
         });
-        let right_panel = panels[1].clone();
 
-        // Without a minimum size, docks stay open in a small window.
+        // Without a minimum size, docks stay beside the center in a small window.
         cx.simulate_resize(gpui::size(px(600.), px(500.)));
         cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
 
         cx.simulate_resize(gpui::size(px(1400.), px(900.)));
-        cx.run_until_parked();
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update(cx, |workspace, cx| {
             workspace.set_min_center_size(Some(gpui::size(px(400.), px(200.))), cx);
-            window.focus(&right_panel.focus_handle(cx), cx);
         });
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
 
-        // The left dock closes first, which leaves enough room beside the right dock.
+        // The left dock opened first, so it stays beside the center, and the right dock, which
+        // would leave the center 300 pixels, shows over it.
         cx.simulate_resize(gpui::size(px(900.), px(900.)));
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, true, true]);
+        assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, true, false]);
 
-        // Closing the focused dock moves the focus to the center.
+        // In a smaller window, every dock floats, and none closes.
         cx.simulate_resize(gpui::size(px(600.), px(450.)));
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, false, false]);
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert!(
-                workspace
-                    .active_pane()
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            );
-        });
+        assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [true, true, true]);
 
-        // The docks open again once they fit, with their sizes.
+        // The docks take their places beside the center again once they fit, with their sizes.
         cx.simulate_resize(gpui::size(px(1400.), px(900.)));
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
         workspace.read_with(cx, |workspace, cx| {
             for panel in &panels {
                 let position = panel.read(cx).position;
@@ -19286,24 +19303,32 @@ mod tests {
             }
         });
 
-        // Removing the minimum size leaves the docks alone.
-        workspace.update(cx, |workspace, cx| workspace.set_min_center_size(None, cx));
+        // Removing the minimum size places every dock beside the center.
         cx.simulate_resize(gpui::size(px(600.), px(450.)));
         cx.run_until_parked();
+        assert_eq!(floating_docks(&workspace, cx), [true, true, true]);
+        workspace.update(cx, |workspace, cx| workspace.set_min_center_size(None, cx));
+        cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
     }
 
     #[gpui::test]
-    async fn test_min_center_size_keeps_explicitly_opened_docks(cx: &mut TestAppContext) {
+    async fn test_floating_docks_close_like_zoomed_docks(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
 
         cx.simulate_resize(gpui::size(px(900.), px(900.)));
         workspace.update_in(cx, |workspace, window, cx| {
-            for position in [DockPosition::Left, DockPosition::Right] {
+            for position in [
+                DockPosition::Left,
+                DockPosition::Right,
+                DockPosition::Bottom,
+            ] {
                 let panel = cx.new(|cx| TestPanel::new(position, 100, cx));
                 workspace.add_panel(panel, window, cx);
             }
@@ -19312,57 +19337,60 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [false, true, false]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
 
-        // A dock opened explicitly stays open and closes the dock that no longer fits.
+        // Opening a dock that does not fit beside the open one shows it over the center, and
+        // leaves the open one in place.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_dock(DockPosition::Left, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, false, false]);
+        assert_eq!(open_docks(&workspace, cx), [true, true, false]);
+        assert_eq!(floating_docks(&workspace, cx), [true, false, false]);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.last_opened_panel(false, cx),
+                Some(OpenedPanel::Dock(DockPosition::Left)),
+                "going back closes the floating dock first"
+            );
+        });
 
-        // The closed dock comes back when the explicitly opened one closes.
+        // Focusing the center closes the floating dock, as it does a zoomed dock.
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.toggle_dock(DockPosition::Left, window, cx);
+            let pane = workspace.active_pane().clone();
+            window.focus(&pane.focus_handle(cx), cx);
         });
         cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [false, true, false]);
 
-        // Docks opened explicitly stay open even when the center is narrower than the minimum.
-        cx.simulate_resize(gpui::size(px(500.), px(900.)));
-        cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, false, false]);
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.toggle_dock(DockPosition::Right, window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, true, false]);
+        // Pressing the center closes the floating dock, even though the center has the focus.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_dock(DockPosition::Left, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, false]);
-
-        // They stay open while the workspace grows.
-        cx.simulate_resize(gpui::size(px(800.), px(900.)));
+        assert_eq!(floating_docks(&workspace, cx), [true, false, false]);
+        cx.simulate_click(gpui::point(px(450.), px(450.)), Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, false]);
+        assert_eq!(open_docks(&workspace, cx), [false, true, false]);
 
-        // Once the workspace shrinks, the least recently opened dock closes first.
-        cx.simulate_resize(gpui::size(px(700.), px(900.)));
+        // Opening another dock closes the floating dock too.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, false, false]);
-
-        // With room for both, the dock closed for space opens again.
-        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        assert_eq!(floating_docks(&workspace, cx), [true, false, false]);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+        });
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, false]);
+        assert_eq!(open_docks(&workspace, cx), [false, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [false, false, false]);
     }
 
-    async fn open_workspace_with_side_panels(
-        fs: Arc<FakeFs>,
-        min_center_size: Size<Pixels>,
-        cx: &mut TestAppContext,
-    ) -> (Entity<Workspace>, gpui::AnyWindowHandle) {
+    #[gpui::test]
+    async fn test_floating_docks_are_saved_open(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
@@ -19371,19 +19399,11 @@ mod tests {
             for position in [DockPosition::Left, DockPosition::Right] {
                 let panel = cx.new(|cx| TestPanel::new(position, 100, cx));
                 workspace.add_panel(panel, window, cx);
+                restore_open_dock(workspace, position, window, cx);
             }
-            workspace.set_min_center_size(Some(min_center_size), cx);
+            workspace.set_min_center_size(Some(gpui::size(px(400.), px(200.))), cx);
         });
-        let window = cx.update(|window, _| window.window_handle());
-        (workspace, window)
-    }
-
-    #[gpui::test]
-    async fn test_docks_closed_for_space_are_saved_open(cx: &mut TestAppContext) {
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        let min_center_size = gpui::size(px(400.), px(200.));
-        let saved_docks = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        let saved_docks = |cx: &mut VisualTestContext| {
             workspace.update_in(cx, |workspace, window, cx| {
                 let docks = workspace.capture_dock_state(window, cx);
                 [
@@ -19394,61 +19414,19 @@ mod tests {
             })
         };
 
-        let (workspace, window) =
-            open_workspace_with_side_panels(fs.clone(), min_center_size, cx).await;
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        workspace.update_in(cx, |workspace, window, cx| {
-            for position in [DockPosition::Left, DockPosition::Right] {
-                restore_open_dock(workspace, position, window, cx);
-            }
-        });
-        cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [true, true, false]);
-
-        // A narrow window closes both docks, but the session keeps them open.
+        // A narrow window shows both docks over the center, and the session saves them open.
         cx.simulate_resize(gpui::size(px(600.), px(900.)));
         cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, false, false]);
-        let docks = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.capture_dock_state(window, cx)
-        });
-        assert_eq!(saved_docks(&workspace, cx), [true, true, false]);
+        assert_eq!(floating_docks(&workspace, cx), [true, true, false]);
+        assert_eq!(saved_docks(cx), [true, true, false]);
 
-        // The next session, in a wider window, opens them.
-        let (next_workspace, next_window) =
-            open_workspace_with_side_panels(fs, min_center_size, &mut cx.cx).await;
-        let next_cx = &mut VisualTestContext::from_window(next_window, &cx.cx);
-        next_workspace.update_in(next_cx, |workspace, window, cx| {
-            workspace.set_dock_structure(docks, window, cx);
-        });
-        next_cx.run_until_parked();
-        assert_eq!(open_docks(&next_workspace, next_cx), [true, true, false]);
-
-        // A dock that the user closes is saved closed, and stays closed when the window grows.
+        // A dock that the user closes is saved closed.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_dock(DockPosition::Left, window, cx);
-            workspace.toggle_dock(DockPosition::Left, window, cx);
         });
-        cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, false, false]);
-        assert_eq!(saved_docks(&workspace, cx), [false, true, false]);
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.close_all_docks(window, cx);
-        });
-        assert_eq!(saved_docks(&workspace, cx), [false, false, false]);
-        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
-        cx.run_until_parked();
-        assert_eq!(open_docks(&workspace, cx), [false, false, false]);
-
-        // Without a minimum size, as on the desktop, the session saves the open docks.
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.set_min_center_size(None, cx);
-            workspace.toggle_dock(DockPosition::Right, window, cx);
-        });
-        cx.simulate_resize(gpui::size(px(600.), px(900.)));
         cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [false, true, false]);
-        assert_eq!(saved_docks(&workspace, cx), [false, true, false]);
+        assert_eq!(saved_docks(cx), [false, true, false]);
     }
 
     #[gpui::test]

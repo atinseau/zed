@@ -1106,9 +1106,8 @@ mod element {
 
     use gpui::{
         Along, AnyElement, App, Axis, BorderStyle, Bounds, Element, GlobalElementId,
-        HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, Point, Size, Style, TouchDragEvent, TouchPhase, WeakEntity, Window, px, relative,
-        size,
+        HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+        Size, Style, WeakEntity, Window, px, relative, size,
     };
     use gpui::{CursorStyle, Hitbox};
     use parking_lot::Mutex;
@@ -1124,9 +1123,6 @@ mod element {
     use super::{HANDLE_HITBOX_SIZE, HORIZONTAL_MIN_SIZE, VERTICAL_MIN_SIZE};
 
     const DIVIDER_SIZE: f32 = 1.0;
-    /// How wide the area is where a finger drags a divider. The handle is too thin to hit,
-    /// and only drags start in this area, so taps near the divider still reach the panes.
-    const HANDLE_TOUCH_SIZE: f32 = 32.0;
 
     pub(super) fn pane_axis(
         axis: Axis,
@@ -1175,8 +1171,6 @@ mod element {
 
     struct PaneAxisHandleLayout {
         hitbox: Hitbox,
-        /// The area where a finger drags the divider, for a coarse pointer.
-        touch_hitbox: Option<Hitbox>,
         divider_bounds: Bounds<Pixels>,
     }
 
@@ -1310,19 +1304,10 @@ mod element {
                 size: pane_bounds.size.apply_along(axis, |_| px(DIVIDER_SIZE)),
             };
 
+            let hitbox = window.insert_hitbox(handle_bounds, HitboxBehavior::BlockMouse);
+            window.insert_drag_handle(&hitbox);
             PaneAxisHandleLayout {
-                hitbox: window.insert_hitbox(handle_bounds, HitboxBehavior::BlockMouse),
-                touch_hitbox: window.primary_pointer_is_coarse().then(|| {
-                    let touch_bounds = Bounds {
-                        origin: divider_bounds.origin.apply_along(axis, |origin| {
-                            origin - px((HANDLE_TOUCH_SIZE - DIVIDER_SIZE) / 2.)
-                        }),
-                        size: divider_bounds
-                            .size
-                            .apply_along(axis, |_| px(HANDLE_TOUCH_SIZE)),
-                    };
-                    window.insert_hitbox(touch_bounds, HitboxBehavior::Normal)
-                }),
+                hitbox,
                 divider_bounds,
             }
         }
@@ -1565,49 +1550,6 @@ mod element {
                             }
                         }
                     });
-                    if let Some(touch_hitbox) = handle.touch_hitbox.clone() {
-                        window.on_mouse_event({
-                            let workspace = self.workspace.clone();
-                            let dragged_handle = layout.dragged_handle.clone();
-                            let flexes = self.flexes.clone();
-                            let child_bounds = child.bounds;
-                            let axis = self.axis;
-                            move |e: &TouchDragEvent, phase, window, cx| {
-                                if !phase.bubble() {
-                                    return;
-                                }
-                                let dragging = *dragged_handle.borrow() == Some(ix);
-                                match e.phase {
-                                    TouchPhase::Started if touch_hitbox.is_hovered(window) => {
-                                        // Claims the touch, so that it drags the divider
-                                        // instead of scrolling or tapping the panes.
-                                        dragged_handle.replace(Some(ix));
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    }
-                                    TouchPhase::Moved if dragging => Self::compute_resize(
-                                        &flexes,
-                                        &MouseMoveEvent {
-                                            position: e.position,
-                                            pressed_button: Some(MouseButton::Left),
-                                            modifiers: window.modifiers(),
-                                        },
-                                        ix,
-                                        axis,
-                                        child_bounds.origin,
-                                        bounds.size,
-                                        workspace.clone(),
-                                        window,
-                                        cx,
-                                    ),
-                                    TouchPhase::Ended | TouchPhase::Cancelled if dragging => {
-                                        dragged_handle.replace(None);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        });
-                    }
                 }
             }
 

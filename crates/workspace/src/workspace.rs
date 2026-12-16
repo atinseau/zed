@@ -16042,6 +16042,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_finger_drags_dock_resize_handles(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Left, 100, cx);
+                panel.default_size = px(200.);
+                panel
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        cx.simulate_primary_pointer_change(true);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let dock_size = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let dock = workspace.left_dock().read(cx);
+                workspace.dock_size(dock, window, cx).unwrap()
+            })
+        };
+        let size = dock_size(cx);
+        let handle_x = workspace.read_with(cx, |workspace, _| workspace.bounds.left()) + size;
+
+        // A finger starts 8 points beside the handle, which is 6 points wide, and drags at once,
+        // without a long press. The dock follows it as it follows the mouse.
+        let touch_drag = |cx: &mut VisualTestContext, phase, x: Pixels| {
+            cx.simulate_event(gpui::TouchDragEvent {
+                phase,
+                start_position: gpui::point(handle_x + px(8.), px(300.)),
+                position: gpui::point(x, px(300.)),
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        touch_drag(cx, gpui::TouchPhase::Started, handle_x + px(8.));
+        touch_drag(cx, gpui::TouchPhase::Moved, handle_x + px(40.));
+        touch_drag(cx, gpui::TouchPhase::Moved, handle_x + px(60.));
+        touch_drag(cx, gpui::TouchPhase::Ended, handle_x + px(60.));
+        cx.run_until_parked();
+
+        assert_eq!(dock_size(cx), size + px(60.));
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
     async fn test_status_bar_stays_clear_of_rounded_corners(cx: &mut TestAppContext) {
         init_test(cx);
 

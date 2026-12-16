@@ -102,6 +102,9 @@ pub struct StatusBar {
     right_items: Vec<Box<dyn StatusItemViewHandle>>,
     active_pane: Entity<Pane>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+    /// Whether the platform shows the button of the threads sidebar, see
+    /// [`crate::PlatformPanelButtons`].
+    platform_shows_sidebar_button: bool,
     focus_handle: FocusHandle,
     /// Where the status bar was drawn, to keep its items clear of rounded display corners.
     bounds: Bounds<Pixels>,
@@ -116,7 +119,8 @@ impl Focusable for StatusBar {
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = SidebarStatus::query(&self.multi_workspace, cx);
+        let mut sidebar = SidebarStatus::query(&self.multi_workspace, cx);
+        sidebar.show_toggle &= !self.platform_shows_sidebar_button;
         let corner_padding = rounded_corner_padding(self.bounds, window);
 
         h_flex()
@@ -310,6 +314,7 @@ impl StatusBar {
             });
 
         h_flex()
+            .debug_selector(|| "status-bar-sidebar-toggle".into())
             .gap_0p5()
             .when(on_right, |this| {
                 this.child(Divider::vertical().color(ui::DividerColor::Border))
@@ -367,6 +372,7 @@ impl StatusBar {
             right_items: Default::default(),
             active_pane: active_pane.clone(),
             multi_workspace,
+            platform_shows_sidebar_button: false,
             focus_handle: cx.focus_handle(),
             bounds: Bounds::default(),
             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
@@ -384,6 +390,18 @@ impl StatusBar {
     ) {
         self.multi_workspace = Some(multi_workspace);
         cx.notify();
+    }
+
+    /// Leaves out the button of the threads sidebar while the platform shows it.
+    pub(crate) fn set_platform_shows_sidebar_button(
+        &mut self,
+        shows: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.platform_shows_sidebar_button != shows {
+            self.platform_shows_sidebar_button = shows;
+            cx.notify();
+        }
     }
 
     pub fn add_left_item<T>(&mut self, item: Entity<T>, window: &mut Window, cx: &mut Context<Self>)

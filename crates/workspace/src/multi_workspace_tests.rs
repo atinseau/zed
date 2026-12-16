@@ -1886,9 +1886,9 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
 }
 
 /// A sidebar of a fixed width, with nothing in it.
-struct FixedWidthSidebar {
-    width: Pixels,
-    focus_handle: FocusHandle,
+pub(crate) struct FixedWidthSidebar {
+    pub(crate) width: Pixels,
+    pub(crate) focus_handle: FocusHandle,
 }
 
 impl EventEmitter<SidebarEvent> for FixedWidthSidebar {}

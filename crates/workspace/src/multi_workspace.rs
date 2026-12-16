@@ -28,7 +28,7 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, WindowContent, Workspace, WorkspaceId,
+    OpenOptions, OpenVisible, OpenedPanel, Panel, WindowContent, Workspace, WorkspaceId,
     client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
 };
 
@@ -60,7 +60,7 @@ actions!(
     ]
 );
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SidebarRenderState {
     pub open: bool,
     pub side: SidebarSide,
@@ -478,6 +478,31 @@ impl MultiWorkspace {
     /// beside it, see [`Self::fit_sidebar`], and the saved session keeps it open.
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open && !self.sidebar_closed_for_space
+    }
+
+    /// The state of the threads sidebar, if the window has one.
+    pub fn threads_sidebar(&self, cx: &App) -> Option<SidebarRenderState> {
+        (self.sidebar.is_some() && self.multi_workspace_enabled(cx))
+            .then(|| self.sidebar_render_state(cx))
+    }
+
+    /// The dock of the active workspace or the threads sidebar that opened last among those
+    /// that show, which going back closes first.
+    pub fn last_opened_panel(&self, cx: &App) -> Option<OpenedPanel> {
+        let sidebar_open = self.threads_sidebar(cx).is_some_and(|sidebar| sidebar.open);
+        self.workspace()
+            .read(cx)
+            .last_opened_panel(sidebar_open, cx)
+    }
+
+    /// Closes a dock of the active workspace or the threads sidebar.
+    pub fn close_panel(&mut self, panel: OpenedPanel, window: &mut Window, cx: &mut Context<Self>) {
+        match panel {
+            OpenedPanel::Dock(position) => self.workspace().clone().update(cx, |workspace, cx| {
+                workspace.close_dock(position, window, cx);
+            }),
+            OpenedPanel::ThreadsSidebar => self.close_sidebar_action(window, cx),
+        }
     }
 
     pub fn sidebar_has_notifications(&self, cx: &App) -> bool {
@@ -2464,7 +2489,10 @@ impl Render for MultiWorkspace {
                         .clone()
                         .map(|popup| deferred(popup).with_priority(3)),
                 ),
-            WindowContent::Workspace(&workspace),
+            WindowContent::Workspace {
+                workspace: &workspace,
+                sidebar: self.threads_sidebar(cx),
+            },
             rounded_corners,
             window,
             cx,

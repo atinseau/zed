@@ -1771,6 +1771,8 @@ pub struct Workspace {
     _dev_container_task: Option<Task<Result<()>>>,
     _panels_task: Option<Task<Result<()>>>,
     sidebar_focus_handle: Option<FocusHandle>,
+    /// The docks and the threads sidebar that are open, in the order in which they opened.
+    opened_panels: Vec<OpenedPanel>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
     /// the id of the single workspace currently presented in this OS window.
@@ -2173,7 +2175,7 @@ impl Workspace {
             Self::serialize_items(&this, serializable_items_rx, cx).await
         });
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
@@ -2245,6 +2247,14 @@ impl Workspace {
                 }
             }),
         ];
+        for dock in [&left_dock, &bottom_dock, &right_dock] {
+            subscriptions.push(cx.observe(dock, |this, dock, cx| {
+                let dock = dock.read(cx);
+                // A dock that closes for lack of space opens again in its place.
+                let open = dock.is_open() || dock.is_closed_for_space();
+                this.track_opened_panel(OpenedPanel::Dock(dock.position()), open);
+            }));
+        }
 
         cx.defer_in(window, move |this, window, cx| {
             this.update_window_title(window, cx);
@@ -2324,6 +2334,7 @@ impl Workspace {
             last_open_dock_positions: Vec::new(),
             removing: false,
             sidebar_focus_handle: None,
+            opened_panels: Vec::new(),
             multi_workspace,
             active_workspace_id: None,
             active_worktree_creation: ActiveWorktreeCreation::default(),
@@ -3292,8 +3303,61 @@ impl Workspace {
         buttons
     }
 
+    /// The multi-workspace gives the focus handle of its threads sidebar while the sidebar is
+    /// open.
     pub fn set_sidebar_focus_handle(&mut self, handle: Option<FocusHandle>) {
+        self.track_opened_panel(OpenedPanel::ThreadsSidebar, handle.is_some());
         self.sidebar_focus_handle = handle;
+    }
+
+    fn track_opened_panel(&mut self, panel: OpenedPanel, open: bool) {
+        let index = self
+            .opened_panels
+            .iter()
+            .position(|opened| *opened == panel);
+        match (open, index) {
+            (true, None) => self.opened_panels.push(panel),
+            (false, Some(index)) => {
+                self.opened_panels.remove(index);
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
+    }
+
+    /// The dock or the threads sidebar that opened last among those that show, which going
+    /// back closes first. `sidebar_open` tells whether the threads sidebar of the window
+    /// shows.
+    pub fn last_opened_panel(&self, sidebar_open: bool, cx: &App) -> Option<OpenedPanel> {
+        self.opened_panels
+            .iter()
+            .rev()
+            .copied()
+            .find(|panel| match panel {
+                OpenedPanel::Dock(position) => self.dock_at_position(*position).read(cx).is_open(),
+                OpenedPanel::ThreadsSidebar => sidebar_open,
+            })
+    }
+
+    /// Closes the dock at `position`, and focuses the active pane when the dock had focus.
+    pub(crate) fn close_dock(
+        &mut self,
+        position: DockPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock = self.dock_at_position(position).clone();
+        if !dock.read(cx).is_open() {
+            return;
+        }
+        let had_focus = dock.focus_handle(cx).contains_focused(window, cx);
+        self.save_open_dock_positions(cx);
+        dock.update(cx, |dock, cx| dock.set_open(false, window, cx));
+        if had_focus {
+            self.active_pane
+                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+        }
+        cx.notify();
+        self.serialize_workspace(window, cx);
     }
 
     pub fn status_bar_visible(&self, cx: &App) -> bool {
@@ -13163,20 +13227,23 @@ const MIN_RAIL_THICKNESS: Pixels = px(72.);
 /// What a window shows, for [`BackNavigation`].
 #[derive(Clone, Copy)]
 pub enum WindowContent<'a> {
-    Workspace(&'a Entity<Workspace>),
-    /// Another view, which handles [`GoBack`] while `can_go_back` holds.
-    View {
-        can_go_back: bool,
+    Workspace {
+        workspace: &'a Entity<Workspace>,
+        /// The threads sidebar of the window, if it has one. The multi-workspace that holds it
+        /// can't be read while the window renders.
+        sidebar: Option<SidebarRenderState>,
     },
+    /// Another view, which handles [`GoBack`] while `can_go_back` holds.
+    View { can_go_back: bool },
 }
 
-impl<'a> WindowContent<'a> {
-    fn workspace(self) -> Option<&'a Entity<Workspace>> {
-        match self {
-            WindowContent::Workspace(workspace) => Some(workspace),
-            WindowContent::View { .. } => None,
-        }
-    }
+/// A dock or the threads sidebar, which open beside the center of a workspace window. Going
+/// back closes them, the last opened first, see [`Workspace::last_opened_panel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenedPanel {
+    Dock(DockPosition),
+    /// The threads sidebar of the multi-workspace.
+    ThreadsSidebar,
 }
 
 /// Goes back from what a window shows when the user makes the platform's back gesture,
@@ -13206,25 +13273,66 @@ impl BackNavigation {
 }
 
 /// Shows the panel buttons of workspace windows with controls of the platform, such as the
-/// items of the vertical bar of an iPhone Duo, in place of those of the rail.
+/// items of the vertical bar of an iPhone Duo, in place of those of the rail. The button of
+/// the threads sidebar comes first, in place of the one of the status bar.
 #[derive(Clone)]
 pub struct PlatformPanelButtons {
-    show: Rc<dyn Fn(&[dock::PanelButton], Option<RailSide>, &mut Window, &mut App) -> bool>,
+    show: Rc<
+        dyn Fn(
+            Option<&SidebarButton>,
+            &[dock::PanelButton],
+            Option<RailSide>,
+            &mut Window,
+            &mut App,
+        ) -> bool,
+    >,
 }
 
 impl Global for PlatformPanelButtons {}
 
 impl PlatformPanelButtons {
-    /// `show` is called each time a workspace window renders, with the panel buttons of its
-    /// workspace and the side of its rail, if any. It returns whether the platform shows the
-    /// buttons, in which case the rail leaves them out.
+    /// `show` is called each time a workspace window renders, with the button of its threads
+    /// sidebar, if the window has one, the panel buttons of its workspace and the side of its
+    /// rail, if any. It returns whether the platform shows the buttons, in which case the rail
+    /// leaves out the panel buttons and the status bar the button of the threads sidebar.
     pub fn set_global(
-        show: impl Fn(&[dock::PanelButton], Option<RailSide>, &mut Window, &mut App) -> bool + 'static,
+        show: impl Fn(
+            Option<&SidebarButton>,
+            &[dock::PanelButton],
+            Option<RailSide>,
+            &mut Window,
+            &mut App,
+        ) -> bool
+        + 'static,
         cx: &mut App,
     ) {
         cx.set_global(Self {
             show: Rc::new(show),
         });
+    }
+}
+
+/// The button of the threads sidebar of a workspace window, see [`PlatformPanelButtons`].
+pub struct SidebarButton {
+    pub icon: IconName,
+    /// The name of the sidebar, which labels the button.
+    pub title: &'static str,
+    pub is_open: bool,
+    /// Opens or closes the sidebar.
+    pub action: Box<dyn Action>,
+}
+
+impl SidebarButton {
+    fn new(sidebar: SidebarRenderState) -> Self {
+        Self {
+            icon: match sidebar.side {
+                SidebarSide::Left => IconName::ThreadsSidebarLeftClosed,
+                SidebarSide::Right => IconName::ThreadsSidebarRightClosed,
+            },
+            title: "Threads Sidebar",
+            is_open: sidebar.open,
+            action: Box::new(ToggleWorkspaceSidebar),
+        }
     }
 }
 
@@ -13471,13 +13579,25 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
     cx: &mut App,
 ) -> Stateful<Div> {
     let rail_side = rail_side(window);
-    let rail = content.workspace().and_then(|workspace| {
+    let rail = match content {
+        WindowContent::Workspace { workspace, sidebar } => Some((workspace, sidebar)),
+        WindowContent::View { .. } => None,
+    }
+    .and_then(|(workspace, sidebar)| {
         let platform_shows_panel_buttons = cx
             .try_global::<PlatformPanelButtons>()
             .cloned()
             .is_some_and(|platform| {
+                let sidebar_button = sidebar.map(SidebarButton::new);
                 let buttons = workspace.read(cx).panel_buttons(window, cx);
-                (platform.show)(&buttons, rail_side, window, cx)
+                let shown =
+                    (platform.show)(sidebar_button.as_ref(), &buttons, rail_side, window, cx);
+                let status_bar = workspace.read(cx).status_bar().clone();
+                status_bar.update(cx, |status_bar, cx| {
+                    status_bar
+                        .set_platform_shows_sidebar_button(shown && sidebar_button.is_some(), cx);
+                });
+                shown
             });
         let side = rail_side.filter(|_| !platform_shows_panel_buttons)?;
         let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
@@ -15711,7 +15831,7 @@ mod tests {
                     let can_go_back = can_go_back.clone();
                     move |content: WindowContent<'_>, _, _| {
                         assert!(
-                            matches!(content, WindowContent::Workspace(_)),
+                            matches!(content, WindowContent::Workspace { .. }),
                             "a workspace window shows its workspace"
                         );
                         can_go_back.get()
@@ -15777,18 +15897,27 @@ mod tests {
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
         // What the platform shows: the title of each button, whether its panel is open and
-        // what pressing it does.
+        // what pressing it does. The button of the threads sidebar comes first.
         let shown = Rc::new(RefCell::new(Vec::new()));
+        let platform_shows_buttons = Rc::new(Cell::new(true));
         cx.update(|_, cx| {
             PlatformPanelButtons::set_global(
                 {
                     let shown = shown.clone();
-                    move |buttons: &[dock::PanelButton], _, _, _| {
-                        *shown.borrow_mut() = buttons
-                            .iter()
-                            .map(|button| (button.title, button.is_active, button.action.name()))
+                    let platform_shows_buttons = platform_shows_buttons.clone();
+                    move |sidebar: Option<&SidebarButton>,
+                          buttons: &[dock::PanelButton],
+                          _,
+                          _,
+                          _| {
+                        *shown.borrow_mut() = sidebar
+                            .map(|sidebar| (sidebar.title, sidebar.is_open, sidebar.action.name()))
+                            .into_iter()
+                            .chain(buttons.iter().map(|button| {
+                                (button.title, button.is_active, button.action.name())
+                            }))
                             .collect::<Vec<_>>();
-                        true
+                        platform_shows_buttons.get()
                     }
                 },
                 cx,
@@ -15820,6 +15949,160 @@ mod tests {
             [("Test Panel", true, ToggleRightDock.name())],
             "the button of the open panel closes its dock"
         );
+
+        // A window with a threads sidebar shows its button first, in place of the one of the
+        // status bar.
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let sidebar = cx.new(|cx| crate::multi_workspace_tests::FixedWidthSidebar {
+                width: px(300.),
+                focus_handle: cx.focus_handle(),
+            });
+            multi_workspace.register_sidebar(sidebar, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            *shown.borrow(),
+            [
+                ("Threads Sidebar", false, ToggleWorkspaceSidebar.name()),
+                ("Test Panel", true, ToggleRightDock.name())
+            ]
+        );
+        assert_eq!(cx.debug_bounds("status-bar-sidebar-toggle"), None);
+
+        multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            shown.borrow()[0],
+            ("Threads Sidebar", true, ToggleWorkspaceSidebar.name()),
+            "the button of the open sidebar is selected"
+        );
+
+        // Where the platform doesn't show the buttons, the status bar keeps the one of the
+        // threads sidebar.
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.close_sidebar(window, cx);
+        });
+        platform_shows_buttons.set(false);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("status-bar-sidebar-toggle").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_going_back_closes_the_last_opened_panel_first(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let sidebar = cx.new(|cx| crate::multi_workspace_tests::FixedWidthSidebar {
+                width: px(300.),
+                focus_handle: cx.focus_handle(),
+            });
+            multi_workspace.register_sidebar(sidebar, cx);
+        });
+
+        let item_a = cx.new(|cx| {
+            TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
+        });
+        let item_b = cx.new(|cx| {
+            TestItem::new(cx).with_project_items(&[TestProjectItem::new(2, "b.txt", cx)])
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            for position in [DockPosition::Left, DockPosition::Right] {
+                let panel = cx.new(|cx| TestPanel::new(position, 100, cx));
+                workspace.add_panel(panel, window, cx);
+            }
+            workspace.add_item_to_active_pane(Box::new(item_a.clone()), None, true, window, cx);
+            workspace.add_item_to_active_pane(Box::new(item_b.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+        for item in [&item_a, &item_b] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item(item, false, false, window, cx);
+            });
+            cx.run_until_parked();
+        }
+
+        // The right dock, the threads sidebar and the left dock open without taking focus, as
+        // from the menus.
+        let open_dock = |position: DockPosition, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.dock_at_position(position).update(cx, |dock, cx| {
+                    dock.set_open(true, window, cx);
+                });
+            });
+        };
+        open_dock(DockPosition::Right, cx);
+        multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+        open_dock(DockPosition::Left, cx);
+        cx.run_until_parked();
+        assert!(
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focused_dock_position(window, cx).is_none()
+            }),
+            "no dock has focus"
+        );
+
+        // Going back closes them in the reverse order.
+        let mut closed = Vec::new();
+        while let Some(panel) = multi_workspace.read_with(cx, |multi_workspace, cx| {
+            multi_workspace.last_opened_panel(cx)
+        }) {
+            closed.push(panel);
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_panel(panel, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(closed.len() <= 3, "going back closed {closed:?}");
+        }
+        assert_eq!(
+            closed,
+            [
+                OpenedPanel::Dock(DockPosition::Left),
+                OpenedPanel::ThreadsSidebar,
+                OpenedPanel::Dock(DockPosition::Right),
+            ]
+        );
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert!(!multi_workspace.sidebar_open());
+            let workspace = multi_workspace.workspace().read(cx);
+            for dock in workspace.all_docks() {
+                assert!(!dock.read(cx).is_open());
+            }
+        });
+
+        // A dock that opens again comes last, and opening a dock that is open keeps its place.
+        open_dock(DockPosition::Right, cx);
+        open_dock(DockPosition::Left, cx);
+        open_dock(DockPosition::Right, cx);
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(
+                multi_workspace.last_opened_panel(cx),
+                Some(OpenedPanel::Dock(DockPosition::Left))
+            );
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_all_docks(window, cx)
+        });
+
+        // Then going back moves back in the history of the active pane.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            assert!(pane.read(cx).can_navigate_backward());
+            window.focus(&pane.focus_handle(cx), cx);
+        });
+        cx.dispatch_action(GoBack);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item(cx).map(|item| item.item_id()),
+                Some(item_a.entity_id())
+            );
+        });
     }
 
     #[gpui::test]

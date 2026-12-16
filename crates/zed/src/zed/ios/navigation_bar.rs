@@ -3,8 +3,9 @@
 //! iOS reports no key events to Zed and shows no menu bar on iPhone, so the commands that
 //! the desktop reaches through key bindings need items. iOS shows them in the vertical bar on
 //! the side of an iPhone Duo, before the item that shows the application menus. When that bar
-//! shows, the buttons of the panels follow in a group of their own, in place of those of the
-//! rail, so the side of the window has a single column of native items.
+//! shows, the button of the threads sidebar and the buttons of the panels follow in a group of
+//! their own, in place of those of the status bar and the rail, so the side of the window has a
+//! single column of native items.
 
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
@@ -12,7 +13,9 @@ use gpui::{Action, AnyWindowHandle, App, Global, Subscription, Window, WindowId}
 use gpui_platform_ios::ios::{NavigationBarItem, set_trailing_navigation_bar_items};
 use ui::IconName;
 use util::ResultExt as _;
-use workspace::{PlatformPanelButtons, RailSide, ToggleFileFinder, dock::PanelButton};
+use workspace::{
+    PlatformPanelButtons, RailSide, SidebarButton, ToggleFileFinder, dock::PanelButton,
+};
 
 pub(crate) fn init(cx: &mut App) {
     // UIKit calls the handlers of the items outside GPUI's event dispatch, so a task
@@ -38,7 +41,8 @@ pub(crate) fn init(cx: &mut App) {
     PlatformPanelButtons::set_global(show_navigation_bar, cx);
 }
 
-/// The panel items shown in the navigation bar of each workspace window.
+/// The items of the threads sidebar and of the panels shown in the navigation bar of each
+/// workspace window.
 struct NavigationBars {
     shown: HashMap<WindowId, Vec<PanelItem>>,
     presses: mpsc::UnboundedSender<(AnyWindowHandle, Box<dyn Action>)>,
@@ -47,7 +51,7 @@ struct NavigationBars {
 
 impl Global for NavigationBars {}
 
-/// What the item of a panel shows.
+/// What the item of the threads sidebar or of a panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PanelItem {
     system_image: &'static str,
@@ -55,9 +59,11 @@ struct PanelItem {
     selected: bool,
 }
 
-/// Shows the commands in the navigation bar of a workspace window, and the panel buttons when
-/// the window has a vertical bar. Returns whether the navigation bar shows the panel buttons.
+/// Shows the commands in the navigation bar of a workspace window, and the buttons of the
+/// threads sidebar and of the panels when the window has a vertical bar. Returns whether the
+/// navigation bar shows these buttons.
 fn show_navigation_bar(
+    sidebar: Option<&SidebarButton>,
     buttons: &[PanelButton],
     rail_side: Option<RailSide>,
     window: &mut Window,
@@ -65,14 +71,32 @@ fn show_navigation_bar(
 ) -> bool {
     // A navigation bar at the top of the window has room for the commands only.
     let shows_panels = matches!(rail_side, Some(RailSide::Left | RailSide::Right));
-    let panel_buttons = if shows_panels { buttons } else { &[] };
+    let panel_buttons = if shows_panels {
+        sidebar
+            .map(|sidebar| {
+                let item = PanelItem {
+                    system_image: system_image(sidebar.icon),
+                    title: sidebar.title,
+                    selected: sidebar.is_open,
+                };
+                (item, &sidebar.action)
+            })
+            .into_iter()
+            .chain(buttons.iter().map(|button| {
+                let item = PanelItem {
+                    system_image: system_image(button.icon),
+                    title: button.title,
+                    selected: button.is_active,
+                };
+                (item, &button.action)
+            }))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let panels = panel_buttons
         .iter()
-        .map(|button| PanelItem {
-            system_image: system_image(button.icon),
-            title: button.title,
-            selected: button.is_active,
-        })
+        .map(|(panel, _)| panel.clone())
         .collect::<Vec<_>>();
 
     let window_handle = window.window_handle();
@@ -80,7 +104,7 @@ fn show_navigation_bar(
     if bars.shown.get(&window_handle.window_id()) == Some(&panels) {
         return shows_panels;
     }
-    bars.shown.insert(window_handle.window_id(), panels.clone());
+    bars.shown.insert(window_handle.window_id(), panels);
     let presses = bars.presses.clone();
     let item = |system_image: &str, title: &str, selected: bool, action: Box<dyn Action>| {
         let presses = presses.clone();
@@ -117,15 +141,14 @@ fn show_navigation_bar(
             Box::new(tab_switcher::Toggle::default()),
         ),
     ];
-    let panel_items = panels
+    let panel_items = panel_buttons
         .iter()
-        .zip(panel_buttons)
-        .map(|(panel, button)| {
+        .map(|(panel, action)| {
             item(
                 panel.system_image,
                 panel.title,
                 panel.selected,
-                button.action.boxed_clone(),
+                action.boxed_clone(),
             )
         })
         .collect::<Vec<_>>();
@@ -142,6 +165,8 @@ fn show_navigation_bar(
 /// the symbols of the system.
 fn system_image(icon: IconName) -> &'static str {
     match icon {
+        IconName::ThreadsSidebarLeftClosed | IconName::ThreadsSidebarLeftOpen => "sidebar.left",
+        IconName::ThreadsSidebarRightClosed | IconName::ThreadsSidebarRightOpen => "sidebar.right",
         IconName::FileTree => "folder",
         IconName::GitBranch => "arrow.triangle.branch",
         IconName::Terminal | IconName::TerminalAlt => "terminal",

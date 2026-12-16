@@ -240,7 +240,7 @@ With Increase Contrast on, a dynamic `theme` setting uses its `light_high_contra
 
 ### VoiceOver
 
-`gpui_platform_ios` exposes the AccessKit tree of each window to VoiceOver, so VoiceOver reads and activates the elements that Zed labels, such as the panel buttons and the items of the status bar. As on the desktop, Zed builds this tree only when it starts with `ZED_EXPERIMENTAL_A11Y=1`, which `SIMCTL_CHILD_ZED_EXPERIMENTAL_A11Y=1 xcrun simctl launch` sets in the simulator. Icon buttons without a label, such as those of the tab bar, read as unnamed buttons.
+`gpui_platform_ios` exposes the AccessKit tree of each window to VoiceOver, so VoiceOver reads and activates the elements that Zed labels, such as the panel buttons and the items of the status bar. Zed always enables accessibility on iOS, where the desktop needs `ZED_EXPERIMENTAL_A11Y=1`. GPUI builds the tree of a window only once VoiceOver or another assistive technology asks for its elements, so the tree costs nothing while they are off. Icon buttons without a label, such as those of the tab bar, read as unnamed buttons.
 
 ## Extensions
 

@@ -98,11 +98,19 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn build_application() -> Application {
     let platform = gpui_platform::current_platform(false);
-    if std::env::var("ZED_EXPERIMENTAL_A11Y").as_deref() == Ok("1") {
+    if accessibility_enabled() {
         Application::with_platform(platform)
     } else {
         Application::new_inaccessible(platform)
     }
+}
+
+/// Accessibility is experimental on the desktop, where `ZED_EXPERIMENTAL_A11Y=1` enables it.
+/// iOS always enables it, since its apps can't receive environment variables from their users
+/// and VoiceOver is part of how people use an iPhone. GPUI only builds the accessibility tree
+/// once VoiceOver or another assistive technology asks for it.
+fn accessibility_enabled() -> bool {
+    cfg!(target_os = "ios") || std::env::var("ZED_EXPERIMENTAL_A11Y").as_deref() == Ok("1")
 }
 
 fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {

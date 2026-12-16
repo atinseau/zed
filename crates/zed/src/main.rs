@@ -2123,6 +2123,13 @@ pub(crate) async fn restorable_workspace_locations(
                 .await
                 .filter(|locations| !locations.is_empty());
 
+                // GPUI shows the windows of an iOS app one over the other, in its single scene,
+                // so only the window in front can be seen. Zed restores only that window.
+                #[cfg(target_os = "ios")]
+                if let Some(locations) = locations.as_mut() {
+                    workspace::retain_front_window(locations);
+                }
+
                 // Since last_session_window_order returns the windows ordered front-to-back
                 // we need to open the window that was frontmost last.
                 if ordered && let Some(locations) = locations.as_mut() {

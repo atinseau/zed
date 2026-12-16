@@ -377,6 +377,21 @@ pub fn read_serialized_multi_workspaces(
         .collect()
 }
 
+/// Keeps, among the workspaces of a session that [`WorkspaceDb::last_session_workspace_locations`]
+/// returns, those of its first window: the window that was in front when the session ended, if the
+/// platform reported the order of its windows, or else the window of the workspace saved last. A
+/// platform that shows one window at a time restores only this window.
+pub fn retain_front_window(locations: &mut Vec<model::SessionWorkspace>) {
+    let Some(front) = locations.first() else {
+        return;
+    };
+    match front.window_id {
+        Some(window_id) => locations.retain(|location| location.window_id == Some(window_id)),
+        // A workspace saved without a window ID had a window of its own.
+        None => locations.truncate(1),
+    }
+}
+
 const DEFAULT_DOCK_STATE_KEY: &str = "default_dock_state";
 
 pub fn read_default_dock_state(kvp: &KeyValueStore) -> Option<DockStructure> {
@@ -5546,6 +5561,79 @@ mod tests {
         let window_30 = by_window.get(&WindowId::from(30u64)).unwrap();
         assert_eq!(window_30.len(), 1);
         assert!(window_30.contains(&WorkspaceId(5)));
+    }
+
+    #[gpui::test]
+    async fn test_retain_front_window(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_retain_front_window").await;
+
+        // Window 10 holds workspaces 1 and 2, window 20 workspace 3, and window 30 workspace 4.
+        for (id, window_id) in [(1, 10), (2, 10), (3, 20), (4, 30)] {
+            let dir = unique_test_dir(&fs, "front-window").await;
+            db.save_workspace(SerializedWorkspace {
+                id: WorkspaceId(id),
+                paths: PathList::new(&[dir]),
+                identity_paths: None,
+                location: SerializedWorkspaceLocation::Local,
+                center_group: Default::default(),
+                window_bounds: Default::default(),
+                display: Default::default(),
+                docks: Default::default(),
+                centered_layout: false,
+                session_id: Some("front-window-session".to_owned()),
+                bookmarks: Default::default(),
+                breakpoints: Default::default(),
+                window_id: Some(window_id),
+                user_toolchains: Default::default(),
+                recent_navigation_history: Default::default(),
+                path_style: PathStyle::local(),
+            })
+            .await;
+        }
+
+        let front_window = async |stack: Option<Vec<u64>>| {
+            let stack = stack.map(|stack| stack.into_iter().map(WindowId::from).collect());
+            let mut locations = db
+                .last_session_workspace_locations("front-window-session", stack, fs.as_ref())
+                .await
+                .unwrap();
+            retain_front_window(&mut locations);
+            locations
+        };
+        let workspace_ids = |locations: &[SessionWorkspace]| {
+            let mut ids = locations
+                .iter()
+                .map(|location| location.workspace_id)
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+
+        // The window in front keeps all of its workspaces.
+        let locations = front_window(Some(vec![10, 30, 20])).await;
+        assert_eq!(workspace_ids(&locations), [WorkspaceId(1), WorkspaceId(2)]);
+        let locations = front_window(Some(vec![20, 10, 30])).await;
+        assert_eq!(workspace_ids(&locations), [WorkspaceId(3)]);
+
+        // Without the order of the windows, the workspaces of a single window remain.
+        let locations = front_window(None).await;
+        let window_id = locations[0].window_id;
+        assert!(
+            locations
+                .iter()
+                .all(|location| location.window_id == window_id)
+        );
+        let expected_len = if window_id == Some(WindowId::from(10u64)) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(locations.len(), expected_len);
+
+        let mut locations = Vec::new();
+        retain_front_window(&mut locations);
+        assert!(locations.is_empty());
     }
 
     #[gpui::test]

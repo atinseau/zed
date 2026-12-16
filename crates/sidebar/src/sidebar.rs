@@ -2775,6 +2775,7 @@ impl Sidebar {
         })
         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
         .icon_size(IconSize::Small)
+        .aria_label("Start New Agent Thread")
         .when(!is_menu_open, |this| this.visible_on_hover(group_name));
 
         let open_workspaces = self
@@ -3111,6 +3112,7 @@ impl Sidebar {
             .with_handle(menu_handle)
             .trigger(
                 IconButton::new(trigger_id, IconName::Ellipsis)
+                    .aria_label("Project Options")
                     .when(!is_menu_open && !self.has_filter_query(cx), |button| {
                         let color = cx.theme().colors();
                         button
@@ -3331,6 +3333,7 @@ impl Sidebar {
                                                     )
                                                     .icon_size(IconSize::Small)
                                                     .visible_on_hover(&row_group_name)
+                                                    .aria_label("Close Worktree")
                                                     .tooltip(Tooltip::text("Close Worktree"))
                                                     .on_click(move |_, window, cx| {
                                                         cx.stop_propagation();
@@ -6629,6 +6632,7 @@ impl Sidebar {
                     .hover_background(button_hover_bg)
                     .active_background(button_active_bg)
                     .icon_size(IconSize::Small)
+                    .aria_label("Rename Thread")
                     .tooltip({
                         let focus_handle = focus_handle.clone();
                         move |_window, cx| {
@@ -6659,6 +6663,11 @@ impl Sidebar {
                             .icon_size(IconSize::Small)
                             .icon_color(Color::Error)
                             .style(ButtonStyle::Tinted(TintColor::Error))
+                            .aria_label(if thread.status == AgentThreadStatus::Unconfirmed {
+                                "Request Stop (Activity Unconfirmed)"
+                            } else {
+                                "Stop Generation"
+                            })
                             .tooltip(Tooltip::text(
                                 if thread.status == AgentThreadStatus::Unconfirmed {
                                     "Request Stop (Activity Unconfirmed)"
@@ -6679,6 +6688,7 @@ impl Sidebar {
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
                                 .icon_size(IconSize::Small)
+                                .aria_label("Discard Draft")
                                 .tooltip(Tooltip::text("Discard Draft"))
                                 .on_click({
                                     let thread_workspace = thread_workspace.clone();
@@ -6698,6 +6708,7 @@ impl Sidebar {
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
                                 .icon_size(IconSize::Small)
+                                .aria_label("Archive Thread")
                                 .tooltip({
                                     let focus_handle = focus_handle.clone();
                                     move |_window, cx| {
@@ -6945,6 +6956,7 @@ impl Sidebar {
                         .active_background(button_active_bg)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
+                        .aria_label("Close Terminal")
                         .tooltip({
                             let focus_handle = focus_handle.clone();
                             move |_window, cx| {
@@ -7053,6 +7065,7 @@ impl Sidebar {
             .trigger_with_tooltip(
                 IconButton::new("open-project", IconName::FolderAdd)
                     .icon_size(IconSize::Small)
+                    .aria_label("Add Project")
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
                 |_window, cx| Tooltip::for_action("Add Project", &OpenRecent::default(), cx),
             )
@@ -7732,6 +7745,7 @@ impl Sidebar {
                                 this.child(
                                     IconButton::new("clear_filter", IconName::Close)
                                         .icon_size(IconSize::Small)
+                                        .aria_label("Clear Search")
                                         .tooltip(Tooltip::text("Clear Search"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reset_filter_editor_text(window, cx);
@@ -7788,6 +7802,7 @@ impl Sidebar {
                 };
                 IconButton::new("sidebar-close-toggle", icon)
                     .icon_size(IconSize::Small)
+                    .aria_label("Toggle Sidebar")
                     .tooltip(Tooltip::element(move |_window, cx| {
                         v_flex()
                             .gap_1()
@@ -7835,6 +7850,11 @@ impl Sidebar {
                 IconButton::new("history", IconName::Clock)
                     .icon_size(IconSize::Small)
                     .toggle_state(is_archive)
+                    .aria_label(if is_archive {
+                        "Hide Thread History"
+                    } else {
+                        "Show Thread History"
+                    })
                     .tooltip(move |_, cx| {
                         let label = if is_archive {
                             "Hide Thread History"
@@ -8131,6 +8151,7 @@ fn render_import_onboarding_banner(
                         IconName::Close,
                     )
                     .icon_size(IconSize::Small)
+                    .aria_label("Dismiss")
                     .on_click(on_dismiss),
                 ),
         )

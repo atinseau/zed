@@ -2813,6 +2813,37 @@ async fn test_focusing_the_sidebar_search_does_not_request_the_software_keyboard
 }
 
 #[gpui::test]
+async fn test_sidebar_bottom_bar_buttons_have_accessible_names(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    cx.run_until_parked();
+
+    cx.simulate_accessibility_activation();
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("the window should have an accessibility tree");
+    let tree: serde_json::Value =
+        serde_json::from_str(&tree).expect("the accessibility tree should be valid JSON");
+    let labels = tree["nodes"]
+        .as_object()
+        .expect("the accessibility tree should have nodes")
+        .values()
+        .filter(|node| node["aria"]["role"] == "Button")
+        .filter_map(|node| node["aria"]["label"].as_str())
+        .collect::<Vec<_>>();
+
+    // Icon buttons have no visible text, so they read the text of their tooltip.
+    for label in ["Toggle Sidebar", "Show Thread History", "Add Project"] {
+        assert!(
+            labels.contains(&label),
+            "no button named {label:?} in {labels:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn test_refocus_sidebar_with_selection_preserves_it(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     let (multi_workspace, cx) =

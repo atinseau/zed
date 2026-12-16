@@ -217,8 +217,12 @@ From iOS 27.1, an iPhone Duo shows the status bar and the navigation bar of a wi
 
 - The back button, the leading item of the navigation bar, from `crates/zed/src/zed/ios/back_button.rs`.
 - In workspace windows, buttons for the command palette, the file finder and the tab switcher, from `crates/zed/src/zed/ios/navigation_bar.rs`.
-- In every window, a "More" button that GPUI adds after them. It opens the application menus of `crates/zed/src/zed/app_menus.rs` as a native menu, so every menu command can be reached by touch.
-- Below these items, the panel buttons, which the workspace shows in a rail along the reserved edge. `WindowInsets::bar_items` tells the rail where the items of the navigation bar are, and the rail scrolls when its buttons do not fit below them, as in a folded Duo. At the top of the window, the rail takes the band above the items of the navigation bar, if it is thick enough. Otherwise, as on an unfolded Duo in portrait, the panel buttons stay in the status bar.
+- In workspace windows with a vertical bar, the panel buttons, in a group of their own below the commands. The button of the open panel shows as selected and closes its dock. `navigation_bar.rs` gives them through `workspace::PlatformPanelButtons`, so the workspace leaves them out of its rail.
+- In every window, the overflow menu of the navigation bar, which iOS shows as a "More" button at its end. It holds the items that have no room in the bar, such as panel buttons in a folded Duo, then the application menus of `crates/zed/src/zed/app_menus.rs`, so every menu command can be reached by touch.
+
+Without a vertical bar, the panel buttons stay in the workspace. At the top of the window, the rail takes the band above the items of the navigation bar, if it is thick enough. Otherwise, as on an unfolded Duo in portrait, the panel buttons stay in the status bar.
+
+The items of the navigation bar follow the theme of Zed. `App::set_window_appearance` sets the light or dark style of UIKit on each window, so the native controls of a dark theme are dark even when iOS is light.
 
 ### Touch
 
@@ -287,7 +291,7 @@ These iOS behaviors depend on GPUI, which Zed takes from `zed-industries/gpui`:
 - `prompt_for_paths` and `prompt_for_new_path` of `gpui_platform_ios` fail with "not yet implemented", so Zed uses its own path prompt.
 - `reveal_path` and `open_with_system` of `gpui_platform_ios` do nothing, so Zed leaves out the actions that depend on them, listed above.
 - `gpui_platform_ios` connects one window scene with one window.
-- UIKit does not repeat the presses of a held key, so a held arrow key or shortcut acts once.
-- `set_menus` of `gpui_platform_ios` shows the application menus only behind the "More" item of the navigation bar.
-- `App::set_window_appearance` does nothing on iOS, so the system interface of the window, such as the software keyboard, follows the system appearance and not the theme. Zed sets the status bar style through `gpui_platform_ios::ios::set_status_bar_style`, which `gpui_platform` does not re-export.
+- iOS does not give apps the Key Repeat settings of the user, so held keys that Zed handles repeat with their default delay and interval.
+- `set_menus` of `gpui_platform_ios` shows the application menus only in the overflow menu of the navigation bar.
+- Zed sets the status bar style through `gpui_platform_ios::ios::set_status_bar_style`, which `gpui_platform` does not re-export.
 - Text elements report their unwrapped width as their minimum content width, unlike CSS, where the minimum is the longest word. A flexible element with text therefore cannot become narrower than its longest line unless its minimum width is zero or it clips its overflow.

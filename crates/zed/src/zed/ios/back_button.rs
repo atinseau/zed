@@ -67,6 +67,7 @@ fn show_back_button(action: BackAction, window: &Window, cx: &mut App) {
             system_image: action.symbol_name().to_string(),
             title: action.title().to_string(),
             enabled: action.enabled(),
+            selected: false,
             on_press: Box::new(move || {
                 presses.unbounded_send(window_handle).ok();
             }),

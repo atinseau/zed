@@ -3277,6 +3277,21 @@ impl Workspace {
         .into_any_element()
     }
 
+    /// The buttons of the panels of the left, bottom and right docks, in the order in which
+    /// the rail shows them.
+    pub fn panel_buttons(&self, window: &Window, cx: &App) -> Vec<dock::PanelButton> {
+        let mut buttons = Vec::new();
+        for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
+            let dock = dock.read(cx);
+            let mut dock_buttons = dock.panel_buttons(window, cx);
+            if dock.position() == DockPosition::Right {
+                dock_buttons.reverse();
+            }
+            buttons.extend(dock_buttons);
+        }
+        buttons
+    }
+
     pub fn set_sidebar_focus_handle(&mut self, handle: Option<FocusHandle>) {
         self.sidebar_focus_handle = handle;
     }
@@ -13190,6 +13205,29 @@ impl BackNavigation {
     }
 }
 
+/// Shows the panel buttons of workspace windows with controls of the platform, such as the
+/// items of the vertical bar of an iPhone Duo, in place of those of the rail.
+#[derive(Clone)]
+pub struct PlatformPanelButtons {
+    show: Rc<dyn Fn(&[dock::PanelButton], Option<RailSide>, &mut Window, &mut App) -> bool>,
+}
+
+impl Global for PlatformPanelButtons {}
+
+impl PlatformPanelButtons {
+    /// `show` is called each time a workspace window renders, with the panel buttons of its
+    /// workspace and the side of its rail, if any. It returns whether the platform shows the
+    /// buttons, in which case the rail leaves them out.
+    pub fn set_global(
+        show: impl Fn(&[dock::PanelButton], Option<RailSide>, &mut Window, &mut App) -> bool + 'static,
+        cx: &mut App,
+    ) {
+        cx.set_global(Self {
+            show: Rc::new(show),
+        });
+    }
+}
+
 /// The edge of a window where the system reserves a strip wide enough for a column or a row
 /// of buttons, the rail. The workspace shows the panel buttons there instead of in the
 /// status bar.
@@ -13432,12 +13470,19 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let rail = rail_side(window)
-        .zip(content.workspace())
-        .map(|(side, workspace)| {
-            let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
-            render_rail(side, panel_buttons, window, cx)
-        });
+    let rail_side = rail_side(window);
+    let rail = content.workspace().and_then(|workspace| {
+        let platform_shows_panel_buttons = cx
+            .try_global::<PlatformPanelButtons>()
+            .cloned()
+            .is_some_and(|platform| {
+                let buttons = workspace.read(cx).panel_buttons(window, cx);
+                (platform.show)(&buttons, rail_side, window, cx)
+            });
+        let side = rail_side.filter(|_| !platform_shows_panel_buttons)?;
+        let panel_buttons = workspace.read(cx).rail_panel_buttons(side.axis());
+        Some(render_rail(side, panel_buttons, window, cx))
+    });
     let go_back = cx
         .try_global::<BackNavigation>()
         .cloned()
@@ -13980,7 +14025,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        dock::{PanelEvent, test::TestPanel},
+        dock::{
+            PanelEvent,
+            test::{TestPanel, ToggleTestPanel},
+        },
         invalid_item_view::InvalidItemView,
         item::{
             ItemBufferKind, ItemEvent,
@@ -15715,6 +15763,62 @@ mod tests {
             times_gone_back.get(),
             1,
             "a cancelled gesture does not go back"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_platform_shows_panel_buttons(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        // What the platform shows: the title of each button, whether its panel is open and
+        // what pressing it does.
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            PlatformPanelButtons::set_global(
+                {
+                    let shown = shown.clone();
+                    move |buttons: &[dock::PanelButton], _, _, _| {
+                        *shown.borrow_mut() = buttons
+                            .iter()
+                            .map(|button| (button.title, button.is_active, button.action.name()))
+                            .collect::<Vec<_>>();
+                        true
+                    }
+                },
+                cx,
+            )
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel {
+                icon: Some(IconName::FileTree),
+                ..TestPanel::new(DockPosition::Right, 100, cx)
+            });
+            workspace.add_panel(panel, window, cx);
+            // A panel without an icon has no button.
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            *shown.borrow(),
+            [("Test Panel", false, ToggleTestPanel.name())]
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            *shown.borrow(),
+            [("Test Panel", true, ToggleRightDock.name())],
+            "the button of the open panel closes its dock"
         );
     }
 

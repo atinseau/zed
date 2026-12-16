@@ -353,14 +353,9 @@ pub struct MultiWorkspace {
     active_workspace_id: Rc<Cell<EntityId>>,
     sidebar: Option<Box<dyn SidebarHandle>>,
     sidebar_open: bool,
-    /// Whether the open sidebar is hidden because the window leaves too little room beside it,
-    /// see [`Self::fit_sidebar`].
-    sidebar_closed_for_space: bool,
-    /// Whether the sidebar was opened explicitly since the window last got narrower. It then
-    /// shows even when it leaves too little room beside it.
-    sidebar_kept_open: bool,
-    /// The width of the workspace and the sidebar when the sidebar was last fitted.
-    sidebar_fitted_width: Option<Pixels>,
+    /// Whether the open sidebar shows over the workspace instead of beside it, see
+    /// [`Self::sidebar_floating`].
+    sidebar_floating: bool,
     sidebar_overlay: Option<AnyView>,
     pending_bindings_popup: Option<AnyView>,
     pending_removal_tasks: Vec<Task<()>>,
@@ -423,9 +418,7 @@ impl MultiWorkspace {
             active_workspace_id,
             sidebar: None,
             sidebar_open: false,
-            sidebar_closed_for_space: false,
-            sidebar_kept_open: false,
-            sidebar_fitted_width: None,
+            sidebar_floating: false,
             sidebar_overlay: None,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
@@ -474,10 +467,23 @@ impl MultiWorkspace {
         self.pending_bindings_popup.as_ref()
     }
 
-    /// Whether the sidebar shows. An open sidebar may hide while the window leaves too little room
-    /// beside it, see [`Self::fit_sidebar`], and the saved session keeps it open.
     pub fn sidebar_open(&self) -> bool {
-        self.sidebar_open && !self.sidebar_closed_for_space
+        self.sidebar_open
+    }
+
+    /// Whether the open sidebar shows over the workspace instead of beside it, because it would
+    /// leave the center of the active workspace smaller than [`Workspace::min_center_size`].
+    /// The workspace decides it as it places its docks, see [`Workspace::set_min_center_size`].
+    pub fn sidebar_floating(&self) -> bool {
+        self.sidebar_open && self.sidebar_floating
+    }
+
+    pub(crate) fn set_sidebar_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
+        let floating = floating && self.sidebar_open;
+        if self.sidebar_floating != floating {
+            self.sidebar_floating = floating;
+            cx.notify();
+        }
     }
 
     /// The state of the threads sidebar, if the window has one.
@@ -531,11 +537,20 @@ impl MultiWorkspace {
         } else {
             self.previous_focus_handle = window.focused(cx);
             self.open_sidebar(cx);
+            self.close_floating_docks(window, cx);
             if let Some(sidebar) = &self.sidebar {
                 sidebar.prepare_for_focus(window, cx);
                 sidebar.focus(window, cx);
             }
         }
+    }
+
+    /// Closes the docks of the active workspace that show over its center, as opening a dock
+    /// does, see [`Workspace::set_min_center_size`].
+    fn close_floating_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace().update(cx, |workspace, cx| {
+            workspace.close_floating_docks(None, window, cx);
+        });
     }
 
     pub fn close_sidebar_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -571,6 +586,7 @@ impl MultiWorkspace {
         } else {
             self.previous_focus_handle = window.focused(cx);
             self.open_sidebar(cx);
+            self.close_floating_docks(window, cx);
             if let Some(sidebar) = &self.sidebar {
                 sidebar.prepare_for_focus(window, cx);
                 sidebar.focus(window, cx);
@@ -584,7 +600,6 @@ impl MultiWorkspace {
             SidebarSide::Right => "right",
         };
         telemetry::event!("Sidebar Toggled", action = "open", side = side);
-        self.sidebar_kept_open = true;
         self.apply_open_sidebar(cx);
     }
 
@@ -596,7 +611,6 @@ impl MultiWorkspace {
 
     fn apply_open_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = true;
-        self.sidebar_closed_for_space = false;
         self.retain_active_workspace(cx);
         let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
@@ -616,8 +630,7 @@ impl MultiWorkspace {
         };
         telemetry::event!("Sidebar Toggled", action = "close", side = side);
         self.sidebar_open = false;
-        self.sidebar_closed_for_space = false;
-        self.sidebar_kept_open = false;
+        self.sidebar_floating = false;
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             workspace.update(cx, |workspace, _cx| {
                 workspace.set_sidebar_focus_handle(None);
@@ -635,45 +648,6 @@ impl MultiWorkspace {
         }
         self.serialize(cx);
         cx.notify();
-    }
-
-    /// Hides the open sidebar while it would leave the active workspace narrower than
-    /// `min_center_width`, and shows it again once it fits, as docks do for
-    /// [`Workspace::set_min_center_size`]. `workspace_width` is the width of the active
-    /// workspace as laid out. A sidebar opened explicitly shows until the window gets narrower.
-    /// The saved session keeps the sidebar open. Returns whether the sidebar showed or hid.
-    pub(crate) fn fit_sidebar(
-        &mut self,
-        workspace_width: Pixels,
-        min_center_width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(sidebar_width) = self.sidebar.as_ref().map(|sidebar| sidebar.width(cx)) else {
-            return false;
-        };
-        if !self.sidebar_open || !self.multi_workspace_enabled(cx) {
-            return false;
-        }
-        let shown_width = if self.sidebar_closed_for_space {
-            Pixels::ZERO
-        } else {
-            sidebar_width
-        };
-        let width = workspace_width + shown_width;
-        if self
-            .sidebar_fitted_width
-            .is_some_and(|fitted_width| width + px(0.5) < fitted_width)
-        {
-            self.sidebar_kept_open = false;
-        }
-        self.sidebar_fitted_width = Some(width);
-        let closed_for_space = !self.sidebar_kept_open && width - sidebar_width < min_center_width;
-        if closed_for_space == self.sidebar_closed_for_space {
-            return false;
-        }
-        self.sidebar_closed_for_space = closed_for_space;
-        cx.notify();
-        true
     }
 
     fn restore_previous_focus(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2276,6 +2250,7 @@ impl Render for MultiWorkspace {
         let multi_workspace_enabled = self.multi_workspace_enabled(cx);
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
+        let sidebar_floating = self.sidebar_floating();
 
         let sidebar: Option<AnyElement> = if multi_workspace_enabled && self.sidebar_open() {
             self.sidebar.as_ref().map(|sidebar_handle| {
@@ -2325,10 +2300,22 @@ impl Render for MultiWorkspace {
 
                 div()
                     .id("sidebar-container")
-                    .relative()
                     .h_full()
                     .w(sidebar_width)
                     .flex_shrink_0()
+                    .map(|this| {
+                        if sidebar_floating {
+                            // Over the workspace, at the edge of its side.
+                            this.absolute()
+                                .top_0()
+                                .when(sidebar_on_right, |this| this.right_0())
+                                .when(!sidebar_on_right, |this| this.left_0())
+                                .occlude()
+                                .shadow_lg()
+                        } else {
+                            this.relative()
+                        }
+                    })
                     .child(sidebar_handle.to_any())
                     .child(resize_handle)
                     .into_any_element()
@@ -2337,11 +2324,12 @@ impl Render for MultiWorkspace {
             None
         };
 
-        let (left_sidebar, right_sidebar) = if sidebar_on_right {
-            (None, sidebar)
-        } else {
-            (sidebar, None)
-        };
+        let (left_sidebar, right_sidebar, floating_sidebar) =
+            match (sidebar_floating, sidebar_on_right) {
+                (true, _) => (None, None, sidebar),
+                (false, true) => (None, sidebar, None),
+                (false, false) => (sidebar, None, None),
+            };
 
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let text_color = cx.theme().colors().text;
@@ -2477,6 +2465,7 @@ impl Render for MultiWorkspace {
                         .child(self.workspace().clone()),
                 )
                 .children(right_sidebar)
+                .children(floating_sidebar)
                 .child(self.workspace().read(cx).modal_layer.clone())
                 .children(self.sidebar_overlay.as_ref().map(|view| {
                     deferred(div().absolute().size_full().inset_0().occlude().child(

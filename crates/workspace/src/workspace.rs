@@ -1754,6 +1754,9 @@ pub struct Workspace {
     bounds: Bounds<Pixels>,
     min_center_size: Option<Size<Pixels>>,
     min_pane_size: Option<Size<Pixels>>,
+    /// Whether the threads sidebar of the window shows over this workspace, as this workspace
+    /// placed it, see [`Self::set_min_center_size`].
+    threads_sidebar_floating: bool,
     pub centered_layout: bool,
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
@@ -2302,6 +2305,7 @@ impl Workspace {
             bounds: Default::default(),
             min_center_size: None,
             min_pane_size: None,
+            threads_sidebar_floating: false,
             centered_layout: false,
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
@@ -2987,12 +2991,14 @@ impl Workspace {
     /// Sets the smallest size that open docks leave to the center, where the panes are.
     /// `None`, the default, lets docks take any size.
     ///
-    /// Along each axis, the open docks take their place beside the center in the order in which
-    /// they opened, as long as the center keeps this size. The others show over the center, at
-    /// their edge and with their size, see [`Dock::is_floating`], so opening a dock never moves
-    /// the docks already open, and every open dock shows. The docks take their places again when
-    /// the workspace changes size. A floating dock closes when the user presses the center, when
-    /// a pane of the center gets the focus, or when another dock opens, as a zoomed dock does.
+    /// Along each axis, the open docks, and the threads sidebar of the window along the
+    /// horizontal axis, take their place beside the center in the order in which they opened, as
+    /// long as the center keeps this size. The others show over the center, at their edge and with
+    /// their size, see [`Dock::is_floating`] and [`MultiWorkspace::sidebar_floating`], so opening
+    /// a panel never moves the panels already open, and every open panel shows. The panels take
+    /// their places again when the workspace changes size. A floating panel closes when the user
+    /// presses the center, when a pane of the center gets the focus, or when another dock opens,
+    /// as a zoomed dock does.
     pub fn set_min_center_size(&mut self, size: Option<Size<Pixels>>, cx: &mut Context<Self>) {
         if self.min_center_size == size {
             return;
@@ -3001,6 +3007,17 @@ impl Workspace {
         if size.is_none() {
             for dock in self.all_docks() {
                 dock.update(cx, |dock, cx| dock.set_floating(false, cx));
+            }
+            if std::mem::take(&mut self.threads_sidebar_floating)
+                && let Some(multi_workspace) = self.multi_workspace.clone()
+            {
+                cx.defer(move |cx| {
+                    multi_workspace
+                        .update(cx, |multi_workspace, cx| {
+                            multi_workspace.set_sidebar_floating(false, cx)
+                        })
+                        .ok();
+                });
             }
         }
         cx.notify();
@@ -3038,6 +3055,18 @@ impl Workspace {
 
     /// The open docks along `axis`, except a zoomed one, in the order in which they opened.
     fn open_docks_along(&self, axis: Axis, cx: &App) -> Vec<DockPosition> {
+        self.open_panels_along(axis, false, cx)
+            .into_iter()
+            .filter_map(|panel| match panel {
+                OpenedPanel::Dock(position) => Some(position),
+                OpenedPanel::ThreadsSidebar => None,
+            })
+            .collect()
+    }
+
+    /// The open docks along `axis`, except a zoomed one, and the threads sidebar of the window
+    /// when `sidebar_open` and `axis` is horizontal, in the order in which they opened.
+    fn open_panels_along(&self, axis: Axis, sidebar_open: bool, cx: &App) -> Vec<OpenedPanel> {
         let positions: &[DockPosition] = match axis {
             Axis::Horizontal => &[DockPosition::Left, DockPosition::Right],
             Axis::Vertical => &[DockPosition::Bottom],
@@ -3049,12 +3078,12 @@ impl Workspace {
                 self.zoomed_position != Some(*position)
                     && self.dock_at_position(*position).read(cx).is_open()
             })
+            .map(OpenedPanel::Dock)
             .collect::<Vec<_>>();
-        open.sort_by_key(|position| {
-            self.opened_panels
-                .iter()
-                .position(|panel| *panel == OpenedPanel::Dock(*position))
-        });
+        if sidebar_open && axis == Axis::Horizontal {
+            open.push(OpenedPanel::ThreadsSidebar);
+        }
+        open.sort_by_key(|panel| self.opened_panels.iter().position(|opened| opened == panel));
         open
     }
 
@@ -3062,6 +3091,18 @@ impl Workspace {
     fn center_size_beside_docks(
         &self,
         axis: Axis,
+        positions: &[DockPosition],
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
+        self.center_size_within(self.bounds.size.along(axis), positions, window, cx)
+    }
+
+    /// The size left to the center along the axis of the docks at `positions` when they are open
+    /// beside it and the workspace is `size` long along that axis.
+    fn center_size_within(
+        &self,
+        size: Pixels,
         positions: &[DockPosition],
         window: &Window,
         cx: &App,
@@ -3088,37 +3129,105 @@ impl Workspace {
                     .unwrap_or_else(|| panel.default_size(window, cx));
             }
         }
-        let available = (self.bounds.size.along(axis) - fixed).max(Pixels::ZERO);
+        let available = (size - fixed).max(Pixels::ZERO);
         let center_column_count = self.center_full_height_column_count();
         available * (center_column_count / (center_column_count + flex))
     }
 
-    /// Places the open docks beside the center or over it, so that the center keeps
-    /// [`Self::min_center_size`], see [`Self::set_min_center_size`].
+    /// Places the open docks and the threads sidebar of the window beside the center or over it,
+    /// so that the center keeps [`Self::min_center_size`], see [`Self::set_min_center_size`].
     fn fit_docks_to_min_center_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(min_size) = self.min_center_size else {
             return;
         };
-        if self.fit_sidebar_to_min_center_width(min_size.width, cx) {
-            // The workspace changes size once the sidebar shows or hides, which fits the docks.
-            cx.notify();
-            return;
-        }
-
+        let sidebar = self.open_threads_sidebar(cx);
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let min_size = min_size.along(axis);
+            // A sidebar beside the workspace narrows it, so the room to share is the width of
+            // both.
+            let mut available = self.bounds.size.along(axis);
+            if axis == Axis::Horizontal
+                && let Some((_, width)) = &sidebar
+                && !self.threads_sidebar_floating
+            {
+                available += *width;
+            }
             let mut beside_center = Vec::new();
-            for position in self.open_docks_along(axis, cx) {
-                beside_center.push(position);
-                let floating =
-                    self.center_size_beside_docks(axis, &beside_center, window, cx) < min_size;
-                if floating {
-                    beside_center.pop();
+            for panel in self.open_panels_along(axis, sidebar.is_some(), cx) {
+                match panel {
+                    OpenedPanel::Dock(position) => {
+                        beside_center.push(position);
+                        let floating =
+                            self.center_size_within(available, &beside_center, window, cx)
+                                < min_size;
+                        if floating {
+                            beside_center.pop();
+                        }
+                        self.dock_at_position(position)
+                            .update(cx, |dock, cx| dock.set_floating(floating, cx));
+                    }
+                    OpenedPanel::ThreadsSidebar => {
+                        let Some((multi_workspace, width)) = &sidebar else {
+                            continue;
+                        };
+                        let floating =
+                            self.center_size_within(available - *width, &beside_center, window, cx)
+                                < min_size;
+                        if !floating {
+                            available -= *width;
+                        }
+                        if self.threads_sidebar_floating != floating {
+                            self.threads_sidebar_floating = floating;
+                            // The center closes the floating sidebar when pressed.
+                            cx.notify();
+                        }
+                        multi_workspace.update(cx, |multi_workspace, cx| {
+                            multi_workspace.set_sidebar_floating(floating, cx)
+                        });
+                    }
                 }
-                self.dock_at_position(position)
-                    .update(cx, |dock, cx| dock.set_floating(floating, cx));
             }
         }
+    }
+
+    /// The multi-workspace of the window and the width of its threads sidebar, when this
+    /// workspace shows in the window and the sidebar is open.
+    fn open_threads_sidebar(&self, cx: &App) -> Option<(Entity<MultiWorkspace>, Pixels)> {
+        if !self.owns_window_chrome() {
+            return None;
+        }
+        let multi_workspace = self.multi_workspace.as_ref()?.upgrade()?;
+        let width = {
+            let multi_workspace = multi_workspace.read(cx);
+            if !multi_workspace
+                .threads_sidebar(cx)
+                .is_some_and(|sidebar| sidebar.open)
+            {
+                return None;
+            }
+            multi_workspace.sidebar()?.width(cx)
+        };
+        Some((multi_workspace, width))
+    }
+
+    /// Closes the threads sidebar of the window when it shows over this workspace.
+    fn close_floating_threads_sidebar(&self, window: &mut Window, cx: &mut App) {
+        if !self.threads_sidebar_floating {
+            return;
+        }
+        let Some(multi_workspace) = self.multi_workspace.clone() else {
+            return;
+        };
+        // Closing the sidebar updates every workspace of the window, this one included.
+        window.defer(cx, move |window, cx| {
+            multi_workspace
+                .update(cx, |multi_workspace, cx| {
+                    if multi_workspace.sidebar_floating() {
+                        multi_workspace.close_sidebar(window, cx);
+                    }
+                })
+                .ok();
+        });
     }
 
     /// Closes the floating docks, except the one at `except`, see [`Dock::is_floating`].
@@ -3143,23 +3252,6 @@ impl Workspace {
 
     pub fn is_edited(&self) -> bool {
         self.window_edited
-    }
-
-    /// Lets the sidebar of the multi-workspace hide while it leaves this workspace, when active,
-    /// narrower than `min_width` with its docks closed. The sidebar comes before the docks, which
-    /// then fit beside it. Returns whether the sidebar showed or hid.
-    fn fit_sidebar_to_min_center_width(&self, min_width: Pixels, cx: &mut Context<Self>) -> bool {
-        if !self.owns_window_chrome() {
-            return false;
-        }
-        let Some(multi_workspace) = self.multi_workspace.as_ref().and_then(|mw| mw.upgrade())
-        else {
-            return false;
-        };
-        let width = self.bounds.size.width;
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.fit_sidebar(width, min_width, cx)
-        })
     }
 
     pub fn add_panel<T: Panel>(
@@ -3246,10 +3338,14 @@ impl Workspace {
     }
 
     /// Tells whether the threads sidebar of the multi-workspace is open, so that going back
-    /// closes it in the order in which it opened among the docks. A sidebar hidden for lack of
-    /// space stays open and keeps its place in that order, see [`Self::last_opened_panel`].
+    /// closes it in the order in which it opened among the docks, see
+    /// [`Self::last_opened_panel`], and so that it takes its place beside the center in that
+    /// order, see [`Self::set_min_center_size`].
     pub fn set_threads_sidebar_open(&mut self, open: bool) {
         self.track_opened_panel(OpenedPanel::ThreadsSidebar, open);
+        if !open {
+            self.threads_sidebar_floating = false;
+        }
     }
 
     /// Whether the platform shows the panel buttons with its own controls, see
@@ -5469,8 +5565,9 @@ impl Workspace {
             });
         }
 
-        // A floating dock shows over the center, so it closes too.
+        // A floating dock or sidebar shows over the center, so it closes too.
         focus_center |= self.close_floating_docks(dock_to_reveal, window, cx);
+        self.close_floating_threads_sidebar(window, cx);
 
         if focus_center {
             self.active_pane
@@ -9714,10 +9811,11 @@ impl Workspace {
             .maximized_pane
             .clone()
             .or_else(|| self.pane_shown_alone_for_space(window, cx));
-        let has_floating_docks = self
-            .all_docks()
-            .iter()
-            .any(|dock| dock.read(cx).is_floating());
+        let has_floating_panels = self.threads_sidebar_floating
+            || self
+                .all_docks()
+                .iter()
+                .any(|dock| dock.read(cx).is_floating());
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
@@ -9725,14 +9823,15 @@ impl Workspace {
             .when(window.is_a11y_active(), |this| {
                 this.track_focus(&self.region_focus_handles.editor)
             })
-            // A floating dock covers the center, so pressing the center closes it, even when the
-            // center already has the focus. The press still reaches the center.
-            .when(has_floating_docks, |this| {
+            // A floating dock or sidebar covers the center, so pressing the center closes it,
+            // even when the center already has the focus. The press still reaches the center.
+            .when(has_floating_panels, |this| {
                 let workspace = self.weak_self.clone();
                 this.capture_any_mouse_down(move |_, window, cx| {
                     workspace
                         .update(cx, |workspace, cx| {
                             workspace.close_floating_docks(None, window, cx);
+                            workspace.close_floating_threads_sidebar(window, cx);
                         })
                         .ok();
                 })

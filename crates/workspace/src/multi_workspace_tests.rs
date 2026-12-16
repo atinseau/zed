@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::dock::test::TestPanel;
 use crate::item::test::TestItem;
 use agent_settings::AgentSettings;
 use client::proto;
 use fs::{FakeFs, Fs};
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use project::DisableAiSettings;
 use serde_json::json;
 use settings::{Settings, SettingsStore};
@@ -1901,7 +1902,7 @@ impl Focusable for FixedWidthSidebar {
 
 impl Render for FixedWidthSidebar {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full()
+        div().track_focus(&self.focus_handle).size_full()
     }
 }
 
@@ -1927,7 +1928,7 @@ impl Sidebar for FixedWidthSidebar {
 }
 
 #[gpui::test]
-async fn test_sidebar_hides_while_it_leaves_too_little_room(cx: &mut TestAppContext) {
+async fn test_sidebar_floats_while_it_leaves_too_little_room(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     let project = Project::test(fs, [], cx).await;
@@ -1943,40 +1944,113 @@ async fn test_sidebar_hides_while_it_leaves_too_little_room(cx: &mut TestAppCont
             workspace.set_min_center_size(Some(gpui::size(px(400.), px(100.))), cx);
         });
     });
-    let sidebar_open = |cx: &mut VisualTestContext| {
-        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+    let sidebar_state = |cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            (
+                multi_workspace.sidebar_open(),
+                multi_workspace.sidebar_floating(),
+            )
+        })
     };
 
     // An unfolded iPhone Duo leaves room beside the sidebar.
     cx.simulate_resize(gpui::size(px(951.), px(669.)));
     multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
     cx.run_until_parked();
-    assert!(sidebar_open(cx));
+    assert_eq!(sidebar_state(cx), (true, false));
 
-    // Folded, the sidebar would leave 166 points to the workspace, so it hides.
+    // Folded, the sidebar would leave 166 points to the workspace, so it shows over it, open.
     cx.simulate_resize(gpui::size(px(466.), px(678.)));
     cx.run_until_parked();
-    assert!(!sidebar_open(cx));
+    assert_eq!(sidebar_state(cx), (true, true));
 
-    // It shows again once the window unfolds.
+    // It takes its place beside the workspace again once the window unfolds.
     cx.simulate_resize(gpui::size(px(951.), px(669.)));
     cx.run_until_parked();
-    assert!(sidebar_open(cx));
+    assert_eq!(sidebar_state(cx), (true, false));
 
-    // Toggling the hidden sidebar shows it, even though it leaves too little room, until the
-    // window gets narrower.
+    // Pressing the workspace beside the floating sidebar closes it.
     cx.simulate_resize(gpui::size(px(466.), px(678.)));
     cx.run_until_parked();
-    assert!(!sidebar_open(cx));
+    assert_eq!(sidebar_state(cx), (true, true));
+    cx.simulate_click(gpui::point(px(400.), px(300.)), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(sidebar_state(cx), (false, false));
+}
+
+#[gpui::test]
+async fn test_opening_the_sidebar_leaves_the_open_docks_in_place(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let sidebar = cx.new(|cx| FixedWidthSidebar {
+            width: px(300.),
+            focus_handle: cx.focus_handle(),
+        });
+        multi_workspace.register_sidebar(sidebar, cx);
+        multi_workspace.workspace().update(cx, |workspace, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.set_min_center_size(Some(gpui::size(px(540.), px(100.))), cx);
+        });
+    });
+    let state = |cx: &mut VisualTestContext| {
+        let (sidebar_open, sidebar_floating) =
+            multi_workspace.read_with(cx, |multi_workspace, _| {
+                (
+                    multi_workspace.sidebar_open(),
+                    multi_workspace.sidebar_floating(),
+                )
+            });
+        let (dock_open, dock_floating) = workspace.read_with(cx, |workspace, cx| {
+            let dock = workspace.right_dock().read(cx);
+            (dock.is_open(), dock.is_floating())
+        });
+        (sidebar_open, sidebar_floating, dock_open, dock_floating)
+    };
+
+    // Unfolded in landscape, the project panel fits beside the editor.
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.toggle_dock(DockPosition::Right, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(state(cx), (false, false, true, false));
+
+    // The sidebar, opened next, does not fit beside both, so it shows over the workspace and
+    // the panel stays in place.
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.toggle_sidebar(window, cx);
     });
     cx.run_until_parked();
-    assert!(sidebar_open(cx));
-    cx.simulate_resize(gpui::size(px(466.), px(600.)));
+    assert_eq!(state(cx), (true, true, true, false));
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            multi_workspace.last_opened_panel(cx),
+            Some(OpenedPanel::ThreadsSidebar),
+            "going back closes the floating sidebar first"
+        );
+    });
+
+    // Closing the sidebar leaves the panel open.
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.toggle_sidebar(window, cx);
+    });
     cx.run_until_parked();
-    assert!(sidebar_open(cx));
-    cx.simulate_resize(gpui::size(px(400.), px(600.)));
+    assert_eq!(state(cx), (false, false, true, false));
+
+    // Folded, the panel floats, and opening the sidebar closes it, as opening a dock would.
+    cx.simulate_resize(gpui::size(px(466.), px(678.)));
     cx.run_until_parked();
-    assert!(!sidebar_open(cx));
+    assert_eq!(state(cx), (false, false, true, true));
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.toggle_sidebar(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, true, false, false));
 }

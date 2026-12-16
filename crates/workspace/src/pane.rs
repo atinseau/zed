@@ -2937,7 +2937,7 @@ impl Pane {
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
-                .aria_label(item.tab_content_text(detail, cx))
+            .aria_label(item.tab_content_text(detail, cx))
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
@@ -3028,7 +3028,7 @@ impl Pane {
                         .icon_color(Color::Muted)
                         .size(ButtonSize::None)
                         .icon_size(IconSize::Small)
-                .aria_label(end_slot_tooltip_text)
+                        .aria_label(end_slot_tooltip_text)
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             pane.unpin_tab_at(ix, window, cx);
                         }))
@@ -5489,7 +5489,14 @@ mod tests {
         assert_eq!(find("Tab", "A")["selected"], false);
         assert_eq!(find("Tab", "B")["selected"], true);
         // Icon buttons read what their tooltip says.
-        for label in ["Close Tab", "Go Back", "Go Forward", "New…", "Split Pane", "Zoom In"] {
+        for label in [
+            "Close Tab",
+            "Go Back",
+            "Go Forward",
+            "New…",
+            "Split Pane",
+            "Zoom In",
+        ] {
             find("Button", label);
         }
         // Without history, the navigation buttons read as disabled.

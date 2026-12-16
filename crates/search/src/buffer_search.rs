@@ -947,6 +947,8 @@ impl BufferSearchBar {
                 }
 
                 window.focus(&handle, cx);
+                // The user opens the search bar to type what to find.
+                window.request_virtual_keyboard();
             }
             return true;
         }
@@ -3453,6 +3455,28 @@ mod tests {
                 "search editor should not be focused when replacement editor is focused",
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_deploy_with_focus_requests_the_software_keyboard(cx: &mut TestAppContext) {
+        let (_editor, search_bar, cx) = init_test(cx);
+        assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+        // Searching for the selection leaves the focus in the editor.
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.use_selection_for_find(&UseSelectionForFind, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.deploy(&Deploy::find(), None, window, cx);
+        });
+        cx.run_until_parked();
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            assert!(search_bar.query_editor.focus_handle(cx).is_focused(window));
+        });
+        assert_eq!(cx.virtual_keyboard_requests(), 1);
     }
 
     #[gpui::test]

@@ -45399,6 +45399,37 @@ async fn test_click_in_text_requests_the_software_keyboard(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_new_file_requests_the_software_keyboard(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.active_pane().focus_handle(cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+    cx.dispatch_action(workspace::NewFile);
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), 1);
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("the new file opens in an editor")
+    });
+    cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+
+    cx.dispatch_action(workspace::NewFileSplitVertical);
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), 2);
+}
+
+#[gpui::test]
 async fn test_newline_replacement_in_single_line(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let (editor, cx) = cx.add_window_view(Editor::single_line);

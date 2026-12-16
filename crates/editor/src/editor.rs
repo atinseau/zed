@@ -367,7 +367,12 @@ pub fn init(cx: &mut App) {
 
     cx.observe_new(
         |workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Context<Workspace>| {
-            workspace.register_action(Editor::new_file);
+            workspace.register_action(|workspace, action: &workspace::NewFile, window, cx| {
+                // The user creates a file to type in it. The keyboard is requested from the
+                // action, before the editor exists, since some platforms require a gesture.
+                window.request_virtual_keyboard();
+                Editor::new_file(workspace, action, window, cx)
+            });
             workspace.register_action(Editor::new_file_split);
             workspace.register_action(Editor::new_file_vertical);
             workspace.register_action(Editor::new_file_horizontal);
@@ -397,7 +402,10 @@ pub fn init(cx: &mut App) {
             Default::default(),
             app_state,
             cx,
-            |workspace, window, cx| Editor::new_file(workspace, &Default::default(), window, cx),
+            |workspace, window, cx| {
+                window.request_virtual_keyboard();
+                Editor::new_file(workspace, &Default::default(), window, cx)
+            },
         )
         .detach_and_log_err(cx);
     })
@@ -3049,6 +3057,8 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        // As for `NewFile`, the user creates a file to type in it.
+        window.request_virtual_keyboard();
         let project = workspace.project().clone();
         let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
 

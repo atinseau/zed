@@ -180,6 +180,19 @@ fn test_custom_project_search_ordering_in_file_finder() {
 }
 
 #[gpui::test]
+async fn test_opening_the_finder_requests_the_software_keyboard(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    let project = Project::test(app_state.fs.clone(), [], cx).await;
+    let (_picker, _workspace, cx) = build_find_picker(project, cx);
+    assert_eq!(cx.virtual_keyboard_requests(), 1);
+
+    // The same action while the finder is open moves the selection, and does not request it.
+    cx.dispatch_action(ToggleFileFinder::default());
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), 1);
+}
+
+#[gpui::test]
 async fn test_matching_paths(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     app_state

@@ -218,6 +218,35 @@ async fn test_open_with_single_item(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_only_the_switcher_with_a_query_requests_the_software_keyboard(
+    cx: &mut gpui::TestAppContext,
+) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({"1.txt": "Single file"}))
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    open_buffer("1.txt", &workspace, cx).await;
+    assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+    // The switcher of the current pane has no query to type.
+    open_tab_switcher(false, &workspace, cx);
+    assert_eq!(cx.virtual_keyboard_requests(), 0);
+    cx.dispatch_action(menu::Cancel);
+    assert_tab_switcher_is_closed(workspace.clone(), cx);
+
+    cx.dispatch_action(ToggleAll);
+    get_active_tab_switcher(&workspace, cx);
+    assert_eq!(cx.virtual_keyboard_requests(), 1);
+}
+
+#[gpui::test]
 async fn test_close_selected_item(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
     app_state

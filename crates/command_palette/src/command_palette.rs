@@ -108,6 +108,8 @@ impl CommandPalette {
         workspace.toggle_modal(window, cx, move |window, cx| {
             CommandPalette::new(previous_focus_handle, query, entity, window, cx)
         });
+        // The user opens the palette to type the name of a command.
+        window.request_virtual_keyboard();
     }
 
     fn new(
@@ -1547,6 +1549,34 @@ mod tests {
                 assert!(workspace.active_modal::<GoToLine>(cx).is_some());
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_opening_the_palette_requests_the_software_keyboard(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+        cx.dispatch_action(Toggle);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<CommandPalette>(cx).is_some());
+        });
+        assert_eq!(cx.virtual_keyboard_requests(), 1);
+
+        // Closing the palette with the same action does not request it.
+        cx.dispatch_action(Toggle);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<CommandPalette>(cx).is_none());
+        });
+        assert_eq!(cx.virtual_keyboard_requests(), 1);
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {

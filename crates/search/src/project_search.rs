@@ -1743,6 +1743,8 @@ impl ProjectSearchView {
             search.filters_enabled = true;
             search.focus_query_editor(window, cx)
         });
+        // The user opens the search to type what to find.
+        window.request_virtual_keyboard();
     }
 
     /// Re-activate the most recently activated search in this pane or the most recent if it has been closed.
@@ -1914,6 +1916,8 @@ impl ProjectSearchView {
             }
             search.focus_query_editor(window, cx)
         });
+        // The user opens the search to type what to find.
+        window.request_virtual_keyboard();
     }
 
     fn prompt_to_save_if_dirty_then_search(
@@ -6892,6 +6896,48 @@ pub mod tests {
             let query_text = search_view.query_editor.read(cx).text(cx);
             assert_eq!(query_text, "Uppercase_Query");
         });
+    }
+
+    #[gpui::test]
+    async fn test_opening_the_search_requests_the_software_keyboard(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/dir"), json!({"one.rs": "const ONE: usize = 1;"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 0);
+
+        cx.dispatch_action(DeploySearch::default());
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 1);
+        let search_view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectSearchView>(cx)
+                .expect("the search opens in the active pane")
+        });
+        // The view gives the focus to its query on the next frame.
+        cx.update(|window, cx| {
+            assert!(search_view.focus_handle(cx).contains_focused(window, cx));
+        });
+
+        cx.dispatch_action(NewSearch);
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 2);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectSearchView::new_search_with_filter(workspace, "*.rs".to_string(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.virtual_keyboard_requests(), 3);
     }
 
     fn init_test(cx: &mut TestAppContext) {

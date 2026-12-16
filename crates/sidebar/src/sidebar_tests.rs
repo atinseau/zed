@@ -2788,6 +2788,31 @@ async fn test_refocus_sidebar_with_no_selection_focuses_search(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn test_focusing_the_sidebar_search_does_not_request_the_software_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
+        multi_workspace.workspace().clone()
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_handle(cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    // The search field takes the focus with the list, and only a tap in it asks for the
+    // keyboard, so that the list can be browsed with the keyboard closed.
+    focus_sidebar(&sidebar, cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.read(cx).is_focused(window));
+    });
+    assert_eq!(cx.virtual_keyboard_requests(), 0);
+}
+
+#[gpui::test]
 async fn test_refocus_sidebar_with_selection_preserves_it(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     let (multi_workspace, cx) =

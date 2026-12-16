@@ -183,6 +183,8 @@ impl TabSwitcher {
             .iter()
             .map(|p| (p.clone(), p.read(cx).active_item_index()))
             .collect();
+        // Only the switchers that span all panes have a query to type.
+        let has_query = mode.spans_all_panes();
         workspace.toggle_modal(window, cx, |window, cx| {
             let delegate = TabSwitcherDelegate::new(
                 project,
@@ -196,6 +198,9 @@ impl TabSwitcher {
             );
             TabSwitcher::new(delegate, window, cx)
         });
+        if has_query {
+            window.request_virtual_keyboard();
+        }
     }
 
     fn new(delegate: TabSwitcherDelegate, window: &mut Window, cx: &mut Context<Self>) -> Self {

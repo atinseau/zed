@@ -159,6 +159,8 @@ impl FileFinder {
 
                         FileFinder::new(delegate, seed_query, window, cx)
                     });
+                    // The user opens the finder to type the name of a file.
+                    window.request_virtual_keyboard();
                 })
                 .ok();
         })

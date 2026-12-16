@@ -229,6 +229,7 @@ GPUI reports whether the primary pointer of a window is coarse, like the CSS med
 
 - Buttons take touches up to 44 × 44 points around them without growing, through `InteractiveElement::min_touch_target`. A touch only reaches that area when it lands on no other element that has one, so neighbors keep their own touches.
 - List items show what they reveal on hover, such as the close button of every row of the tab switcher.
+- Buttons that a hover would reveal stay visible, such as the buttons of the project headers of the thread sidebar.
 - Panes keep their new, split and zoom buttons when they lose the focus, and the tab bar and the rail show a scrollbar when their contents overflow.
 - A long press that no element claims clicks the secondary button where it started, as on iPadOS, so every context menu that opens with a right click opens with a long press, such as those of tabs and of the project, Git, outline and terminal panels. A tooltip shows on a long press only when no listener stops the propagation of that click, which context menus do.
 - A long press on a tab opens its menu. Moving the finger then closes the menu and drags the tab, which lifting the finger drops, as for any element with `on_drag`.

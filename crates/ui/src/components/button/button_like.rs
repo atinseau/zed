@@ -516,6 +516,8 @@ pub struct ButtonLike {
     )>,
     children: SmallVec<[AnyElement; 2]>,
     focus_handle: Option<FocusHandle>,
+    /// The group whose hover reveals the button, see [`VisibleOnHover`].
+    visible_on_hover: Option<SharedString>,
 }
 
 impl ButtonLike {
@@ -551,6 +553,7 @@ impl ButtonLike {
             layer: None,
             tab_index: None,
             focus_handle: None,
+            visible_on_hover: None,
         }
     }
 
@@ -747,7 +750,7 @@ impl ButtonCommon for ButtonLike {
 
 impl VisibleOnHover for ButtonLike {
     fn visible_on_hover(mut self, group_name: impl Into<SharedString>) -> Self {
-        self.base = self.base.visible_on_hover(group_name);
+        self.visible_on_hover = Some(group_name.into());
         self
     }
 }
@@ -775,15 +778,21 @@ impl RenderOnce for ButtonLike {
             .active_background
             .unwrap_or_else(|| style.active(cx).background);
 
+        let coarse_pointer = window.primary_pointer_is_coarse();
         self.base
             .h_flex()
             .id(self.id.clone())
             // A finger needs a larger target than a mouse pointer. Buttons take touches around
             // them up to the size that Apple's Human Interface Guidelines recommend, without
             // growing, and their neighbors keep the touches that land on them.
-            .when(window.primary_pointer_is_coarse(), |this| {
+            .when(coarse_pointer, |this| {
                 this.min_touch_target(size(MIN_TOUCH_TARGET, MIN_TOUCH_TARGET))
             })
+            // A finger cannot hover, so a button that a hover would reveal stays visible.
+            .when_some(
+                self.visible_on_hover.filter(|_| !coarse_pointer),
+                |this, group_name| this.visible_on_hover(group_name),
+            )
             .role(self.aria_role.unwrap_or(Role::Button))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             // A disabled button takes no clicks, so assistive technology reads it as dimmed.
@@ -1063,5 +1072,62 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.simulate_click(beside, Modifiers::none());
         assert_eq!(clicks.get(), 1, "a finger hits the larger target");
+    }
+
+    /// A 40 point button at (100, 100) that the hover of a row at the top left reveals, and
+    /// that counts its clicks.
+    struct RevealedButtonView(Rc<Cell<usize>>);
+
+    impl Render for RevealedButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.0.clone();
+            div()
+                .size_full()
+                .relative()
+                .child(div().group("row").size(px(50.)))
+                .child(
+                    div().absolute().top(px(100.)).left(px(100.)).child(
+                        ButtonLike::new("button")
+                            .size(ButtonSize::None)
+                            .child(div().size(px(40.)))
+                            .visible_on_hover("row")
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_coarse_pointers_see_buttons_revealed_on_hover(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(400.), px(400.)), {
+            let clicks = clicks.clone();
+            |_, _| RevealedButtonView(clicks)
+        });
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let button = point(px(120.), px(120.));
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(
+            clicks.get(),
+            0,
+            "the button hides while the row is not hovered"
+        );
+
+        cx.simulate_primary_pointer_change(true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(
+            clicks.get(),
+            1,
+            "a finger cannot hover, so the button shows"
+        );
     }
 }

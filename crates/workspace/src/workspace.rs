@@ -16329,6 +16329,85 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_pane_divider_drags_keep_the_min_pane_size(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (window_width, min_width) in [
+            (800., 300.),
+            (867., 360.),
+            (867., 361.2),
+            (951., 361.2),
+            (733., 271.7),
+            (951., 360.),
+            (733., 300.),
+        ] {
+            assert_pane_divider_drag_keeps_min_pane_size(window_width, min_width, cx).await;
+        }
+    }
+
+    async fn assert_pane_divider_drag_keeps_min_pane_size(
+        window_width: f32,
+        min_width: f32,
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(window_width), px(600.)));
+        let (left, right) = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_min_pane_size(Some(gpui::size(px(min_width), px(100.))), cx);
+            let left = workspace.active_pane().clone();
+            let right = workspace.split_pane(left.clone(), SplitDirection::Right, window, cx);
+            (left, right)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Dragging the divider far to either side stops where the pane on that side keeps its
+        // minimum width, so that both panes stay shown, however many moves go past it.
+        for (direction, pane) in [(1., &right), (-1., &left)] {
+            let divider_x = workspace.read_with(cx, |workspace, _| {
+                workspace.bounding_box_for_pane(&right).unwrap().left()
+            });
+            cx.simulate_mouse_down(
+                gpui::point(divider_x, px(300.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            let mut x = divider_x;
+            for _ in 0..100 {
+                x += px(direction * 5.3);
+                cx.simulate_mouse_move(
+                    gpui::point(x, px(300.)),
+                    MouseButton::Left,
+                    Modifiers::none(),
+                );
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            cx.simulate_mouse_up(
+                gpui::point(x, px(300.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(
+                    workspace.pane_shown_alone_for_space(window, cx).is_none(),
+                    "a pane shows alone in a window {window_width} wide with panes of \
+                     {min_width}, after a drag in the direction {direction}"
+                );
+                let width = workspace.bounding_box_for_pane(pane).unwrap().size.width;
+                assert!(
+                    width >= px(min_width - 1.) && width < px(window_width / 2.),
+                    "a pane is {width:?} wide in a window {window_width} wide"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_finger_drags_dock_resize_handles(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

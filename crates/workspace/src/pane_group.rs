@@ -594,7 +594,10 @@ impl Member {
                         .zip(flexes.iter())
                         .all(|(member, flex)| {
                             let mut member_size = size;
-                            let length = size.along(axis.axis) * (flex / total_flex);
+                            // Measured as the layout of the axis sizes its members, rounded to
+                            // whole pixels, so that a pane that a divider drag left at its
+                            // minimum still fits despite the error of the flex arithmetic.
+                            let length = (size.along(axis.axis) * (flex / total_flex)).round();
                             match axis.axis {
                                 Axis::Horizontal => member_size.width = length,
                                 Axis::Vertical => member_size.height = length,
@@ -1196,10 +1199,19 @@ mod element {
             window: &mut Window,
             cx: &mut App,
         ) {
+            // The workspace may give panes a larger minimum, below which the center shows the
+            // active pane alone, see `Workspace::set_min_pane_size`. A drag stops there, so that
+            // the panes on both sides of the divider stay shown. The layout gives panes whole
+            // pixels, so the drag stops at the first whole size that reaches the minimum.
+            let min_pane_size = workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).min_pane_size)
+                .map_or(Pixels::ZERO, |size| size.along(axis).ceil());
             let min_size = match axis {
                 Axis::Horizontal => px(HORIZONTAL_MIN_SIZE),
                 Axis::Vertical => px(VERTICAL_MIN_SIZE),
-            };
+            }
+            .max(min_pane_size);
             let mut flexes = flexes.lock();
             debug_assert!(flex_values_in_bounds(flexes.as_slice()));
 

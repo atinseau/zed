@@ -7195,6 +7195,15 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    // The segments are styled text, which has no accessible node, so the button that shows
+    // them announces their text as its label.
+    let aria_label: SharedString = segments
+        .iter()
+        .map(|segment| segment.text.replace('\n', " "))
+        .collect::<Vec<_>>()
+        .join(" › ")
+        .into();
+
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
         let mut text_style = window.text_style();
         if let Some(font) = &breadcrumb_font {
@@ -7249,6 +7258,7 @@ pub fn render_breadcrumb_text(
             .when(!multibuffer_header, |this| this.overflow_x_scroll())
             .child(
                 ButtonLike::new("toggle outline view")
+                    .aria_label(aria_label)
                     .child(breadcrumbs)
                     .when(multibuffer_header, |this| {
                         this.style(ButtonStyle::Transparent)

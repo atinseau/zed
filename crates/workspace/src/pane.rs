@@ -2896,6 +2896,11 @@ impl Pane {
                 .icon_color(Color::Muted)
                 .icon_size(IconSize::Small)
                 .disabled(!toggleable)
+                .aria_label(if toggleable {
+                    "Unlock Tab"
+                } else {
+                    "Locked Tab"
+                })
                 .tooltip(move |_, cx| {
                     if toggleable {
                         Tooltip::with_meta(
@@ -2932,6 +2937,7 @@ impl Pane {
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
+                .aria_label(item.tab_content_text(detail, cx))
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
@@ -3022,6 +3028,7 @@ impl Pane {
                         .icon_color(Color::Muted)
                         .size(ButtonSize::None)
                         .icon_size(IconSize::Small)
+                .aria_label(end_slot_tooltip_text)
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             pane.unpin_tab_at(ix, window, cx);
                         }))
@@ -3042,6 +3049,7 @@ impl Pane {
                     .icon_color(Color::Muted)
                     .size(ButtonSize::None)
                     .icon_size(IconSize::Small)
+                    .aria_label(end_slot_tooltip_text)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
                             .detach_and_log_err(cx);
@@ -3495,6 +3503,7 @@ impl Pane {
 
         let navigate_backward = IconButton::new("navigate_backward", IconName::ArrowLeft)
             .icon_size(IconSize::Small)
+            .aria_label("Go Back")
             .on_click({
                 let entity = cx.entity();
                 move |_, window, cx| {
@@ -3518,6 +3527,7 @@ impl Pane {
 
         let navigate_forward = IconButton::new("navigate_forward", IconName::ArrowRight)
             .icon_size(IconSize::Small)
+            .aria_label("Go Forward")
             .on_click({
                 let entity = cx.entity();
                 move |_, window, cx| {
@@ -4376,7 +4386,9 @@ fn default_render_tab_bar_buttons(
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
-                    IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
+                    IconButton::new("plus", IconName::Plus)
+                        .icon_size(IconSize::Small)
+                        .aria_label("New…"),
                     Tooltip::text("New…"),
                 )
                 .anchor(Anchor::TopRight)
@@ -4402,6 +4414,7 @@ fn default_render_tab_bar_buttons(
                 .trigger_with_tooltip(
                     IconButton::new("split", IconName::Split)
                         .icon_size(IconSize::Small)
+                        .aria_label("Split Pane")
                         .disabled(!can_clone && !can_split_move),
                     Tooltip::text("Split Pane"),
                 )
@@ -4431,6 +4444,7 @@ fn default_render_tab_bar_buttons(
                 .icon_size(IconSize::Small)
                 .toggle_state(zoomed)
                 .selected_icon(IconName::Minimize)
+                .aria_label(if zoomed { "Zoom Out" } else { "Zoom In" })
                 .on_click(cx.listener(|pane, _, window, cx| {
                     pane.toggle_zoom(&crate::ToggleZoom, window, cx);
                 }))
@@ -5432,6 +5446,55 @@ mod tests {
             ],
             cx,
         );
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_accessibility(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let items = set_labeled_items(&pane, ["A", "B*"], cx);
+        for (item, title) in items.iter().zip(["A", "B"]) {
+            item.update(cx, |item, _| item.tab_descriptions = Some(vec![title]));
+        }
+
+        cx.simulate_accessibility_activation();
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("the window should have an accessibility tree");
+        let tree: serde_json::Value =
+            serde_json::from_str(&tree).expect("the accessibility tree should be valid JSON");
+        let nodes = tree["nodes"]
+            .as_object()
+            .expect("the accessibility tree should have nodes")
+            .values()
+            .map(|node| &node["aria"])
+            .collect::<Vec<_>>();
+        let find = |role: &str, label: &str| {
+            nodes
+                .iter()
+                .find(|node| node["role"] == role && node["label"] == label)
+                .unwrap_or_else(|| panic!("no {role} named {label:?} in {nodes:#?}"))
+        };
+
+        assert!(
+            nodes.iter().any(|node| node["role"] == "TabList"),
+            "no tab list in {nodes:#?}"
+        );
+        // Tabs read their title, and whether they are the active one.
+        assert_eq!(find("Tab", "A")["selected"], false);
+        assert_eq!(find("Tab", "B")["selected"], true);
+        // Icon buttons read what their tooltip says.
+        for label in ["Close Tab", "Go Back", "Go Forward", "New…", "Split Pane", "Zoom In"] {
+            find("Button", label);
+        }
+        // Without history, the navigation buttons read as disabled.
+        assert_eq!(find("Button", "Go Back")["disabled"], true);
+        assert_eq!(find("Button", "Go Forward")["disabled"], true);
     }
 
     #[gpui::test]

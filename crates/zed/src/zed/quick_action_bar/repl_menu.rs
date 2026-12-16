@@ -267,6 +267,7 @@ impl QuickActionBar {
                         .size(ButtonSize::Compact)
                         .icon_color(Color::Muted)
                         .style(ButtonStyle::Subtle)
+                        .aria_label(tooltip.clone())
                         .tooltip(Tooltip::text(tooltip))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(repl::Run {}), cx)
@@ -385,6 +386,7 @@ impl QuickActionBar {
                         .shape(ui::IconButtonShape::Square)
                         .icon_size(ui::IconSize::Small)
                         .icon_color(Color::Muted)
+                        .aria_label(tooltip.clone())
                         .tooltip(Tooltip::text(tooltip))
                         .on_click(|_, _window, cx| {
                             cx.open_url(&format!("{}#installation", ZED_REPL_DOCUMENTATION))

@@ -786,6 +786,8 @@ impl RenderOnce for ButtonLike {
             })
             .role(self.aria_role.unwrap_or(Role::Button))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
+            // A disabled button takes no clicks, so assistive technology reads it as dimmed.
+            .aria_disabled(self.disabled)
             .when_some(self.aria_keyshortcuts, |this, keyshortcuts| {
                 this.aria_keyshortcuts(keyshortcuts)
             })

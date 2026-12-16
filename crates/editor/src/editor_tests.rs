@@ -45377,6 +45377,28 @@ async fn test_click_on_parameter_inlay_hint_places_cursor_correctly(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn test_click_in_text_requests_the_software_keyboard(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("fn main() {ˇ}");
+    let requests = cx.virtual_keyboard_requests();
+
+    // Dismissing the software keyboard leaves the editor focused, so only a click in the
+    // text, as an editing gesture, brings it back.
+    let click_position = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 3));
+    cx.simulate_click(click_position, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), requests + 1);
+    cx.assert_editor_state("fn ˇmain() {}");
+
+    // A read-only editor takes no text, so it does not bring up the keyboard.
+    cx.update_editor(|editor, _, _| editor.set_read_only(true));
+    cx.simulate_click(click_position, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.virtual_keyboard_requests(), requests + 1);
+}
+
+#[gpui::test]
 async fn test_newline_replacement_in_single_line(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let (editor, cx) = cx.add_window_view(Editor::single_line);

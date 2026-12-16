@@ -647,6 +647,14 @@ impl EditorElement {
             return;
         }
 
+        // A click in the text of an editable editor is an editing gesture. On touch screens, it
+        // brings back the software keyboard after the user dismissed it while the editor kept
+        // the focus. The platform only shows it when the editor accepts text input, which Vim's
+        // normal mode does not.
+        if !editor.read_only(cx) {
+            window.request_virtual_keyboard();
+        }
+
         let hint_glyph = text_hitbox
             .is_hovered(window)
             .then(|| position_map.inlay_hint_glyph_for_position(event.position))

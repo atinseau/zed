@@ -1,6 +1,6 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar, rounded_corner_padding,
-    sidebar_side_context_menu,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar, bottom_controls_inset,
+    rounded_corner_padding, sidebar_side_context_menu,
 };
 use gpui::{
     Anchor, AnyView, App, Bounds, Context, Decorations, Entity, FocusHandle, Focusable,
@@ -122,6 +122,7 @@ impl Render for StatusBar {
         let mut sidebar = SidebarStatus::query(&self.multi_workspace, cx);
         sidebar.show_toggle &= !self.platform_shows_sidebar_button;
         let corner_padding = rounded_corner_padding(self.bounds, window);
+        let bottom_inset = bottom_controls_inset(window);
 
         h_flex()
             .id("status-bar")
@@ -158,6 +159,9 @@ impl Render for StatusBar {
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
             .p(DynamicSpacing::Base04.rems(cx))
+            .when(bottom_inset > Pixels::ZERO, |el| {
+                el.pb(DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size()) + bottom_inset)
+            })
             .when(corner_padding.left > Pixels::ZERO, |el| {
                 el.pl(corner_padding.left)
             })

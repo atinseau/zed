@@ -1501,6 +1501,17 @@ impl PanelButtons {
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rail_side = rail_side(window);
+        // The platform can show the buttons with its own controls, see
+        // [`crate::PlatformPanelButtons`], and then the status bar leaves them out.
+        let platform_shows_buttons = self
+            .dock
+            .read(cx)
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).platform_shows_panel_buttons());
+        if self.placement == PanelButtonsPlacement::StatusBar && platform_shows_buttons {
+            return div().into_any_element();
+        }
         let axis = match (self.placement, rail_side) {
             (PanelButtonsPlacement::StatusBar, None) => Axis::Horizontal,
             (PanelButtonsPlacement::Rail, Some(rail_side)) => rail_side.axis(),

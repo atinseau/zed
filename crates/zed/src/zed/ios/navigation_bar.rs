@@ -2,10 +2,10 @@
 //!
 //! iOS reports no key events to Zed and shows no menu bar on iPhone, so the commands that
 //! the desktop reaches through key bindings need items. iOS shows them in the vertical bar on
-//! the side of an iPhone Duo, before the item that shows the application menus. When that bar
-//! shows, the button of the threads sidebar and the buttons of the panels follow in a group of
-//! their own, in place of those of the status bar and the rail, so the side of the window has a
-//! single column of native items.
+//! the side of an iPhone Duo, or at the top of the window without one. The button of the
+//! threads sidebar and the buttons of the panels follow in a group of their own, in place of
+//! those of the status bar and the rail, so the window has a single set of native items. iOS
+//! moves those without room to the overflow menu of the bar, with the application menus.
 
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
@@ -59,41 +59,35 @@ struct PanelItem {
     selected: bool,
 }
 
-/// Shows the commands in the navigation bar of a workspace window, and the buttons of the
-/// threads sidebar and of the panels when the window has a vertical bar. Returns whether the
-/// navigation bar shows these buttons.
+/// Shows the commands in the navigation bar of a workspace window, followed by the buttons of
+/// the threads sidebar and of the panels. Returns that the navigation bar shows these buttons,
+/// which it does whether iOS shows it vertically or at the top of the window.
 fn show_navigation_bar(
     sidebar: Option<&SidebarButton>,
     buttons: &[PanelButton],
-    rail_side: Option<RailSide>,
+    _rail_side: Option<RailSide>,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    // A navigation bar at the top of the window has room for the commands only.
-    let shows_panels = matches!(rail_side, Some(RailSide::Left | RailSide::Right));
-    let panel_buttons = if shows_panels {
-        sidebar
-            .map(|sidebar| {
-                let item = PanelItem {
-                    system_image: system_image(sidebar.icon),
-                    title: sidebar.title,
-                    selected: sidebar.is_open,
-                };
-                (item, &sidebar.action)
-            })
-            .into_iter()
-            .chain(buttons.iter().map(|button| {
-                let item = PanelItem {
-                    system_image: system_image(button.icon),
-                    title: button.title,
-                    selected: button.is_active,
-                };
-                (item, &button.action)
-            }))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let panel_buttons = sidebar
+        .map(|sidebar| {
+            let item = PanelItem {
+                system_image: system_image(sidebar.icon),
+                title: sidebar.title,
+                selected: sidebar.is_open,
+            };
+            (item, &sidebar.action)
+        })
+        .into_iter()
+        .chain(buttons.iter().map(|button| {
+            let item = PanelItem {
+                system_image: system_image(button.icon),
+                title: button.title,
+                selected: button.is_active,
+            };
+            (item, &button.action)
+        }))
+        .collect::<Vec<_>>();
     let panels = panel_buttons
         .iter()
         .map(|(panel, _)| panel.clone())
@@ -102,7 +96,7 @@ fn show_navigation_bar(
     let window_handle = window.window_handle();
     let bars = cx.global_mut::<NavigationBars>();
     if bars.shown.get(&window_handle.window_id()) == Some(&panels) {
-        return shows_panels;
+        return true;
     }
     bars.shown.insert(window_handle.window_id(), panels);
     let presses = bars.presses.clone();
@@ -158,7 +152,7 @@ fn show_navigation_bar(
         vec![commands, panel_items]
     };
     set_trailing_navigation_bar_items(window, groups).log_err();
-    shows_panels
+    true
 }
 
 /// The SF Symbol that stands for a panel icon of Zed in the navigation bar, where items show

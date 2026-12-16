@@ -217,10 +217,10 @@ From iOS 27.1, an iPhone Duo shows the status bar and the navigation bar of a wi
 
 - The back button, the leading item of the navigation bar, from `crates/zed/src/zed/ios/back_button.rs`.
 - In workspace windows, buttons for the command palette, the file finder and the tab switcher, from `crates/zed/src/zed/ios/navigation_bar.rs`.
-- In workspace windows with a vertical bar, the panel buttons, in a group of their own below the commands. The button of the open panel shows as selected and closes its dock. `navigation_bar.rs` gives them through `workspace::PlatformPanelButtons`, so the workspace leaves them out of its rail.
+- In workspace windows, the button of the threads sidebar and the panel buttons, in a group of their own after the commands. The button of the open panel shows as selected and closes its dock. `navigation_bar.rs` gives them through `workspace::PlatformPanelButtons`, so the workspace leaves them out of its rail and its status bar, with a vertical bar or at the top of the window.
 - In every window, the overflow menu of the navigation bar, which iOS shows as a "More" button at its end. It holds the items that have no room in the bar, such as panel buttons in a folded Duo, then the application menus of `crates/zed/src/zed/app_menus.rs`, so every menu command can be reached by touch.
 
-Without a vertical bar, the panel buttons stay in the workspace. At the top of the window, the rail takes the band above the items of the navigation bar, if it is thick enough. Otherwise, as on an unfolded Duo in portrait, the panel buttons stay in the status bar.
+The controls at the bottom of the window, those of the status bar and of the bottom bar of the threads sidebar, sit above the home indicator, as the toolbars of iOS apps do, while their background reaches the bottom edge. `workspace::bottom_controls_inset` gives that space. Touches near the home indicator wait for its system gesture, and the rounded corners of the display cut into that band.
 
 The items of the navigation bar follow the theme of Zed. `App::set_window_appearance` sets the light or dark style of UIKit on each window, so the native controls of a dark theme are dark even when iOS is light.
 

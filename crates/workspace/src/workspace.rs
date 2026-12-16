@@ -1773,6 +1773,9 @@ pub struct Workspace {
     sidebar_focus_handle: Option<FocusHandle>,
     /// The docks and the threads sidebar that are open, in the order in which they opened.
     opened_panels: Vec<OpenedPanel>,
+    /// Whether the platform shows the panel buttons, see [`PlatformPanelButtons`], in which
+    /// case the status bar leaves them out.
+    platform_shows_panel_buttons: bool,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
     /// the id of the single workspace currently presented in this OS window.
@@ -2335,6 +2338,7 @@ impl Workspace {
             removing: false,
             sidebar_focus_handle: None,
             opened_panels: Vec::new(),
+            platform_shows_panel_buttons: false,
             multi_workspace,
             active_workspace_id: None,
             active_worktree_creation: ActiveWorktreeCreation::default(),
@@ -3312,6 +3316,23 @@ impl Workspace {
     /// space stays open and keeps its place in that order, see [`Self::last_opened_panel`].
     pub fn set_threads_sidebar_open(&mut self, open: bool) {
         self.track_opened_panel(OpenedPanel::ThreadsSidebar, open);
+    }
+
+    /// Whether the platform shows the panel buttons with its own controls, see
+    /// [`PlatformPanelButtons`].
+    pub fn platform_shows_panel_buttons(&self) -> bool {
+        self.platform_shows_panel_buttons
+    }
+
+    fn set_platform_shows_panel_buttons(&mut self, shows: bool, cx: &mut Context<Self>) {
+        if self.platform_shows_panel_buttons != shows {
+            self.platform_shows_panel_buttons = shows;
+            // The panel buttons of the status bar read it when they render.
+            for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
+                dock.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        }
     }
 
     fn track_opened_panel(&mut self, panel: OpenedPanel, open: bool) {
@@ -13521,6 +13542,21 @@ fn render_rail(side: RailSide, items: AnyElement, window: &mut Window, cx: &mut 
         .into_any_element()
 }
 
+/// Returns the space that controls at the bottom of `window` keep below them, so that they sit
+/// above the area of the home indicator of iOS, as the toolbars of iOS apps do, while their
+/// background reaches the bottom edge. Touches there are delayed by the system gesture of the
+/// home indicator, and the rounded corners of the display cut into them. While a software
+/// keyboard shows, the window ends above it and needs no space. Desktop windows have no safe
+/// area and need none.
+pub fn bottom_controls_inset(window: &Window) -> Pixels {
+    let insets = window.insets();
+    if insets.ime.bottom > Pixels::ZERO {
+        Pixels::ZERO
+    } else {
+        insets.safe_area.bottom.max(Pixels::ZERO)
+    }
+}
+
 /// Returns the space that a row of controls at `bounds` needs on its left and on its right to
 /// keep them clear of the rounded corners of the display, such as those of an iPhone, measured
 /// at the middle of its height. `bounds` come from the previous frame, and the row keeps its
@@ -13600,6 +13636,9 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                 status_bar.update(cx, |status_bar, cx| {
                     status_bar
                         .set_platform_shows_sidebar_button(shown && sidebar_button.is_some(), cx);
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_platform_shows_panel_buttons(shown, cx);
                 });
                 shown
             });
@@ -15943,6 +15982,10 @@ mod tests {
             *shown.borrow(),
             [("Test Panel", false, ToggleTestPanel.name())]
         );
+        // The test window has no rail, as at the top of an iPhone window: the status bar leaves
+        // out the panel buttons that the platform shows.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("ICON-FileTree"), None);
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_dock(DockPosition::Right, window, cx);
@@ -15990,6 +16033,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("status-bar-sidebar-toggle").is_some());
+        assert!(cx.debug_bounds("ICON-FileTree").is_some());
     }
 
     #[gpui::test]
@@ -16107,6 +16151,66 @@ mod tests {
                 Some(item_a.entity_id())
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_status_bar_controls_sit_above_the_home_indicator(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(669.), px(951.)));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel {
+                icon: Some(IconName::FileTree),
+                ..TestPanel::new(DockPosition::Right, 100, cx)
+            });
+            workspace.add_panel(panel, window, cx);
+        });
+
+        // Where the panel button of the status bar ends.
+        let button_bottom = |cx: &mut VisualTestContext, insets: gpui::WindowInsets| {
+            cx.simulate_insets_change(insets);
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("ICON-FileTree")
+                .expect("the status bar shows the panel button")
+                .bottom()
+        };
+
+        let without_safe_area = button_bottom(cx, gpui::WindowInsets::default());
+        let above_home_indicator = button_bottom(
+            cx,
+            gpui::WindowInsets {
+                safe_area: Edges {
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(without_safe_area - above_home_indicator, px(20.));
+
+        // A software keyboard hides the home indicator, so the status bar only rises above it.
+        let above_keyboard = button_bottom(
+            cx,
+            gpui::WindowInsets {
+                safe_area: Edges {
+                    bottom: px(20.),
+                    ..Default::default()
+                },
+                ime: Edges {
+                    bottom: px(300.),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(without_safe_area - above_keyboard, px(300.));
     }
 
     #[gpui::test]

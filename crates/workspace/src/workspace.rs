@@ -10949,7 +10949,11 @@ impl Render for Workspace {
                                                 cx.notify();
                                             }
 
-                                            if bounds_changed {
+                                            // With a minimum center size, a dock that does not
+                                            // fit shows over the center, no larger than the
+                                            // workspace, so docks keep their sizes through narrow
+                                            // layouts, such as a fold or an opening sidebar.
+                                            if bounds_changed && this.min_center_size.is_none() {
                                                 this.left_dock.update(cx, |dock, cx| {
                                                     dock.clamp_panel_size(
                                                         bounds.size.width,
@@ -19388,6 +19392,12 @@ mod tests {
         cx.simulate_resize(gpui::size(px(600.), px(450.)));
         cx.run_until_parked();
         assert_eq!(open_docks(&workspace, cx), [true, true, true]);
+        assert_eq!(floating_docks(&workspace, cx), [true, true, true]);
+
+        // A workspace narrower than the docks, as while a sidebar opens beside a folded
+        // workspace, leaves them their sizes.
+        cx.simulate_resize(gpui::size(px(90.), px(450.)));
+        cx.run_until_parked();
         assert_eq!(floating_docks(&workspace, cx), [true, true, true]);
 
         // The docks take their places beside the center again once they fit, with their sizes.

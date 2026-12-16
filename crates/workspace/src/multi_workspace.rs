@@ -602,6 +602,7 @@ impl MultiWorkspace {
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             workspace.update(cx, |workspace, _cx| {
                 workspace.set_sidebar_focus_handle(sidebar_focus_handle.clone());
+                workspace.set_threads_sidebar_open(true);
             });
         }
         self.serialize(cx);
@@ -620,6 +621,7 @@ impl MultiWorkspace {
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             workspace.update(cx, |workspace, _cx| {
                 workspace.set_sidebar_focus_handle(None);
+                workspace.set_threads_sidebar_open(false);
             });
         }
         let sidebar_has_focus = self
@@ -1645,6 +1647,12 @@ impl MultiWorkspace {
     }
 
     fn sync_sidebar_to_workspace(&self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
+        // A sidebar hidden for lack of space is still open, and shows again beside this
+        // workspace once it fits.
+        let sidebar_open = self.sidebar_open;
+        workspace.update(cx, |workspace, _| {
+            workspace.set_threads_sidebar_open(sidebar_open);
+        });
         if self.sidebar_open() {
             let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
             workspace.update(cx, |workspace, _| {

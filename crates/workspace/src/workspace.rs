@@ -3303,11 +3303,15 @@ impl Workspace {
         buttons
     }
 
-    /// The multi-workspace gives the focus handle of its threads sidebar while the sidebar is
-    /// open.
     pub fn set_sidebar_focus_handle(&mut self, handle: Option<FocusHandle>) {
-        self.track_opened_panel(OpenedPanel::ThreadsSidebar, handle.is_some());
         self.sidebar_focus_handle = handle;
+    }
+
+    /// Tells whether the threads sidebar of the multi-workspace is open, so that going back
+    /// closes it in the order in which it opened among the docks. A sidebar hidden for lack of
+    /// space stays open and keeps its place in that order, see [`Self::last_opened_panel`].
+    pub fn set_threads_sidebar_open(&mut self, open: bool) {
+        self.track_opened_panel(OpenedPanel::ThreadsSidebar, open);
     }
 
     fn track_opened_panel(&mut self, panel: OpenedPanel, open: bool) {

@@ -491,7 +491,15 @@ impl ProjectPicker {
                     })
                     .log_err();
 
-                    let window = if create_new_window {
+                    let window_for_new_workspace = if create_new_window {
+                        cx.update(|_, cx| workspace::window_for_new_workspace(cx))
+                            .log_err()?
+                    } else {
+                        None
+                    };
+                    let window = if let Some(window) = window_for_new_workspace {
+                        window
+                    } else if create_new_window {
                         let options = cx
                             .update(|_, cx| (app_state.build_window_options)(None, cx))
                             .log_err()?;
@@ -511,10 +519,10 @@ impl ProjectPicker {
                             cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
                         })
                         .await
-                        .log_err()
+                        .log_err()?
                     } else {
-                        cx.window_handle().downcast::<MultiWorkspace>()
-                    }?;
+                        cx.window_handle().downcast::<MultiWorkspace>()?
+                    };
 
                     let items = open_remote_project_with_existing_connection(
                         connection, project, paths, app_state, window, None, None, cx,

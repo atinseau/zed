@@ -461,6 +461,190 @@ async fn test_open_directory_in_empty_workspace_does_not_open_sidebar(cx: &mut T
 }
 
 #[gpui::test]
+async fn test_new_window_opens_in_window_in_front_when_platform_shows_one_window(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.set_can_show_multiple_windows(false);
+
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/project_a"), json!({ "file.txt": "" }))
+        .await;
+    fs.insert_tree(path!("/project_b"), json!({ "file.txt": "" }))
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/project_a").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.run_until_parked();
+
+    let opened = cx
+        .update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/project_b"))],
+                app_state.clone(),
+                OpenOptions {
+                    open_mode: OpenMode::NewWindow,
+                    ..OpenOptions::default()
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(opened.window, window);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &opened.workspace);
+            assert_eq!(
+                multi_workspace.workspace().read(cx).root_paths(cx),
+                [Arc::from(Path::new(path!("/project_b")))]
+            );
+            assert_eq!(
+                multi_workspace.workspaces().count(),
+                2,
+                "the window keeps the workspace it showed"
+            );
+        })
+        .unwrap();
+
+    // The New Window action opens an empty workspace in the window as well.
+    cx.update(|cx| open_new(OpenOptions::default(), app_state, cx, |_, _, _| {}))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            assert!(
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .is_empty()
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+async fn test_new_window_asks_to_save_workspace_it_replaces_when_platform_shows_one_window(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.set_can_show_multiple_windows(false);
+    // Without the multi-workspace, a window keeps a single workspace, so the new one replaces it.
+    cx.update(|cx| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+        crate::register_serializable_item::<TestItem>(cx);
+    });
+
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/project"), json!({ "file.txt": "" }))
+        .await;
+
+    // Zed asks to save the unsaved changes of a workspace without folders before it replaces it.
+    let project = Project::test(app_state.fs.clone(), [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let item = cx.new(|cx| {
+        TestItem::new(cx)
+            .with_dirty(true)
+            .with_serialize(|| Some(gpui::Task::ready(Ok(()))))
+    });
+    window
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            });
+        })
+        .unwrap();
+    let original_workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+
+    let open_project = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/project"))],
+                app_state.clone(),
+                OpenOptions {
+                    open_mode: OpenMode::NewWindow,
+                    ..OpenOptions::default()
+                },
+                cx,
+            )
+        })
+    };
+
+    let open = open_project(cx);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    let opened = open.await.unwrap();
+    assert_eq!(opened.workspace, original_workspace);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    window
+        .read_with(cx, |multi_workspace, _| {
+            assert_eq!(multi_workspace.workspace(), &original_workspace);
+        })
+        .unwrap();
+
+    let open = open_project(cx);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Don't Save");
+    let opened = open.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(opened.window, window);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &opened.workspace);
+            assert_eq!(
+                multi_workspace.workspace().read(cx).root_paths(cx),
+                [Arc::from(Path::new(path!("/project")))]
+            );
+            assert_eq!(multi_workspace.workspaces().count(), 1);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+async fn test_projects_do_not_move_to_new_windows_when_platform_shows_one_window(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
+    fs.insert_tree("/root_b", json!({ "file.txt": "" })).await;
+    let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
+    let project_b = Project::test(fs, ["/root_b".as_ref()], cx).await;
+    let (multi_workspace, cx) = setup_multi_workspace(&[project_a, project_b], cx);
+
+    let move_is_available = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.is_action_available(&MoveProjectToNewWindow, cx))
+    };
+    assert!(move_is_available(cx));
+
+    cx.set_can_show_multiple_windows(false);
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(!move_is_available(cx));
+
+    cx.dispatch_action(MoveProjectToNewWindow);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+    multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.project_group_keys().len(), 2);
+    });
+}
+
+#[gpui::test]
 async fn test_local_files_reuse_local_workspace_when_non_local_workspace_is_active(
     cx: &mut TestAppContext,
 ) {

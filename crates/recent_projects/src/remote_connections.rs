@@ -124,9 +124,12 @@ pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
     app_state: Arc<AppState>,
-    open_options: workspace::OpenOptions,
+    mut open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    if open_options.requesting_window.is_none() {
+        open_options.requesting_window = cx.update(|cx| workspace::window_for_new_workspace(cx));
+    }
     let created_new_window = open_options.requesting_window.is_none();
 
     let existing = find_existing_workspace(
@@ -1049,6 +1052,65 @@ mod tests {
             still_first_window, first_window,
             "The window handle should be the same after reuse"
         );
+    }
+
+    #[gpui::test]
+    async fn test_remote_project_opens_in_window_in_front_when_platform_shows_one_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        cx.set_can_show_multiple_windows(false);
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local = cx
+            .update(|cx| {
+                workspace::open_paths(
+                    &[PathBuf::from(path!("/local"))],
+                    app_state.clone(),
+                    workspace::OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(window, local.window);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .is_via_remote_server()
+                );
+                assert!(
+                    multi_workspace
+                        .workspaces()
+                        .any(|workspace| workspace == &local.workspace),
+                    "the window keeps the local workspace it showed"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

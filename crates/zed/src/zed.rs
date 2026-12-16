@@ -7997,6 +7997,94 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_session_restore_opens_one_window_when_platform_shows_one_window(
+        cx: &mut TestAppContext,
+    ) {
+        use session::Session;
+        use util::path_list::PathList;
+        use workspace::{OpenMode, ProjectGroupKey, Workspace};
+
+        let app_state = init_test(cx);
+        let dir1 = path!("/dir1");
+        let dir2 = path!("/dir2");
+        let dir3 = path!("/dir3");
+        for dir in [dir1, dir2, dir3] {
+            app_state.fs.as_fake().insert_tree(dir, json!({})).await;
+        }
+        let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+
+        // Window A shows the workspaces of dir1 and dir2, and window B the workspace of dir3.
+        let open_window = |path: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                Workspace::new_local(
+                    vec![path.into()],
+                    app_state.clone(),
+                    None,
+                    None,
+                    None,
+                    OpenMode::Activate,
+                    cx,
+                )
+            })
+        };
+        let window_a = open_window(dir1, cx).await.unwrap().window;
+        window_a
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.open_sidebar(cx)
+            })
+            .unwrap();
+        window_a
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![dir2.into()], OpenMode::Activate, window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let window_b = open_window(dir3, cx).await.unwrap().window;
+        cx.run_until_parked();
+        flush_workspace_serialization(&window_a, cx).await;
+        flush_workspace_serialization(&window_b, cx).await;
+        for window in [window_a, window_b] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            app_state.session.update(cx, |app_session, _| {
+                app_session.replace_session_for_test(Session::test_with_old_session(session_id));
+            });
+        });
+        cx.set_can_show_multiple_windows(false);
+        crate::restore_or_create_workspace(app_state.clone(), &mut cx.to_async())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let windows: Vec<WindowHandle<MultiWorkspace>> = cx.read(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect()
+        });
+        assert_eq!(windows.len(), 1);
+        // The window shows the workspaces of one window of the session, without those of the other.
+        let keys = windows[0]
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace.project_group_keys()
+            })
+            .unwrap();
+        let key = |path: &str| ProjectGroupKey::new(None, PathList::new(&[path]));
+        if keys.contains(&key(dir3)) {
+            assert_eq!(keys, [key(dir3)]);
+        } else {
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            assert!(keys.contains(&key(dir1)) && keys.contains(&key(dir2)));
+        }
+    }
+
+    #[gpui::test]
     async fn test_quit_preserves_focused_workspace_for_restore(cx: &mut TestAppContext) {
         use session::Session;
         use workspace::{OpenMode, Workspace};

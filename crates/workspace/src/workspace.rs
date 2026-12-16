@@ -2439,10 +2439,33 @@ impl Workspace {
                 });
             }
 
-            let window_to_replace = match open_mode {
+            let mut open_mode = open_mode;
+            let mut window_to_replace = match open_mode {
                 OpenMode::NewWindow => None,
                 _ => requesting_window,
             };
+            // A platform that shows one window at a time opens the workspace in the window in
+            // front, see `window_for_new_workspace`.
+            if window_to_replace.is_none()
+                && let Some(window) = cx.update(|cx| window_for_new_workspace(cx))
+            {
+                if open_mode != OpenMode::Add
+                    && !prepare_to_replace_active_workspace(window, cx).await?
+                {
+                    // The user kept the workspace that the new one would have replaced.
+                    let workspace = window
+                        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())?;
+                    return Ok(OpenResult {
+                        window,
+                        workspace,
+                        opened_items: Vec::new(),
+                    });
+                }
+                window_to_replace = Some(window);
+                if open_mode == OpenMode::NewWindow {
+                    open_mode = OpenMode::Activate;
+                }
+            }
 
             let is_empty_workspace = project_paths.is_empty();
             let serialized_workspace_has_paths = serialized_workspace
@@ -12107,6 +12130,48 @@ pub fn activate_any_workspace_window(cx: &mut AsyncApp) -> Option<WindowHandle<M
         }
         None
     })
+}
+
+/// The workspace window that a workspace opens in when its caller would open a new window.
+///
+/// A platform that can't show several windows at once, see [`App::can_show_multiple_windows`],
+/// would hide the open windows behind a new one. There, the workspace opens in the window in
+/// front instead, as when the user opens a project in the current window. Returns `None` on
+/// platforms that show several windows, and when no workspace window is open.
+pub fn window_for_new_workspace(cx: &App) -> Option<WindowHandle<MultiWorkspace>> {
+    if cx.can_show_multiple_windows() {
+        return None;
+    }
+    // A platform can still report a window that just closed as active.
+    let open_windows = cx.windows();
+    cx.active_window()
+        .into_iter()
+        .chain(cx.window_stack().unwrap_or_default())
+        .chain(open_windows.iter().copied())
+        .filter(|window| open_windows.contains(window))
+        .find_map(|window| window.downcast::<MultiWorkspace>())
+}
+
+/// Prepares the active workspace of `window` to close when activating another workspace there
+/// detaches it, as when the window keeps a single workspace with the multi-workspace disabled.
+/// Returns whether the other workspace can take its place.
+async fn prepare_to_replace_active_workspace(
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Result<bool> {
+    let prepare_to_close = window.update(cx, |multi_workspace, window, cx| {
+        let replaces_active_workspace = !multi_workspace.multi_workspace_enabled(cx)
+            && !multi_workspace.active_workspace_is_retained();
+        replaces_active_workspace.then(|| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
+            })
+        })
+    })?;
+    match prepare_to_close {
+        Some(prepare_to_close) => prepare_to_close.await,
+        None => Ok(true),
+    }
 }
 
 pub struct WorkspaceOpenTarget {

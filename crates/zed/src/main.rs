@@ -2123,10 +2123,11 @@ pub(crate) async fn restorable_workspace_locations(
                 .await
                 .filter(|locations| !locations.is_empty());
 
-                // GPUI shows the windows of an iOS app one over the other, in its single scene,
-                // so only the window in front can be seen. Zed restores only that window.
-                #[cfg(target_os = "ios")]
-                if let Some(locations) = locations.as_mut() {
+                // A platform that can't show several windows at once only shows the window in
+                // front, so Zed restores only that window.
+                if !cx.update(|cx| cx.can_show_multiple_windows())
+                    && let Some(locations) = locations.as_mut()
+                {
                     workspace::retain_front_window(locations);
                 }
 

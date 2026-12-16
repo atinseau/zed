@@ -2783,22 +2783,24 @@ pub async fn open_remote_worktree(
         )
     })?;
 
-    let workspace_position = cx
-        .update(|_, cx| {
-            workspace::remote_workspace_position_from_db(connection_options.clone(), &paths, cx)
-        })?
-        .await
-        .context("fetching workspace position from db")?;
+    let window = if let Some(window) = cx.update(|_, cx| workspace::window_for_new_workspace(cx))? {
+        window
+    } else {
+        let workspace_position = cx
+            .update(|_, cx| {
+                workspace::remote_workspace_position_from_db(connection_options.clone(), &paths, cx)
+            })?
+            .await
+            .context("fetching workspace position from db")?;
 
-    let mut options =
-        cx.update(|_, cx| (app_state.build_window_options)(workspace_position.display, cx))?;
-    options.window_bounds = workspace_position.window_bounds;
+        let mut options =
+            cx.update(|_, cx| (app_state.build_window_options)(workspace_position.display, cx))?;
+        options.window_bounds = workspace_position.window_bounds;
 
-    let centered_layout = workspace_position.centered_layout;
-    let app_state_for_window = app_state.clone();
-    let project_for_window = new_project.clone();
-    let new_window = cx
-        .open_window(options, move |window, cx| {
+        let centered_layout = workspace_position.centered_layout;
+        let app_state_for_window = app_state.clone();
+        let project_for_window = new_project.clone();
+        cx.open_window(options, move |window, cx| {
             let workspace = cx.new(|cx| {
                 let mut workspace = Workspace::new(
                     None,
@@ -2812,14 +2814,15 @@ pub async fn open_remote_worktree(
             });
             cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
         })
-        .await?;
+        .await?
+    };
 
     workspace::open_remote_project_with_existing_connection(
         connection_options,
         new_project,
         paths,
         app_state,
-        new_window,
+        window,
         None,
         None,
         cx,

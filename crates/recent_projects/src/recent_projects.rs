@@ -1076,7 +1076,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     return;
                 };
 
-                if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
+                if secondary
+                    && key.host().is_none()
+                    && self.window_project_groups.len() >= 2
+                    && cx.can_show_multiple_windows()
+                {
                     move_project_group_to_new_window(key, window, cx);
                     cx.emit(DismissEvent);
                     return;
@@ -1318,9 +1322,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let project_group_key = key.clone();
                 let is_local = key.host().is_none();
                 let has_multiple_groups = self.window_project_groups.len() >= 2;
+                let can_move_to_new_window =
+                    is_local && has_multiple_groups && cx.can_show_multiple_windows();
                 let secondary_actions = h_flex()
                     .gap_0p5()
-                    .when(is_local && has_multiple_groups, |this| {
+                    .when(can_move_to_new_window, |this| {
                         this.child(
                             IconButton::new("move_to_new_window", IconName::ArrowUpRight)
                                 .icon_size(IconSize::Small)
@@ -1616,6 +1622,7 @@ impl PickerDelegate for RecentProjectsDelegate {
         let show_move_to_new_window = match self.filtered_entries.get(self.selected_index) {
             Some(ProjectPickerEntry::ProjectGroup(hit)) => {
                 self.window_project_groups.len() >= 2
+                    && cx.can_show_multiple_windows()
                     && self
                         .window_project_groups
                         .get(hit.candidate_id)

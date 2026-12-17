@@ -7785,7 +7785,7 @@ impl Sidebar {
     fn render_sidebar_toggle_button(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let on_right = AgentSettings::get_global(_cx).sidebar_side() == SidebarSide::Right;
 
-        sidebar_side_context_menu("sidebar-toggle-menu", _cx)
+        sidebar_side_context_menu("sidebar-toggle-menu")
             .anchor(if on_right {
                 gpui::Anchor::BottomRight
             } else {

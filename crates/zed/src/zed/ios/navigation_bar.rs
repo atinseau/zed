@@ -7,27 +7,33 @@
 //! those of the status bar and the rail, so the window has a single set of native items. iOS
 //! moves the last ones without room to the overflow menu of the bar, with the application
 //! menus, so the panels come in the order of their activation priority rather than dock after
-//! dock.
+//! dock. A long press on the button of a panel or of the threads sidebar shows the menu that a
+//! right click on its button in the status bar shows on the desktop.
 
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
-use gpui::{Action, AnyWindowHandle, App, Global, Subscription, Window, WindowId};
-use gpui_platform_ios::ios::{NavigationBarItem, set_trailing_navigation_bar_items};
+use gpui::{Action, AnyWindowHandle, App, Global, SharedString, Subscription, Window, WindowId};
+use gpui_platform_ios::ios::{
+    NavigationBarItem, NavigationBarMenuItem, set_trailing_navigation_bar_items,
+};
+use std::rc::Rc;
 use ui::IconName;
 use util::ResultExt as _;
 use workspace::{
-    PlatformPanelButtons, RailSide, SidebarButton, ToggleFileFinder, dock::PanelButton,
+    PlatformPanelButtons, RailSide, SidebarButton, ToggleFileFinder,
+    dock::{PanelButton, PanelMenuEntry},
 };
 
+/// What pressing an item or picking an entry of its menu does in its window.
+type Press = Rc<dyn Fn(&mut Window, &mut App)>;
+
 pub(crate) fn init(cx: &mut App) {
-    // UIKit calls the handlers of the items outside GPUI's event dispatch, so a task
-    // dispatches the actions.
-    let (presses_tx, mut presses_rx) = mpsc::unbounded::<(AnyWindowHandle, Box<dyn Action>)>();
+    // UIKit calls the handlers of the items outside GPUI's event dispatch, so a task performs
+    // the presses.
+    let (presses_tx, mut presses_rx) = mpsc::unbounded::<(AnyWindowHandle, Press)>();
     cx.spawn(async move |cx| {
-        while let Some((window, action)) = presses_rx.next().await {
-            window
-                .update(cx, |_, window, cx| window.dispatch_action(action, cx))
-                .ok();
+        while let Some((window, press)) = presses_rx.next().await {
+            window.update(cx, |_, window, cx| press(window, cx)).ok();
         }
     })
     .detach();
@@ -47,18 +53,20 @@ pub(crate) fn init(cx: &mut App) {
 /// workspace window.
 struct NavigationBars {
     shown: HashMap<WindowId, Vec<PanelItem>>,
-    presses: mpsc::UnboundedSender<(AnyWindowHandle, Box<dyn Action>)>,
+    presses: mpsc::UnboundedSender<(AnyWindowHandle, Press)>,
     _closed_windows: Subscription,
 }
 
 impl Global for NavigationBars {}
 
-/// What the item of the threads sidebar or of a panel shows.
+/// What the item of the threads sidebar or of a panel shows, its menu included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PanelItem {
     system_image: &'static str,
     title: &'static str,
     selected: bool,
+    /// The labels of the entries of the menu, and whether they are checked.
+    menu: Vec<Vec<(SharedString, bool)>>,
 }
 
 /// Shows the commands in the navigation bar of a workspace window, followed by the buttons of
@@ -79,26 +87,41 @@ fn show_navigation_bar(
     buttons.sort_by_key(|button| button.panel.activation_priority(cx));
     let panel_buttons = sidebar
         .map(|sidebar| {
-            let item = PanelItem {
-                system_image: system_image(sidebar.icon),
-                title: sidebar.title,
-                selected: sidebar.is_open,
-            };
-            (item, &sidebar.action)
+            (
+                system_image(sidebar.icon),
+                sidebar.title,
+                sidebar.is_open,
+                &sidebar.action,
+                sidebar.menu(cx),
+            )
         })
         .into_iter()
         .chain(buttons.into_iter().map(|button| {
-            let item = PanelItem {
-                system_image: system_image(button.icon),
-                title: button.title,
-                selected: button.is_active,
-            };
-            (item, &button.action)
+            (
+                system_image(button.icon),
+                button.title,
+                button.is_active,
+                &button.action,
+                button.menu(window, cx),
+            )
         }))
         .collect::<Vec<_>>();
     let panels = panel_buttons
         .iter()
-        .map(|(panel, _)| panel.clone())
+        .map(|(system_image, title, selected, _, menu)| PanelItem {
+            system_image,
+            title,
+            selected: *selected,
+            menu: menu
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|entry| (entry.label.clone(), entry.checked))
+                        .collect()
+                })
+                .collect(),
+        })
         .collect::<Vec<_>>();
 
     let window_handle = window.window_handle();
@@ -108,18 +131,38 @@ fn show_navigation_bar(
     }
     bars.shown.insert(window_handle.window_id(), panels);
     let presses = bars.presses.clone();
-    let item = |system_image: &str, title: &str, selected: bool, action: Box<dyn Action>| {
+    let send = move |press: Press| {
         let presses = presses.clone();
+        move || {
+            presses.unbounded_send((window_handle, press.clone())).ok();
+        }
+    };
+    let item = |system_image: &str,
+                title: &str,
+                selected: bool,
+                action: Box<dyn Action>,
+                menu: Vec<Vec<PanelMenuEntry>>| {
+        let press: Press =
+            Rc::new(move |window, cx| window.dispatch_action(action.boxed_clone(), cx));
         NavigationBarItem {
             system_image: system_image.to_string(),
             title: title.to_string(),
             enabled: true,
             selected,
-            on_press: Box::new(move || {
-                presses
-                    .unbounded_send((window_handle, action.boxed_clone()))
-                    .ok();
-            }),
+            on_press: Box::new(send(press)),
+            menu: menu
+                .into_iter()
+                .map(|group| {
+                    group
+                        .into_iter()
+                        .map(|entry| NavigationBarMenuItem {
+                            title: entry.label.to_string(),
+                            checked: entry.checked,
+                            on_select: Box::new(send(entry.handler)),
+                        })
+                        .collect()
+                })
+                .collect(),
         }
     };
 
@@ -129,29 +172,27 @@ fn show_navigation_bar(
             "Command Palette",
             false,
             Box::new(zed_actions::command_palette::Toggle),
+            Vec::new(),
         ),
         item(
             "magnifyingglass",
             "Go to File",
             false,
             Box::new(ToggleFileFinder::default()),
+            Vec::new(),
         ),
         item(
             "square.on.square",
             "Switch Tab",
             false,
             Box::new(tab_switcher::Toggle::default()),
+            Vec::new(),
         ),
     ];
     let panel_items = panel_buttons
-        .iter()
-        .map(|(panel, action)| {
-            item(
-                panel.system_image,
-                panel.title,
-                panel.selected,
-                action.boxed_clone(),
-            )
+        .into_iter()
+        .map(|(system_image, title, selected, action, menu)| {
+            item(system_image, title, selected, action.boxed_clone(), menu)
         })
         .collect::<Vec<_>>();
     let groups = if panel_items.is_empty() {

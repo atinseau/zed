@@ -13650,6 +13650,12 @@ impl SidebarButton {
             action: Box::new(ToggleWorkspaceSidebar),
         }
     }
+
+    /// The menu of the button, which chooses the side of the window where the sidebar shows,
+    /// as a right click on the button of the status bar does.
+    pub fn menu(&self, cx: &App) -> Vec<Vec<dock::PanelMenuEntry>> {
+        vec![multi_workspace::sidebar_side_menu(cx)]
+    }
 }
 
 /// The edge of a window where the system reserves a strip wide enough for a column or a row
@@ -16326,6 +16332,126 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("status-bar-sidebar-toggle").is_some());
         assert!(cx.debug_bounds("ICON-FileTree").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_platform_panel_buttons_have_the_menus_of_the_status_bar(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        // The menus that the platform shows for the button of the threads sidebar and for the
+        // panel buttons, as the status bar shows them on a right click.
+        let menus = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            PlatformPanelButtons::set_global(
+                {
+                    let menus = menus.clone();
+                    move |sidebar: Option<&SidebarButton>,
+                          buttons: &[dock::PanelButton],
+                          _,
+                          window: &mut Window,
+                          cx: &mut App| {
+                        *menus.borrow_mut() = sidebar
+                            .map(|sidebar| (sidebar.title, sidebar.menu(cx)))
+                            .into_iter()
+                            .chain(
+                                buttons
+                                    .iter()
+                                    .map(|button| (button.title, button.menu(window, cx))),
+                            )
+                            .collect::<Vec<_>>();
+                        true
+                    }
+                },
+                cx,
+            )
+        });
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel {
+                icon: Some(IconName::FileTree),
+                ..TestPanel::new_flexible(DockPosition::Left, 100, cx)
+            });
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let sidebar = cx.new(|cx| crate::multi_workspace_tests::FixedWidthSidebar {
+                width: px(300.),
+                focus_handle: cx.focus_handle(),
+            });
+            multi_workspace.register_sidebar(sidebar, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let labels = |menus: &Rc<RefCell<Vec<(&'static str, Vec<Vec<dock::PanelMenuEntry>>)>>>| {
+            menus
+                .borrow()
+                .iter()
+                .map(|(title, groups)| {
+                    let groups = groups
+                        .iter()
+                        .map(|group| {
+                            group
+                                .iter()
+                                .map(|entry| (entry.label.to_string(), entry.checked))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    (*title, groups)
+                })
+                .collect::<Vec<_>>()
+        };
+        let entry = |label: &str, checked| (label.to_string(), checked);
+        assert_eq!(
+            labels(&menus),
+            [
+                (
+                    "Threads Sidebar",
+                    vec![vec![entry("Left", true), entry("Right", false)]]
+                ),
+                (
+                    "Test Panel",
+                    vec![
+                        vec![
+                            entry("Dock Left", true),
+                            entry("Dock Right", false),
+                            entry("Dock Bottom", false)
+                        ],
+                        vec![entry("Flex Width", true), entry("Fixed Width", false)],
+                    ]
+                ),
+            ]
+        );
+
+        // Picking an entry does what the entry of the status bar does: the panel moves to the
+        // right dock.
+        let dock_right = menus.borrow()[1].1[0][1].handler.clone();
+        cx.update(|window, cx| dock_right(window, cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .right_dock()
+                    .read(cx)
+                    .panel::<TestPanel>()
+                    .is_some()
+            );
+            assert!(
+                workspace
+                    .left_dock()
+                    .read(cx)
+                    .panel::<TestPanel>()
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.position),
+            DockPosition::Right
+        );
     }
 
     #[gpui::test]

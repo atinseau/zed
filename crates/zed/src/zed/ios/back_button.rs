@@ -69,6 +69,7 @@ fn show_back_button(action: BackAction, window: &Window, cx: &mut App) {
             on_press: Box::new(move || {
                 presses.unbounded_send(window_handle).ok();
             }),
+            menu: Vec::new(),
         }),
     )
     .log_err();

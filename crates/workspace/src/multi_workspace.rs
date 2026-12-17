@@ -29,7 +29,8 @@ use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, OpenedPanel, Panel, WindowContent, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    client_side_decorations_with_rounded_corners, dock::PanelMenuEntry,
+    persistence::model::MultiWorkspaceState,
 };
 
 actions!(
@@ -66,43 +67,57 @@ pub struct SidebarRenderState {
     pub side: SidebarSide,
 }
 
-pub fn sidebar_side_context_menu(
-    id: impl Into<ElementId>,
-    cx: &App,
-) -> ui::RightClickMenu<ContextMenu> {
-    let current_position = AgentSettings::get_global(cx).threads_sidebar.position;
+pub fn sidebar_side_context_menu(id: impl Into<ElementId>) -> ui::RightClickMenu<ContextMenu> {
     right_click_menu(id).menu(move |window, cx| {
-        let fs = <dyn fs::Fs>::global(cx);
+        let entries = sidebar_side_menu(cx);
         ContextMenu::build(window, cx, move |mut menu, _, _cx| {
-            let positions: [(SidebarDockPosition, &str); 2] = [
-                (SidebarDockPosition::Left, "Left"),
-                (SidebarDockPosition::Right, "Right"),
-            ];
-            for (position, label) in positions {
-                let fs = fs.clone();
+            for PanelMenuEntry {
+                label,
+                checked,
+                handler,
+            } in entries
+            {
                 menu = menu.toggleable_entry(
                     label,
-                    position == current_position,
+                    checked,
                     IconPosition::Start,
                     None,
-                    move |_window, cx| {
-                        let side = match position {
-                            SidebarDockPosition::Left => "left",
-                            SidebarDockPosition::Right => "right",
-                        };
-                        telemetry::event!("Sidebar Side Changed", side = side);
-                        settings::update_settings_file(fs.clone(), cx, move |settings, _cx| {
-                            settings
-                                .agent
-                                .get_or_insert_default()
-                                .set_threads_sidebar_position(Some(position));
-                        });
-                    },
+                    move |window, cx| handler(window, cx),
                 );
             }
             menu
         })
     })
+}
+
+/// The entries of the menu that chooses the side of the window where the threads sidebar
+/// shows, which a right click on the button of the sidebar opens.
+pub fn sidebar_side_menu(cx: &App) -> Vec<PanelMenuEntry> {
+    let current_position = AgentSettings::get_global(cx).threads_sidebar.position;
+    [
+        (SidebarDockPosition::Left, "Left"),
+        (SidebarDockPosition::Right, "Right"),
+    ]
+    .into_iter()
+    .map(|(position, label)| PanelMenuEntry {
+        label: label.into(),
+        checked: position == current_position,
+        handler: Rc::new(move |_window, cx| {
+            let side = match position {
+                SidebarDockPosition::Left => "left",
+                SidebarDockPosition::Right => "right",
+            };
+            telemetry::event!("Sidebar Side Changed", side = side);
+            let fs = <dyn fs::Fs>::global(cx);
+            settings::update_settings_file(fs, cx, move |settings, _cx| {
+                settings
+                    .agent
+                    .get_or_insert_default()
+                    .set_threads_sidebar_position(Some(position));
+            });
+        }),
+    })
+    .collect()
 }
 
 pub enum MultiWorkspaceEvent {

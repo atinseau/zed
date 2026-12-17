@@ -473,17 +473,26 @@ impl MultiWorkspace {
 
     /// Whether the open sidebar shows over the workspace instead of beside it, because it would
     /// leave the center of the active workspace smaller than [`Workspace::min_center_size`].
-    /// The workspace decides it as it places its docks, see [`Workspace::set_min_center_size`].
+    /// The active workspace decides it as it places its docks, before the multi-workspace
+    /// renders, see [`Workspace::set_min_center_size`].
     pub fn sidebar_floating(&self) -> bool {
         self.sidebar_open && self.sidebar_floating
     }
 
-    pub(crate) fn set_sidebar_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
-        let floating = floating && self.sidebar_open;
-        if self.sidebar_floating != floating {
-            self.sidebar_floating = floating;
-            cx.notify();
-        }
+    /// The side and the width of the sidebar while it is open.
+    fn open_sidebar_placement(&self, cx: &App) -> Option<(SidebarSide, Pixels)> {
+        let sidebar = self.sidebar.as_ref()?;
+        (self.sidebar_open && self.multi_workspace_enabled(cx))
+            .then(|| (sidebar.side(cx), sidebar.width(cx)))
+    }
+
+    /// Places the open docks of the active workspace and the sidebar, see
+    /// [`Workspace::set_min_center_size`].
+    fn fit_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = self.open_sidebar_placement(cx);
+        self.sidebar_floating = self.workspace().update(cx, |workspace, cx| {
+            workspace.fit_panels_to_min_center_size(sidebar, window, cx)
+        });
     }
 
     /// The state of the threads sidebar, if the window has one.
@@ -545,11 +554,18 @@ impl MultiWorkspace {
         }
     }
 
-    /// Closes the docks of the active workspace that show over its center, as opening a dock
-    /// does, see [`Workspace::set_min_center_size`].
+    /// Places the sidebar that just opened, and closes the docks of the active workspace that
+    /// show over its center, as opening a dock does, see [`Workspace::set_min_center_size`].
+    /// When the sidebar takes its place beside the workspace, the dock of its edge stays open,
+    /// over the center beside the sidebar.
     fn close_floating_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fit_panels(window, cx);
+        let beside_sidebar = (!self.sidebar_floating).then(|| match self.sidebar_side(cx) {
+            SidebarSide::Left => DockPosition::Left,
+            SidebarSide::Right => DockPosition::Right,
+        });
         self.workspace().update(cx, |workspace, cx| {
-            workspace.close_floating_docks(None, window, cx);
+            workspace.close_floating_docks(beside_sidebar, window, cx);
         });
     }
 
@@ -2250,6 +2266,9 @@ impl Render for MultiWorkspace {
         let multi_workspace_enabled = self.multi_workspace_enabled(cx);
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
+        // The panels take their places before the window lays them out, so that a panel shows
+        // in its place from the first frame that shows it.
+        self.fit_panels(window, cx);
         let sidebar_floating = self.sidebar_floating();
 
         let sidebar: Option<AnyElement> = if multi_workspace_enabled && self.sidebar_open() {

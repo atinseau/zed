@@ -2280,3 +2280,161 @@ async fn test_finger_drags_sidebar_resize_handle(cx: &mut TestAppContext) {
     assert_eq!(sidebar.read_with(cx, |sidebar, _| sidebar.width), px(360.));
     assert!(!cx.update(|_, cx| cx.has_active_drag()));
 }
+
+#[gpui::test]
+async fn test_sidebar_takes_its_place_before_the_dock_of_its_edge(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let sidebar = cx.new(|cx| FixedWidthSidebar {
+            width: px(300.),
+            focus_handle: cx.focus_handle(),
+        });
+        multi_workspace.register_sidebar(sidebar, cx);
+        multi_workspace.workspace().update(cx, |workspace, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Left, 100, cx);
+                panel.default_size = px(240.);
+                panel
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.set_min_center_size(Some(gpui::size(px(540.), px(100.))), cx);
+        });
+    });
+    let state = |cx: &mut VisualTestContext| {
+        let (sidebar_open, sidebar_floating) =
+            multi_workspace.read_with(cx, |multi_workspace, _| {
+                (
+                    multi_workspace.sidebar_open(),
+                    multi_workspace.sidebar_floating(),
+                )
+            });
+        let (dock_open, dock_floating) = workspace.read_with(cx, |workspace, cx| {
+            let dock = workspace.left_dock().read(cx);
+            (dock.is_open(), dock.is_floating())
+        });
+        (sidebar_open, sidebar_floating, dock_open, dock_floating)
+    };
+    let toggle_sidebar = |cx: &mut VisualTestContext| {
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.toggle_sidebar(window, cx);
+        });
+    };
+
+    // Unfolded in landscape, the panel fits beside the editor.
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.toggle_dock(DockPosition::Left, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(state(cx), (false, false, true, false));
+
+    // The sidebar, opened next, takes its place against the edge of the window, and the panel,
+    // which no longer fits, shows over the editor beside the sidebar. Both are in place before
+    // the window draws, so the first frame never squeezes the editor.
+    toggle_sidebar(cx);
+    assert_eq!(state(cx), (true, false, true, true));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let center = cx.debug_bounds("editor-region").expect("center");
+    assert!(
+        center.left() >= px(300.) && center.size.width >= px(540.),
+        "{center:?} must keep the minimum width beside the sidebar"
+    );
+    let dock = cx
+        .debug_bounds("floating-left-dock")
+        .expect("floating dock");
+    assert_eq!((dock.left(), dock.size.width), (px(300.), px(240.)));
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, false, true, true));
+
+    // Closing the sidebar gives the panel its place beside the editor again.
+    toggle_sidebar(cx);
+    cx.run_until_parked();
+    assert_eq!(state(cx), (false, false, true, false));
+
+    // Folded, the sidebar shows over the workspace, and the panel over the editor beside it,
+    // with the room that is left.
+    toggle_sidebar(cx);
+    cx.simulate_resize(gpui::size(px(466.), px(678.)));
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, true, true, true));
+    let dock = cx
+        .debug_bounds("floating-left-dock")
+        .expect("floating dock");
+    assert_eq!((dock.left(), dock.size.width), (px(300.), px(166.)));
+}
+
+#[gpui::test]
+async fn test_opening_the_sidebar_keeps_the_dock_floating_beside_it(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let sidebar = cx.new(|cx| FixedWidthSidebar {
+            width: px(300.),
+            focus_handle: cx.focus_handle(),
+        });
+        multi_workspace.register_sidebar(sidebar, cx);
+        multi_workspace.workspace().update(cx, |workspace, cx| {
+            // Like the agent panel, a flexible panel takes half of the room beside the editor.
+            let panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.set_min_center_size(Some(gpui::size(px(540.), px(100.))), cx);
+        });
+    });
+    let dock_open = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let dock = workspace.left_dock().read(cx);
+            (dock.is_open(), dock.is_floating())
+        })
+    };
+
+    // Unfolded in landscape, the panel would leave the editor less than its minimum, so it
+    // floats over the editor, which dims.
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.toggle_dock(DockPosition::Left, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(dock_open(cx), (true, true));
+    let alone = cx
+        .debug_bounds("floating-left-dock")
+        .expect("floating dock");
+    assert_eq!(alone.left(), px(0.));
+    assert!(cx.debug_bounds("floating-panels-scrim").is_some());
+
+    // Opening the sidebar leaves the panel open, over the editor beside the sidebar, with the
+    // same width.
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.toggle_sidebar(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(multi_workspace.read_with(cx, |multi_workspace, _| {
+        multi_workspace.sidebar_open() && !multi_workspace.sidebar_floating()
+    }));
+    assert_eq!(dock_open(cx), (true, true));
+    let beside_sidebar = cx
+        .debug_bounds("floating-left-dock")
+        .expect("floating dock");
+    assert_eq!(beside_sidebar.left(), px(300.));
+    assert_eq!(beside_sidebar.size.width, alone.size.width);
+    let scrim = cx.debug_bounds("floating-panels-scrim").expect("scrim");
+    assert_eq!(scrim.left(), px(300.));
+
+    // Pressing the editor closes the panel and leaves the sidebar, and the editor no longer
+    // dims.
+    cx.simulate_click(gpui::point(px(900.), px(300.)), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(dock_open(cx), (false, false));
+    assert!(multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open()));
+    assert!(cx.debug_bounds("floating-panels-scrim").is_none());
+}

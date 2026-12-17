@@ -2238,3 +2238,45 @@ async fn test_opening_the_sidebar_leaves_the_open_docks_in_place(cx: &mut TestAp
     cx.run_until_parked();
     assert_eq!(state(cx), (true, true, false, false));
 }
+
+#[gpui::test]
+async fn test_finger_drags_sidebar_resize_handle(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = cx.new(|cx| FixedWidthSidebar {
+        width: px(300.),
+        focus_handle: cx.focus_handle(),
+    });
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.register_sidebar(sidebar.clone(), cx);
+        multi_workspace.open_sidebar(cx);
+    });
+    cx.simulate_resize(gpui::size(px(951.), px(669.)));
+    cx.simulate_primary_pointer_change(true);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // A finger starts 8 points beside the handle, which is 6 points wide at the edge of the
+    // sidebar, and drags at once, without a long press. The sidebar follows it as it follows
+    // the mouse.
+    let handle_x = px(300.);
+    let touch_drag = |cx: &mut VisualTestContext, phase, x: Pixels| {
+        cx.simulate_event(gpui::TouchDragEvent {
+            phase,
+            start_position: gpui::point(handle_x + px(8.), px(300.)),
+            position: gpui::point(x, px(300.)),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    touch_drag(cx, gpui::TouchPhase::Started, handle_x + px(8.));
+    touch_drag(cx, gpui::TouchPhase::Moved, handle_x + px(40.));
+    touch_drag(cx, gpui::TouchPhase::Moved, handle_x + px(60.));
+    touch_drag(cx, gpui::TouchPhase::Ended, handle_x + px(60.));
+    cx.run_until_parked();
+
+    assert_eq!(sidebar.read_with(cx, |sidebar, _| sidebar.width), px(360.));
+    assert!(!cx.update(|_, cx| cx.has_active_drag()));
+}

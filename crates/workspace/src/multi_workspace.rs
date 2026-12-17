@@ -2260,6 +2260,7 @@ impl Render for MultiWorkspace {
                 let resize_handle = deferred(
                     div()
                         .id("sidebar-resize-handle")
+                        .drag_handle()
                         .absolute()
                         .when(!sidebar_on_right, |el| {
                             el.right(-SIDEBAR_RESIZE_HANDLE_SIZE / 2.)

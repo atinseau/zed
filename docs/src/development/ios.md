@@ -234,7 +234,7 @@ GPUI reports whether the primary pointer of a window is coarse, like the CSS med
 - Panes keep their new, split and zoom buttons when they lose the focus, and the tab bar and the rail show a scrollbar when their contents overflow.
 - A long press that no element claims clicks the secondary button where it started, as on iPadOS, so every context menu that opens with a right click opens with a long press, such as those of tabs and of the project, Git, outline and terminal panels. A tooltip shows on a long press only when no listener stops the propagation of that click, which context menus do.
 - A long press on a tab opens its menu. Moving the finger then closes the menu and drags the tab, which lifting the finger drops, as for any element with `on_drag`.
-- The dividers of panes and docks are drag handles, through `InteractiveElement::drag_handle` and `Window::insert_drag_handle`. A finger drags them from its first contact, without a long press, and they take touches up to 24 points around them.
+- The dividers of panes, docks and the threads sidebar are drag handles, through `InteractiveElement::drag_handle` and `Window::insert_drag_handle`. A finger drags them from its first contact, without a long press, and they take touches up to 24 points around them.
 - The `ios` block of the default settings frames the active pane of a split, and the tab switcher previews no tab before the user picks one.
 
 ### Text size and contrast

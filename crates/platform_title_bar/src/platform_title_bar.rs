@@ -360,12 +360,15 @@ impl Render for PlatformTitleBar {
                 canvas(
                     {
                         let title_bar = cx.entity().downgrade();
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             title_bar
                                 .update(cx, |title_bar, cx| {
                                     if title_bar.bounds != bounds {
                                         title_bar.bounds = bounds;
-                                        cx.notify();
+                                        // A notification while the window draws does not
+                                        // redraw it, so the title bar asks for the next
+                                        // frame to pad itself from where it moved.
+                                        cx.on_next_frame(window, |_, _, cx| cx.notify());
                                     }
                                 })
                                 .ok();

@@ -204,12 +204,15 @@ impl Render for StatusBar {
                 canvas(
                     {
                         let status_bar = cx.entity().downgrade();
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             status_bar
                                 .update(cx, |status_bar, cx| {
                                     if status_bar.bounds != bounds {
                                         status_bar.bounds = bounds;
-                                        cx.notify();
+                                        // A notification while the window draws does not
+                                        // redraw it, so the status bar asks for the next
+                                        // frame to pad itself from where it moved.
+                                        cx.on_next_frame(window, |_, _, cx| cx.notify());
                                     }
                                 })
                                 .ok();

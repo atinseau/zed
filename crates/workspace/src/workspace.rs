@@ -13731,9 +13731,10 @@ pub fn bottom_controls_inset(window: &Window) -> Pixels {
 
 /// Returns the space that a row of controls at `bounds` needs on its left and on its right to
 /// keep them clear of the rounded corners of the display, such as those of an iPhone, measured
-/// at the middle of its height. `bounds` come from the previous frame, and the row keeps its
-/// height, so the padding does not move the row. Desktop windows report no corner radii and
-/// need no padding.
+/// at the middle of its height. `bounds` come from the previous frame, and the row asks for
+/// the next frame when they change, as when the threads sidebar opens beside it. The row keeps
+/// its height, so the padding does not move the row. Desktop windows report no corner radii
+/// and need no padding.
 pub fn rounded_corner_padding(bounds: Bounds<Pixels>, window: &Window) -> Edges<Pixels> {
     let insets = window.insets();
     let viewport = window.viewport_size();
@@ -16780,6 +16781,65 @@ mod tests {
         // The padding does not move the status bar, so it stays put.
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(cx.debug_bounds("status-bar-left-tools"), Some(rounded));
+    }
+
+    #[gpui::test]
+    async fn test_status_bar_leaves_rounded_corners_in_the_frame_after_it_moves(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let sidebar = cx.new(|cx| crate::multi_workspace_tests::FixedWidthSidebar {
+                width: px(300.),
+                focus_handle: cx.focus_handle(),
+            });
+            multi_workspace.register_sidebar(sidebar, cx);
+        });
+        cx.simulate_resize(gpui::size(px(951.), px(669.)));
+        // The corners of an unfolded iPhone Duo have a radius of 55 points.
+        cx.simulate_insets_change(gpui::WindowInsets {
+            corner_radii: gpui::Corners::all(px(55.)),
+            ..Default::default()
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let next_frame_callbacks =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        draw(cx);
+        next_frame_callbacks(cx);
+        let in_corner = cx
+            .debug_bounds("status-bar-left-tools")
+            .expect("status bar bounds");
+        assert!(
+            in_corner.left() > px(10.),
+            "{in_corner:?} leaves the corner"
+        );
+
+        // The threads sidebar opens beside the status bar, out of the corner. The status bar
+        // learns that it moved when it draws, too late for that frame, so it asks for the next
+        // one, where it drops the room that it left for the corner.
+        multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+        draw(cx);
+        assert!(next_frame_callbacks(cx) > 0);
+        draw(cx);
+        let beside_sidebar = cx
+            .debug_bounds("status-bar-left-tools")
+            .expect("status bar bounds");
+        assert!(
+            beside_sidebar.left() < px(310.),
+            "{beside_sidebar:?} starts at the edge of the threads sidebar"
+        );
+
+        // It then stays put and asks for no other frame.
+        assert_eq!(next_frame_callbacks(cx), 0);
     }
 
     #[gpui::test]

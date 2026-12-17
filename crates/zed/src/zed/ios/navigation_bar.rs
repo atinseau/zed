@@ -5,7 +5,9 @@
 //! the side of an iPhone Duo, or at the top of the window without one. The button of the
 //! threads sidebar and the buttons of the panels follow in a group of their own, in place of
 //! those of the status bar and the rail, so the window has a single set of native items. iOS
-//! moves those without room to the overflow menu of the bar, with the application menus.
+//! moves the last ones without room to the overflow menu of the bar, with the application
+//! menus, so the panels come in the order of their activation priority rather than dock after
+//! dock.
 
 use collections::HashMap;
 use futures::{StreamExt as _, channel::mpsc};
@@ -69,6 +71,12 @@ fn show_navigation_bar(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    // The activation priority orders the buttons of each dock in the status bar. Across the
+    // docks, it keeps the project panel, in the right dock, before the debug panel, in the
+    // bottom dock, so the project panel keeps its place in the bar when the debug panel moves
+    // to the overflow menu.
+    let mut buttons = buttons.iter().collect::<Vec<_>>();
+    buttons.sort_by_key(|button| button.panel.activation_priority(cx));
     let panel_buttons = sidebar
         .map(|sidebar| {
             let item = PanelItem {
@@ -79,7 +87,7 @@ fn show_navigation_bar(
             (item, &sidebar.action)
         })
         .into_iter()
-        .chain(buttons.iter().map(|button| {
+        .chain(buttons.into_iter().map(|button| {
             let item = PanelItem {
                 system_image: system_image(button.icon),
                 title: button.title,
@@ -156,11 +164,14 @@ fn show_navigation_bar(
 }
 
 /// The SF Symbol that stands for a panel icon of Zed in the navigation bar, where items show
-/// the symbols of the system.
+/// the symbols of the system. The threads sidebar shows speech bubbles rather than a sidebar,
+/// which would pass for the project panel among the buttons of the panels.
 fn system_image(icon: IconName) -> &'static str {
     match icon {
-        IconName::ThreadsSidebarLeftClosed | IconName::ThreadsSidebarLeftOpen => "sidebar.left",
-        IconName::ThreadsSidebarRightClosed | IconName::ThreadsSidebarRightOpen => "sidebar.right",
+        IconName::ThreadsSidebarLeftClosed
+        | IconName::ThreadsSidebarLeftOpen
+        | IconName::ThreadsSidebarRightClosed
+        | IconName::ThreadsSidebarRightOpen => "bubble.left.and.bubble.right",
         IconName::FileTree => "folder",
         IconName::GitBranch => "arrow.triangle.branch",
         IconName::Terminal | IconName::TerminalAlt => "terminal",

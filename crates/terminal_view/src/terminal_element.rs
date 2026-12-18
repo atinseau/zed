@@ -960,6 +960,7 @@ impl TerminalElement {
     ) {
         let focus = self.focus.clone();
         let terminal = self.terminal.clone();
+        let terminal_view = self.terminal_view.clone();
 
         self.interactivity.on_mouse_down(MouseButton::Left, {
             let terminal = terminal.clone();
@@ -967,6 +968,12 @@ impl TerminalElement {
 
             move |e, window, cx| {
                 window.focus(&focus, cx);
+                // A click in a terminal that accepts input is a typing gesture. On touch
+                // screens, it brings up the software keyboard, also after the user dismissed it
+                // while the terminal kept the focus.
+                if !terminal_view.read(cx).is_read_only() {
+                    window.request_virtual_keyboard();
+                }
 
                 terminal.update(cx, |terminal, cx| {
                     terminal.mouse_down(e, mouse_input_mode, cx);
@@ -1748,7 +1755,13 @@ impl InputHandler for TerminalInputHandler {
         }
         self.terminal_view.update(cx, |view, view_cx| {
             view.clear_marked_text(view_cx);
-            view.commit_text(text, view_cx);
+            // Software keyboards type their return key as a line break. A terminal sends the
+            // return key as the keyboard does, which is a carriage return in most modes.
+            if text == "\n" {
+                view.press_enter(view_cx);
+            } else {
+                view.commit_text(text, view_cx);
+            }
         });
 
         self.workspace
@@ -1778,6 +1791,18 @@ impl InputHandler for TerminalInputHandler {
         self.terminal_view.update(cx, |view, view_cx| {
             view.clear_marked_text(view_cx);
         });
+    }
+
+    /// The text that the terminal holds for the platform is only the marked text of a
+    /// composition. Platforms such as iOS give the keyboard only to a text input whose
+    /// document has a known length.
+    fn text_length_utf16(&mut self, _window: &mut Window, cx: &mut App) -> Option<usize> {
+        Some(
+            self.terminal_view
+                .read(cx)
+                .marked_text_range()
+                .map_or(0, |range| range.end),
+        )
     }
 
     fn bounds_for_range(
@@ -1941,6 +1966,46 @@ mod tests {
     use super::*;
     use gpui::{AbsoluteLength, Hsla, TestAppContext, font};
     use ui::utils::apca_contrast;
+
+    #[gpui::test]
+    async fn terminal_input_handler_takes_software_keyboard_input(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = crate::tests::init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            crate::tests::add_display_only_terminal(&project, window_handle, true, false, cx);
+
+        window_handle
+            .update(cx, |_multi_workspace, window, cx| {
+                let mut input_handler = TerminalInputHandler {
+                    terminal_view,
+                    workspace: workspace.downgrade(),
+                    cursor_bounds: None,
+                };
+
+                // The selection lies in a document of known length, which iOS requires to give
+                // the terminal the software keyboard. Only marked text is in it.
+                assert_eq!(input_handler.text_length_utf16(window, cx), Some(0));
+                assert_eq!(
+                    input_handler
+                        .selected_text_range(false, window, cx)
+                        .map(|selection| selection.range),
+                    Some(0..0)
+                );
+                input_handler.replace_and_mark_text_in_range(None, "かな", None, window, cx);
+                assert_eq!(input_handler.text_length_utf16(window, cx), Some(2));
+                input_handler.unmark_text(window, cx);
+                assert_eq!(input_handler.text_length_utf16(window, cx), Some(0));
+
+                // The line break that a software keyboard types for its return key is the
+                // return key.
+                input_handler.replace_text_in_range(None, "ls", window, cx);
+                input_handler.replace_text_in_range(None, "\n", window, cx);
+                assert_eq!(
+                    terminal.update(cx, |terminal, _| terminal.take_input_log()),
+                    vec![b"ls".to_vec(), b"\r".to_vec()]
+                );
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     async fn terminal_input_handler_respects_read_only_mode(cx: &mut TestAppContext) {

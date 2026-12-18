@@ -431,6 +431,12 @@ impl TerminalView {
         }
     }
 
+    /// Sends the return key to the PTY, as a keyboard would. Called by
+    /// InputHandler::replace_text_in_range for the line break that a software keyboard types.
+    pub(crate) fn press_enter(&mut self, cx: &mut Context<Self>) {
+        self.process_keystroke(&Keystroke::parse("enter").expect("enter is a key"), cx);
+    }
+
     pub(crate) fn terminal_bounds(&self, cx: &App) -> TerminalBounds {
         self.terminal.read(cx).last_content().terminal_bounds
     }
@@ -2674,6 +2680,29 @@ mod tests {
                 .update(&mut cx, |terminal, _| terminal.take_input_log())
                 .is_empty()
         );
+    }
+
+    #[gpui::test]
+    async fn clicking_a_terminal_requests_the_software_keyboard(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        for read_only in [false, true] {
+            let (_pane, terminal, _terminal_view) =
+                add_display_only_terminal(&project, window_handle, true, read_only, cx);
+            let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+            cx.run_until_parked();
+            let requests = cx.virtual_keyboard_requests();
+            let bounds =
+                terminal.read_with(&cx, |terminal, _| terminal.last_content.terminal_bounds);
+            let position = bounds.bounds.origin
+                + gpui::point(bounds.cell_width * 2.5, bounds.line_height * 0.5);
+            cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::default());
+            assert_eq!(
+                cx.virtual_keyboard_requests() - requests,
+                usize::from(!read_only),
+                "a click in a terminal requests the keyboard unless it is read-only"
+            );
+        }
     }
 
     #[gpui::test]

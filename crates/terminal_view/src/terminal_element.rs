@@ -1,13 +1,13 @@
 use collections::HashMap;
 use editor::{CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine};
 use gpui::{
-    AbsoluteLength, AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId,
-    Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
+    AbsoluteLength, AccessoryKey, AnyElement, App, Bounds, ContentMask, DispatchPhase, Element,
+    ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity, IntoElement,
-    LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
-    Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
-    UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point, px, relative,
-    size,
+    LayoutId, Length, Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
+    Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    TextInputConfiguration, TextRun, TextStyle, UTF16Selection, UnderlineStyle, WeakEntity,
+    WhiteSpace, Window, div, fill, point, px, relative, size,
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
@@ -1805,6 +1805,30 @@ impl InputHandler for TerminalInputHandler {
         )
     }
 
+    /// Software keyboards lack keys that terminal programs need, so the terminal asks them to
+    /// show escape, control, tab and the arrows above their own keys.
+    fn text_input_configuration(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> TextInputConfiguration {
+        if self.terminal_view.read(cx).is_read_only() {
+            return TextInputConfiguration::default();
+        }
+        TextInputConfiguration {
+            accessory_keys: vec![
+                AccessoryKey::Key("escape".into()),
+                AccessoryKey::Modifiers(Modifiers::control()),
+                AccessoryKey::Key("tab".into()),
+                AccessoryKey::Key("left".into()),
+                AccessoryKey::Key("up".into()),
+                AccessoryKey::Key("down".into()),
+                AccessoryKey::Key("right".into()),
+            ],
+            ..TextInputConfiguration::default()
+        }
+    }
+
     fn bounds_for_range(
         &mut self,
         range_utf16: std::ops::Range<usize>,
@@ -2003,6 +2027,19 @@ mod tests {
                     terminal.update(cx, |terminal, _| terminal.take_input_log()),
                     vec![b"ls".to_vec(), b"\r".to_vec()]
                 );
+
+                // Software keyboards show the keys that they lack above their own.
+                let accessory_keys = input_handler
+                    .text_input_configuration(window, cx)
+                    .accessory_keys;
+                for key in [
+                    AccessoryKey::Key("escape".into()),
+                    AccessoryKey::Modifiers(Modifiers::control()),
+                    AccessoryKey::Key("tab".into()),
+                    AccessoryKey::Key("up".into()),
+                ] {
+                    assert!(accessory_keys.contains(&key), "missing {key:?}");
+                }
             })
             .unwrap();
     }

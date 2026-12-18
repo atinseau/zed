@@ -568,15 +568,15 @@ impl RemoteConnection for SshRemoteConnection {
             .remote_binary_path
             .as_ref()
             .context("Remote binary path not set")?;
-        let mut exec =
-            posix_working_dir_prefix(working_dir, self.ssh_path_style, self.ssh_shell_kind)?;
-        exec.push_str(&home_staged_launcher_command(
+        let exec = staged_launcher_exec(
+            working_dir,
+            self.ssh_path_style,
             self.ssh_shell_kind,
             self.ssh_home_dir.as_deref(),
-            &remote_binary_path.display(PathStyle::Unix),
+            remote_binary_path,
             socket_path,
             token,
-        )?);
+        )?;
         Ok(ssh_command_template(
             self.socket.ssh_command_options(),
             None,
@@ -2307,6 +2307,28 @@ fn build_command_posix(
         exec,
         ssh_env,
     ))
+}
+
+/// The command line that runs the launcher of a staged command from `working_dir`, or from
+/// the home directory without one, in the pseudo-terminal of an SSH channel.
+pub(super) fn staged_launcher_exec(
+    working_dir: Option<String>,
+    path_style: PathStyle,
+    shell_kind: ShellKind,
+    home_dir: Option<&str>,
+    remote_binary_path: &RelPath,
+    socket_path: &str,
+    token: &str,
+) -> Result<String> {
+    let mut exec = posix_working_dir_prefix(working_dir, path_style, shell_kind)?;
+    exec.push_str(&home_staged_launcher_command(
+        shell_kind,
+        home_dir,
+        &remote_binary_path.display(PathStyle::Unix),
+        socket_path,
+        token,
+    )?);
+    Ok(exec)
 }
 
 fn posix_working_dir_prefix(

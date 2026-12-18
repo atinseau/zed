@@ -2,7 +2,7 @@
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc, time::Instant};
 
 mod hyperlinks;
 
@@ -40,6 +40,7 @@ use crate::{
     HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll, Search,
     Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
     ViMotion,
+    external_pty::ExternalPtySender,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
@@ -85,28 +86,44 @@ impl From<&AlacrittyPty> for ProcessIdGetter {
     }
 }
 
-pub(super) struct PtySender {
-    notifier: Notifier,
+/// Sends input and sizes to the PTY of a terminal.
+pub(super) enum PtySender {
+    /// The event loop of a PTY that Alacritty opened for a local process.
+    Local(Notifier),
+    /// A PTY that another process owns.
+    External(ExternalPtySender),
 }
 
 impl PtySender {
     pub(super) fn notify(&self, input: impl Into<Cow<'static, [u8]>>) {
-        self.notifier.notify(input);
+        match self {
+            Self::Local(notifier) => notifier.notify(input),
+            Self::External(sender) => sender.notify(input.into().into_owned()),
+        }
     }
 
     pub(super) fn resize(&self, bounds: TerminalBounds) {
-        if let Err(error) = self
-            .notifier
-            .0
-            .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
-        {
-            log::error!("failed to resize alacritty pty: {error}");
+        match self {
+            Self::Local(notifier) => {
+                if let Err(error) = notifier
+                    .0
+                    .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
+                {
+                    log::error!("failed to resize alacritty pty: {error}");
+                }
+            }
+            Self::External(sender) => sender.resize(bounds),
         }
     }
 
     pub(super) fn shutdown(&self) {
-        if let Err(error) = self.notifier.0.send(Msg::Shutdown) {
-            log::debug!("failed to shut down alacritty pty loop: {error}");
+        match self {
+            Self::Local(notifier) => {
+                if let Err(error) = notifier.0.send(Msg::Shutdown) {
+                    log::debug!("failed to shut down alacritty pty loop: {error}");
+                }
+            }
+            Self::External(sender) => sender.shutdown(),
         }
     }
 }
@@ -231,9 +248,7 @@ pub(super) fn spawn_event_loop(
     let pty_tx = event_loop.channel();
     let _io_thread = event_loop.spawn();
 
-    Ok(PtySender {
-        notifier: Notifier(pty_tx),
-    })
+    Ok(PtySender::Local(Notifier(pty_tx)))
 }
 
 pub(super) fn resize(term: &mut AlacrittyTerm, bounds: TerminalBounds) {
@@ -275,6 +290,16 @@ impl OutputParser {
 
     pub(super) fn advance(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) {
         self.0.advance(term, bytes);
+    }
+
+    /// When the synchronized update that the output started ends if no more output arrives.
+    pub(super) fn sync_deadline(&self) -> Option<Instant> {
+        self.0.sync_timeout().sync_timeout()
+    }
+
+    /// Ends the pending synchronized update, applying its output.
+    pub(super) fn stop_sync(&mut self, term: &mut AlacrittyTerm) {
+        self.0.stop_sync(term);
     }
 }
 

@@ -128,8 +128,32 @@ pub struct CommandTemplate {
 }
 
 pub struct StagedLaunch {
-    pub command: CommandTemplate,
+    pub process: StagedProcess,
     pub reservation: Option<StagedCommandReservation>,
+}
+
+/// How a staged command runs on the host.
+pub enum StagedProcess {
+    /// A local command, such as `ssh`, that runs the staged command on the host.
+    Command(CommandTemplate),
+    /// The staged command, already running on the host in a pseudo-terminal whose input and
+    /// output pass through the connection, for connections that cannot start a local process.
+    Pty(RemotePty),
+}
+
+/// A command that runs on the host in a pseudo-terminal, whose input and output pass through
+/// the connection rather than through a local process.
+pub struct RemotePty {
+    /// What the command writes to the terminal. The channel closes when the pseudo-terminal
+    /// closes.
+    pub output: UnboundedReceiver<Vec<u8>>,
+    /// Receives the input of the terminal. Closing it hangs up the command, like closing the
+    /// terminal of `ssh -t`.
+    pub input: UnboundedSender<Vec<u8>>,
+    /// Receives the number of columns and rows of the terminal when they change.
+    pub resize: UnboundedSender<(u16, u16)>,
+    /// The exit code of the command, if the host reports one, once the pseudo-terminal closes.
+    pub exit_code: oneshot::Receiver<i32>,
 }
 
 pub struct StagedCommandReservation {
@@ -1737,6 +1761,21 @@ pub trait RemoteConnection: Send + Sync {
             "staged commands are not supported by this remote connection"
         ))
     }
+    /// Starts the launcher of a staged command on the host in a pseudo-terminal whose input
+    /// and output pass through the connection, like `build_staged_command` with
+    /// [`Interactive::Yes`] does through a local process.
+    ///
+    /// Connections that run commands on the host without a local process implement it.
+    /// Others return `None`, and Zed runs the command of `build_staged_command`.
+    fn start_staged_pty(
+        &self,
+        _working_dir: Option<String>,
+        _socket_path: &str,
+        _token: &str,
+        _cx: &mut AsyncApp,
+    ) -> Option<Task<Result<RemotePty>>> {
+        None
+    }
     fn build_forward_ports_command(
         &self,
         forwards: Vec<(u16, String, u16)>,
@@ -1786,14 +1825,14 @@ fn prepare_staged_command(
 > {
     if connection.remote_platform().os.is_windows() {
         return Ok(PreparedStagedCommand::Direct(StagedLaunch {
-            command: connection.build_command(
+            process: StagedProcess::Command(connection.build_command(
                 program,
                 &args,
                 &env,
                 working_dir,
                 None,
                 interactive,
-            )?,
+            )?),
             reservation: None,
         }));
     }
@@ -1844,13 +1883,23 @@ async fn finish_staged_command(
         .await
         .map_err(|error| anyhow!("Failed to stage the remote command: {error:#}"))?;
     let connection = wait_for_live_connection(&remote_client, &client, cx).await?;
-    Ok(StagedLaunch {
-        command: connection.build_staged_command(
+    let pty = match interactive {
+        Interactive::Yes => {
+            connection.start_staged_pty(working_dir.clone(), &response.socket_path, &token, cx)
+        }
+        Interactive::No => None,
+    };
+    let process = match pty {
+        Some(pty) => StagedProcess::Pty(pty.await?),
+        None => StagedProcess::Command(connection.build_staged_command(
             working_dir,
             &response.socket_path,
             &token,
             interactive,
-        )?,
+        )?),
+    };
+    Ok(StagedLaunch {
+        process,
         reservation: Some(reservation),
     })
 }

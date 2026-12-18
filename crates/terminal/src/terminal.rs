@@ -1,6 +1,7 @@
 mod mappings;
 
 mod alacritty;
+mod external_pty;
 mod pty_info;
 pub mod terminal_settings;
 
@@ -23,6 +24,8 @@ use mappings::mouse::{
 
 use async_channel::{Receiver, Sender};
 use collections::{HashMap, VecDeque};
+pub use external_pty::ExternalPty;
+use external_pty::ExternalPtySender;
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
@@ -1092,6 +1095,78 @@ impl TerminalBuilder {
         working_directory: Option<PathBuf>,
         mode: TerminalMode,
         shell: Shell,
+        env: HashMap<String, String>,
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        path_hyperlink_regexes: Vec<String>,
+        path_hyperlink_timeout: Duration,
+        is_remote_terminal: bool,
+        window_id: u64,
+        cx: &App,
+        activation_script: Vec<String>,
+        path_style: PathStyle,
+    ) -> Task<Result<TerminalBuilder>> {
+        Self::build(
+            working_directory,
+            mode,
+            shell,
+            env,
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            path_hyperlink_regexes,
+            path_hyperlink_timeout,
+            is_remote_terminal,
+            window_id,
+            cx,
+            activation_script,
+            path_style,
+            None,
+        )
+    }
+
+    /// Builds a terminal for a program that already runs in `pty`, such as a command that an
+    /// SSH server runs in the PTY of a channel. `shell` is the shell of the program, which
+    /// the terminal uses to clear the screen after the activation script and as its title.
+    pub fn new_with_external_pty(
+        pty: ExternalPty,
+        mode: TerminalMode,
+        shell: Shell,
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        path_hyperlink_regexes: Vec<String>,
+        path_hyperlink_timeout: Duration,
+        is_remote_terminal: bool,
+        window_id: u64,
+        cx: &App,
+        activation_script: Vec<String>,
+        path_style: PathStyle,
+    ) -> Task<Result<TerminalBuilder>> {
+        Self::build(
+            None,
+            mode,
+            shell,
+            HashMap::default(),
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            path_hyperlink_regexes,
+            path_hyperlink_timeout,
+            is_remote_terminal,
+            window_id,
+            cx,
+            activation_script,
+            path_style,
+            Some(pty),
+        )
+    }
+
+    fn build(
+        working_directory: Option<PathBuf>,
+        mode: TerminalMode,
+        shell: Shell,
         mut env: HashMap<String, String>,
         cursor_shape: SettingsCursorShape,
         alternate_scroll: AlternateScroll,
@@ -1103,6 +1178,7 @@ impl TerminalBuilder {
         cx: &App,
         activation_script: Vec<String>,
         path_style: PathStyle,
+        external_pty: Option<ExternalPty>,
     ) -> Task<Result<TerminalBuilder>> {
         let version = release_channel::AppVersion::global(cx);
         let background_executor = cx.background_executor().clone();
@@ -1231,7 +1307,21 @@ impl TerminalBuilder {
             // When `no_pty` is set (headless hosts), run the task as a plain
             // subprocess and pump its piped output into the same emulator the
             // PTY path would feed.
-            let (terminal_type, subprocess) = if no_pty {
+            let (terminal_type, subprocess) = if let Some(pty) = external_pty {
+                let pty_tx = PtySender::External(ExternalPtySender::new(
+                    pty,
+                    term.clone(),
+                    events_tx,
+                    &background_executor,
+                ));
+                (
+                    TerminalType::Pty {
+                        resources: PtyResources::Active(pty_tx),
+                        info: None,
+                    },
+                    None,
+                )
+            } else if no_pty {
                 let (program, args) = match &shell_params {
                     Some(params) => (
                         params.program.clone(),
@@ -1304,7 +1394,7 @@ impl TerminalBuilder {
                 (
                     TerminalType::Pty {
                         resources: PtyResources::Active(pty_tx),
-                        info: Arc::new(pty_info),
+                        info: Some(Arc::new(pty_info)),
                     },
                     None,
                 )
@@ -1511,7 +1601,8 @@ enum PtyResources {
 enum TerminalType {
     Pty {
         resources: PtyResources,
-        info: Arc<PtyProcessInfo>,
+        /// The local process connected to the PTY, if this process opened the PTY.
+        info: Option<Arc<PtyProcessInfo>>,
     },
     DisplayOnly,
 }
@@ -1699,7 +1790,10 @@ impl Terminal {
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
-                if let TerminalType::Pty { info, .. } = &self.terminal_type {
+                if let TerminalType::Pty {
+                    info: Some(info), ..
+                } = &self.terminal_type
+                {
                     info.emit_title_changed_if_changed(cx);
                 }
             }
@@ -2999,12 +3093,14 @@ impl Terminal {
     /// Normalizes the command name of the foreground process, if one is known.
     pub fn foreground_process_command_name(&self) -> Option<String> {
         match &self.terminal_type {
-            TerminalType::Pty { info, .. } => info
+            TerminalType::Pty {
+                info: Some(info), ..
+            } => info
                 .current
                 .read()
                 .as_ref()
                 .and_then(|process| foreground_process_command_from_argv(&process.argv)),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Pty { info: None, .. } | TerminalType::DisplayOnly => None,
         }
     }
 
@@ -3016,12 +3112,14 @@ impl Terminal {
     /// remote host, in case Zed is connected to a remote host.
     fn client_side_working_directory(&self) -> Option<PathBuf> {
         match &self.terminal_type {
-            TerminalType::Pty { info, .. } => info
+            TerminalType::Pty {
+                info: Some(info), ..
+            } => info
                 .current
                 .read()
                 .as_ref()
                 .map(|process| process.cwd.clone()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Pty { info: None, .. } | TerminalType::DisplayOnly => None,
         }
     }
 
@@ -3091,7 +3189,9 @@ impl Terminal {
                 .as_ref()
                 .map(|title_override| title_override.to_string())
                 .unwrap_or_else(|| match &self.terminal_type {
-                    TerminalType::Pty { info, .. } => info
+                    TerminalType::Pty {
+                        info: Some(info), ..
+                    } => info
                         .current
                         .read()
                         .as_ref()
@@ -3123,7 +3223,9 @@ impl Terminal {
                             format!("{process_file} — {process_name}")
                         })
                         .unwrap_or_else(|| "Terminal".to_string()),
-                    TerminalType::DisplayOnly => "Terminal".to_string(),
+                    TerminalType::Pty { info: None, .. } | TerminalType::DisplayOnly => {
+                        "Terminal".to_string()
+                    }
                 }),
         }
     }
@@ -3133,12 +3235,23 @@ impl Terminal {
             && task.status == TaskStatus::Running
         {
             match &self.terminal_type {
-                TerminalType::Pty { info, .. } => {
+                TerminalType::Pty {
+                    info: Some(info), ..
+                } => {
                     // First kill the foreground process group (the command running in the shell)
                     info.kill_current_process();
                     // Then kill the shell itself so that the terminal exits properly
                     // and wait_for_completed_task can complete
                     info.kill_child_process();
+                }
+                TerminalType::Pty {
+                    info: None,
+                    resources,
+                } => {
+                    // Closing a PTY that another process owns hangs up its program.
+                    if let PtyResources::Active(pty_tx) = resources {
+                        pty_tx.shutdown();
+                    }
                 }
                 TerminalType::DisplayOnly => {
                     // Non-PTY task terminals own their subprocess directly.
@@ -3181,6 +3294,9 @@ impl Terminal {
         self.output_processor = None;
 
         pty_tx.shutdown();
+        let Some(info) = info else {
+            return;
+        };
         info.terminate_child_process();
 
         let timer = self.background_executor.timer(Duration::from_millis(100));
@@ -3194,15 +3310,19 @@ impl Terminal {
 
     pub fn pid(&self) -> Option<sysinfo::Pid> {
         match &self.terminal_type {
-            TerminalType::Pty { info, .. } => info.pid(),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Pty {
+                info: Some(info), ..
+            } => info.pid(),
+            TerminalType::Pty { info: None, .. } | TerminalType::DisplayOnly => None,
         }
     }
 
     pub fn pid_getter(&self) -> Option<&ProcessIdGetter> {
         match &self.terminal_type {
-            TerminalType::Pty { info, .. } => Some(info.pid_getter()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Pty {
+                info: Some(info), ..
+            } => Some(info.pid_getter()),
+            TerminalType::Pty { info: None, .. } | TerminalType::DisplayOnly => None,
         }
     }
 
@@ -3357,6 +3477,31 @@ impl TerminalCloneTemplate {
             TerminalMode::interactive(),
             shell,
             env,
+            self.cursor_shape,
+            self.alternate_scroll,
+            self.max_scroll_history_lines,
+            self.path_hyperlink_regexes,
+            self.path_hyperlink_timeout,
+            self.is_remote_terminal,
+            self.window_id,
+            cx,
+            self.activation_script,
+            self.path_style,
+        )
+    }
+
+    /// Builds a copy of the terminal for a program that already runs in `pty`, see
+    /// [`TerminalBuilder::new_with_external_pty`].
+    pub fn build_with_external_pty(
+        self,
+        pty: ExternalPty,
+        shell: Shell,
+        cx: &App,
+    ) -> Task<Result<TerminalBuilder>> {
+        TerminalBuilder::new_with_external_pty(
+            pty,
+            TerminalMode::interactive(),
+            shell,
             self.cursor_shape,
             self.alternate_scroll,
             self.max_scroll_history_lines,
@@ -4048,6 +4193,139 @@ mod tests {
         });
 
         terminal
+    }
+
+    /// The ends of an [`ExternalPty`] that the program side holds.
+    struct ExternalPtyHost {
+        output: futures::channel::mpsc::UnboundedSender<Vec<u8>>,
+        input: futures::channel::mpsc::UnboundedReceiver<Vec<u8>>,
+        resize: futures::channel::mpsc::UnboundedReceiver<(u16, u16)>,
+        exit_code: futures::channel::oneshot::Sender<i32>,
+    }
+
+    async fn build_external_pty_task_terminal(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Terminal>, ExternalPtyHost) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let (output_tx, output) = unbounded();
+        let (input, input_rx) = unbounded();
+        let (resize, resize_rx) = unbounded();
+        let (exit_code_tx, exit_code) = futures::channel::oneshot::channel();
+        let mode = TerminalMode::task(SpawnInTerminal {
+            command: Some("make".to_owned()),
+            ..Default::default()
+        });
+        let builder = cx
+            .update(|cx| {
+                TerminalBuilder::new_with_external_pty(
+                    ExternalPty {
+                        output,
+                        input,
+                        resize,
+                        exit_code,
+                    },
+                    mode,
+                    Shell::Program("/bin/zsh".to_owned()),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    true,
+                    0,
+                    cx,
+                    vec![],
+                    PathStyle::Unix,
+                )
+            })
+            .await
+            .unwrap();
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        let host = ExternalPtyHost {
+            output: output_tx,
+            input: input_rx,
+            resize: resize_rx,
+            exit_code: exit_code_tx,
+        };
+        (terminal, host)
+    }
+
+    #[gpui::test]
+    async fn test_external_pty_task_terminal(cx: &mut TestAppContext) {
+        let (terminal, mut host) = build_external_pty_task_terminal(cx).await;
+        assert!(terminal.read_with(cx, |terminal, _| terminal.is_pty()));
+        assert_eq!(terminal.read_with(cx, |terminal, _| terminal.pid()), None);
+
+        // The output of the program shows in the terminal, as it does from a local PTY.
+        host.output
+            .unbounded_send(b"building\r\n\x1b[1mdone\x1b[0m\r\n".to_vec())
+            .unwrap();
+        assert_content_eventually(&terminal, "building\ndone", cx).await;
+
+        // Typing goes to the PTY of the program.
+        terminal.update(cx, |terminal, _| terminal.input(b"y\r".to_vec()));
+        assert_eq!(host.input.next().await, Some(b"y\r".to_vec()));
+
+        // The exit code of the program completes the task once the PTY closes.
+        let completed = terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+        host.exit_code.send(2).unwrap();
+        drop(host.output);
+        let exit_status = completed
+            .await
+            .expect("the task should report its exit status");
+        assert_eq!(exit_status.code(), Some(2));
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.task().map(|task| task.status),
+                Some(TaskStatus::Completed { success: false })
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_external_pty_closes_when_its_task_is_killed(cx: &mut TestAppContext) {
+        let (terminal, mut host) = build_external_pty_task_terminal(cx).await;
+
+        // Like killing a local process, closing the PTY hangs up the program.
+        terminal.update(cx, |terminal, _| terminal.kill_active_task());
+        assert_eq!(host.input.next().await, None);
+        assert_eq!(host.resize.next().await, None);
+    }
+
+    #[gpui::test]
+    async fn test_external_pty_receives_the_size_of_the_terminal(cx: &mut TestAppContext) {
+        let (_output_tx, output) = unbounded();
+        let (input, _input_rx) = unbounded();
+        let (resize, mut resize_rx) = unbounded();
+        let (_exit_code_tx, exit_code) = futures::channel::oneshot::channel();
+        let term = new_term(
+            &pty_term_config(DEFAULT_SCROLL_HISTORY_LINES, SettingsCursorShape::default()),
+            TerminalBounds::default(),
+            unbounded().0,
+            AlternateScroll::On,
+            0,
+        );
+        let sender = ExternalPtySender::new(
+            ExternalPty {
+                output,
+                input,
+                resize,
+                exit_code,
+            },
+            term,
+            unbounded().0,
+            &cx.background_executor,
+        );
+
+        sender.resize(TerminalBounds::new(
+            px(20.0),
+            px(10.0),
+            bounds(point(px(0.0), px(0.0)), size(px(400.0), px(200.0))),
+        ));
+        assert_eq!(resize_rx.next().await, Some((40, 10)));
     }
 
     fn init_terminal_test_with_window<'a>(
@@ -6215,7 +6493,10 @@ mod tests {
         let mut command_name = None;
         for _ in 0..100 {
             terminal.update(cx, |terminal, _| {
-                if let TerminalType::Pty { info, .. } = &terminal.terminal_type {
+                if let TerminalType::Pty {
+                    info: Some(info), ..
+                } = &terminal.terminal_type
+                {
                     info.load_for_test();
                 }
             });
@@ -6229,12 +6510,15 @@ mod tests {
                 .await;
         }
         let process_info = terminal.update(cx, |terminal, _| match &terminal.terminal_type {
-            TerminalType::Pty { info, .. } => format!(
+            TerminalType::Pty {
+                info: Some(info), ..
+            } => format!(
                 "pid={:?}, fallback_pid={:?}, has_current_info={}",
                 info.pid(),
                 info.pid_getter().fallback_pid(),
                 info.current.read().is_some()
             ),
+            TerminalType::Pty { info: None, .. } => "external pty".to_string(),
             TerminalType::DisplayOnly => "display-only".to_string(),
         });
         panic!(

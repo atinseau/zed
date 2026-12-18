@@ -21,14 +21,14 @@
 use crate::{
     RemoteClientDelegate, RemoteOs, SshConnectionOptions, SshPortForwardOption,
     command::RemoteCommand,
-    remote_client::{CommandTemplate, RemoteConnection, RemoteConnectionOptions},
+    remote_client::{CommandTemplate, RemoteConnection, RemoteConnectionOptions, RemotePty},
     transport::ssh::{
         RemoteServerInstaller, SshHost, SshSession, parse_port_forward_spec, proxy_command,
-        remote_command,
+        remote_command, staged_launcher_exec,
     },
 };
 use ::russh::{
-    ChannelMsg, Disconnect, MethodKind, MethodSet,
+    ChannelMsg, Disconnect, MethodKind, MethodSet, Sig,
     client::{self, AuthResult, KeyboardInteractiveAuthResponse},
     keys::{
         self, Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
@@ -306,6 +306,32 @@ impl RemoteConnection for RusshRemoteConnection {
         _interactive: crate::Interactive,
     ) -> Result<CommandTemplate> {
         Err(anyhow!(NO_SSH_PROCESS))
+    }
+
+    fn start_staged_pty(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        cx: &mut AsyncApp,
+    ) -> Option<Task<Result<RemotePty>>> {
+        let command = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")
+            .and_then(|remote_binary_path| {
+                staged_launcher_exec(
+                    working_dir,
+                    self.host.path_style,
+                    self.host.shell_kind,
+                    self.host.home_dir.as_deref(),
+                    remote_binary_path,
+                    socket_path,
+                    token,
+                )
+            });
+        let session = self.session.clone();
+        Some(cx.background_spawn(async move { session.start_pty(command?).await }))
     }
 
     fn build_forward_ports_command(
@@ -784,6 +810,106 @@ impl RusshSession {
         );
         write_result.with_context(|| format!("writing stdin for command {command:?}"))?;
         Ok(output)
+    }
+
+    /// Runs `command` on the host in a pseudo-terminal, like `ssh -t`, and relays its input,
+    /// its output and the size of the terminal until the channel closes.
+    async fn start_pty(&self, command: String) -> Result<RemotePty> {
+        let channel = self
+            .handle
+            .channel_open_session()
+            .await
+            .context("opening an SSH channel")?;
+        // The terminal sends its size once it lays out its first frame.
+        channel
+            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+            .await?;
+        channel.exec(true, command).await?;
+        let (mut reader, writer) = channel.split();
+        let (output_tx, output) = mpsc::unbounded();
+        let (input, input_rx) = mpsc::unbounded();
+        let (resize, resize_rx) = mpsc::unbounded();
+        let (exit_code_tx, exit_code) = oneshot::channel();
+
+        // Reading and writing run concurrently: `russh` delivers the messages of a channel
+        // through a bounded queue, so the output must keep flowing while the input waits for
+        // the host to accept more data.
+        let read = async move {
+            let mut exit_code = None;
+            while let Some(message) = reader.wait().await {
+                match message {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                        output_tx.unbounded_send(data.to_vec()).ok();
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit_code = i32::try_from(exit_status).ok();
+                    }
+                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                        log::info!("terminal command killed by signal {signal_name:?}");
+                    }
+                    ChannelMsg::Failure => {
+                        log::error!("the host refused to start the terminal command");
+                    }
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            exit_code
+        };
+
+        enum Request {
+            Resize((u16, u16)),
+            Input(Vec<u8>),
+            InputClosed,
+        }
+        let input_requests = input_rx
+            .map(Request::Input)
+            .chain(futures::stream::iter([Request::InputClosed]));
+        // A new size applies to the input that follows it.
+        let mut requests = futures::stream::select_with_strategy(
+            resize_rx.map(Request::Resize),
+            input_requests,
+            |_: &mut ()| futures::stream::PollNext::Left,
+        );
+        let write = async move {
+            while let Some(request) = requests.next().await {
+                let result = match request {
+                    Request::Resize((columns, rows)) => {
+                        writer
+                            .window_change(columns.into(), rows.into(), 0, 0)
+                            .await
+                    }
+                    Request::Input(input) => writer.data_bytes(input).await,
+                    // Like closing the terminal of `ssh -t`, which hangs up the command. The
+                    // host closes the channel once the command exits. Closing it here would
+                    // lose the end of the output and the exit status, which `russh` drops for
+                    // a channel that the client closed.
+                    Request::InputClosed => match writer.signal(Sig::HUP).await {
+                        Ok(()) => writer.eof().await,
+                        Err(error) => Err(error),
+                    },
+                };
+                if let Err(error) = result {
+                    log::debug!("writing to the terminal channel: {error}");
+                }
+            }
+        };
+
+        self.runtime.spawn(async move {
+            let exit_code = match futures::future::select(pin!(read), pin!(write)).await {
+                futures::future::Either::Left((exit_code, _)) => exit_code,
+                futures::future::Either::Right(((), read)) => read.await,
+            };
+            if let Some(exit_code) = exit_code {
+                exit_code_tx.send(exit_code).ok();
+            }
+        });
+        Ok(RemotePty {
+            output,
+            input,
+            resize,
+            exit_code,
+        })
     }
 
     async fn sftp(&self) -> Result<SftpSession> {
@@ -1682,5 +1808,108 @@ mod tests {
             "{error}"
         );
         assert!(prompts.is_empty());
+    }
+
+    /// Reads the output of `pty` into `text` until it contains `expected`.
+    #[cfg(target_os = "macos")]
+    async fn read_pty_until(pty: &mut RemotePty, text: &mut String, expected: &str) {
+        while !text.contains(expected) {
+            let output = pty
+                .output
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("the PTY closed before {expected:?}: {text:?}"));
+            text.push_str(&String::from_utf8_lossy(&output));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_staged_command_in_pty(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_tokio::init);
+        let sshd = TestSshd::start().unwrap();
+        let path = sshd.path();
+        let local = LocalEnvironment {
+            home_dir: path.join("client"),
+            known_hosts_file: path.join("client/known_hosts"),
+            user: std::env::var("USER").ok(),
+        };
+        let options = SshConnectionOptions {
+            host: "127.0.0.1".into(),
+            port: Some(sshd.port),
+            ..SshConnectionOptions::default()
+        };
+        let destination = Destination::new(&options, &local).unwrap();
+        let mut cx = cx.to_async();
+        let delegate: Arc<dyn RemoteClientDelegate> = TestDelegate::new(["yes", "secret"]);
+        let session = RusshSession::connect(options, &destination, &local, &delegate, &mut cx)
+            .await
+            .unwrap();
+        let host = session.probe_host(None).await.unwrap();
+
+        // A fake launcher that shows its arguments, its directory, the size of its terminal
+        // and a line of its input.
+        let launcher = path.join("remote/bin/fake-server");
+        std::fs::create_dir_all(path.join("remote/bin")).unwrap();
+        std::fs::create_dir_all(path.join("remote/project")).unwrap();
+        std::fs::write(
+            &launcher,
+            r#"#!/bin/sh
+echo "args: $*"
+echo "dir: $(pwd)"
+echo "size: $(stty size)"
+read line
+echo "size: $(stty size)"
+echo "read: $line"
+exit 3
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let connection = RusshRemoteConnection {
+            session: Arc::new(session),
+            host,
+            remote_binary_path: Some(Arc::from(
+                RelPath::from_unix_str("bin/fake-server").unwrap(),
+            )),
+            killed: AtomicBool::new(false),
+            port_forwards: Mutex::default(),
+        };
+        let project = path.join("remote/project").display().to_string();
+        let start_pty = |cx: &mut AsyncApp| {
+            connection
+                .start_staged_pty(Some(project.clone()), "/state/exec.sock", "token", cx)
+                .expect("the connection should run staged commands in a PTY")
+        };
+
+        // The launcher runs in the working directory, in a terminal of the default size.
+        let mut pty = start_pty(&mut cx).await.unwrap();
+        let mut text = String::new();
+        read_pty_until(&mut pty, &mut text, "size: 24 80\r\n").await;
+        assert!(
+            text.contains("args: exec --socket /state/exec.sock --token token\r\n"),
+            "{text:?}"
+        );
+        assert!(text.contains(&format!("dir: {project}\r\n")), "{text:?}");
+
+        // The terminal changes size before the input that follows, and the exit code of the
+        // launcher is reported once the PTY closes.
+        pty.resize.unbounded_send((100, 30)).unwrap();
+        pty.input.unbounded_send(b"hello\r".to_vec()).unwrap();
+        read_pty_until(&mut pty, &mut text, "read: hello\r\n").await;
+        assert!(text.contains("size: 30 100\r\n"), "{text:?}");
+        assert_eq!(pty.exit_code.await, Ok(3));
+        assert_eq!(pty.output.next().await, None);
+
+        // Closing the input hangs up the launcher, which exits without an exit code.
+        let mut pty = start_pty(&mut cx).await.unwrap();
+        let mut text = String::new();
+        read_pty_until(&mut pty, &mut text, "size: 24 80\r\n").await;
+        pty.input.close_channel();
+        while pty.output.next().await.is_some() {}
+        assert!(pty.exit_code.await.is_err());
     }
 }

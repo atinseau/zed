@@ -5,7 +5,7 @@ use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Task, WeakEn
 use futures::{FutureExt, future::Shared};
 use itertools::Itertools as _;
 use language::LanguageName;
-use remote::{Interactive, RemoteClient, StagedCommandReservation, StagedLaunch};
+use remote::{Interactive, RemoteClient, StagedCommandReservation, StagedLaunch, StagedProcess};
 use rpc::proto;
 use settings::{Settings, SettingsLocation};
 use std::{
@@ -16,11 +16,12 @@ use std::{
 };
 use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
 use terminal::{
-    Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
+    ExternalPty, Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
 };
 use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
+    command::new_std_command, get_default_system_shell, get_system_shell, maybe, paths::PathStyle,
+    rel_path::RelPath,
 };
 
 use crate::{Project, ProjectPath};
@@ -134,7 +135,7 @@ impl Project {
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
-            env.extend(settings.env);
+            env.extend(settings.env.clone());
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -155,11 +156,7 @@ impl Project {
             .await
             .unwrap_or_default();
 
-            let LaunchShell {
-                shell,
-                env,
-                reservation,
-            } = project
+            let launch = project
                 .update(cx, |_, cx| {
                     let format_to_run = |spawn_task: &SpawnInTerminal| {
                         format_task_for_activation(
@@ -224,6 +221,7 @@ impl Project {
                                         title_override: None,
                                     },
                                     env,
+                                    pty: None,
                                     reservation: None,
                                 }
                             }
@@ -238,32 +236,26 @@ impl Project {
                                     Shell::System
                                 },
                                 env,
+                                pty: None,
                                 reservation: None,
                             },
                         })),
                     }
                 })?
                 .await?;
-            let builder = project
-                .update(cx, |_, cx| {
-                    TerminalBuilder::new(
-                        local_path.map(|path| path.to_path_buf()),
-                        terminal_mode,
-                        shell,
-                        env,
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        settings.path_hyperlink_regexes,
-                        Duration::from_millis(settings.path_hyperlink_timeout_ms),
-                        is_via_remote,
-                        cx.entity_id().as_u64(),
-                        cx,
-                        activation_script,
-                        path_style,
-                    )
-                })?
-                .await?;
+            let (builder, reservation) = project.update(cx, |_, cx| {
+                launch.build_terminal(
+                    local_path.map(|path| path.to_path_buf()),
+                    terminal_mode,
+                    settings,
+                    is_via_remote,
+                    cx.entity_id().as_u64(),
+                    cx,
+                    activation_script,
+                    path_style,
+                )
+            })?;
+            let builder = builder.await?;
             project.update(cx, move |project, cx| {
                 project.add_terminal(builder, reservation, cx)
             })
@@ -483,9 +475,15 @@ impl Project {
                 let LaunchShell {
                     shell,
                     env,
+                    pty,
                     reservation,
                 } = shell.await?;
-                let builder = cx.update(|cx| template.build(None, shell, env, cx)).await?;
+                let builder = cx
+                    .update(|cx| match pty {
+                        Some(pty) => template.build_with_external_pty(pty, shell, cx),
+                        None => template.build(None, shell, env, cx),
+                    })
+                    .await?;
                 project.update(cx, |project, cx| {
                     project.add_remote_terminal(
                         builder,
@@ -655,32 +653,21 @@ impl Project {
     ) -> Task<Result<Entity<Terminal>>> {
         let shell = create_remote_shell(remote_launch.clone(), &remote_client, cx);
         cx.spawn(async move |project, cx| {
-            let LaunchShell {
-                shell,
-                env,
-                reservation,
-            } = shell.await?;
-            let builder = project
-                .update(cx, |project, cx| {
-                    let settings = project.remote_terminal_settings(&remote_launch, cx);
-                    TerminalBuilder::new(
-                        None,
-                        TerminalMode::interactive(),
-                        shell,
-                        env,
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        settings.path_hyperlink_regexes,
-                        Duration::from_millis(settings.path_hyperlink_timeout_ms),
-                        true,
-                        cx.entity_id().as_u64(),
-                        cx,
-                        remote_launch.activation_script.clone(),
-                        project.path_style(cx),
-                    )
-                })?
-                .await?;
+            let launch = shell.await?;
+            let (builder, reservation) = project.update(cx, |project, cx| {
+                let settings = project.remote_terminal_settings(&remote_launch, cx);
+                launch.build_terminal(
+                    None,
+                    TerminalMode::interactive(),
+                    settings,
+                    true,
+                    cx.entity_id().as_u64(),
+                    cx,
+                    remote_launch.activation_script.clone(),
+                    project.path_style(cx),
+                )
+            })?;
+            let builder = builder.await?;
             project.update(cx, |project, cx| {
                 project.add_remote_terminal(builder, remote_launch, &remote_client, reservation, cx)
             })
@@ -737,7 +724,65 @@ struct RemoteShellLaunch {
 struct LaunchShell {
     shell: Shell,
     env: HashMap<String, String>,
+    /// The PTY on the host that already runs the shell, when the connection runs commands on
+    /// the host without a local process.
+    pty: Option<ExternalPty>,
     reservation: Option<StagedCommandReservation>,
+}
+
+impl LaunchShell {
+    /// Builds the terminal of the shell, and returns the reservation of its staged command,
+    /// which the terminal holds until it exits.
+    fn build_terminal(
+        self,
+        working_directory: Option<PathBuf>,
+        mode: TerminalMode,
+        settings: TerminalSettings,
+        is_remote_terminal: bool,
+        window_id: u64,
+        cx: &App,
+        activation_script: Vec<String>,
+        path_style: PathStyle,
+    ) -> (
+        Task<Result<TerminalBuilder>>,
+        Option<StagedCommandReservation>,
+    ) {
+        let path_hyperlink_timeout = Duration::from_millis(settings.path_hyperlink_timeout_ms);
+        let builder = match self.pty {
+            Some(pty) => TerminalBuilder::new_with_external_pty(
+                pty,
+                mode,
+                self.shell,
+                settings.cursor_shape,
+                settings.alternate_scroll,
+                settings.max_scroll_history_lines,
+                settings.path_hyperlink_regexes,
+                path_hyperlink_timeout,
+                is_remote_terminal,
+                window_id,
+                cx,
+                activation_script,
+                path_style,
+            ),
+            None => TerminalBuilder::new(
+                working_directory,
+                mode,
+                self.shell,
+                self.env,
+                settings.cursor_shape,
+                settings.alternate_scroll,
+                settings.max_scroll_history_lines,
+                settings.path_hyperlink_regexes,
+                path_hyperlink_timeout,
+                is_remote_terminal,
+                window_id,
+                cx,
+                activation_script,
+                path_style,
+            ),
+        };
+        (builder, self.reservation)
+    }
 }
 
 fn create_remote_shell(
@@ -755,6 +800,11 @@ fn create_remote_shell(
     insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
 
     let host = remote_client.read(cx).connection_options().display_name();
+    // The program that runs in the PTY of the host, when the connection relays one.
+    let host_shell = program
+        .clone()
+        .or_else(|| remote_client.read(cx).shell())
+        .unwrap_or_else(get_default_system_shell);
     let command = remote_client.update(cx, |remote_client, cx| {
         remote_client.build_staged_command(
             program,
@@ -768,18 +818,39 @@ fn create_remote_shell(
 
     cx.background_spawn(async move {
         let StagedLaunch {
-            command,
+            process,
             reservation,
         } = command.await?;
-        log::debug!("Connecting to a remote server: {:?}", command.program);
-        Ok(LaunchShell {
-            shell: Shell::WithArguments {
-                program: command.program,
-                args: command.args,
-                title_override: Some(format!("{host} — Terminal")),
+        let title_override = Some(format!("{host} — Terminal"));
+        Ok(match process {
+            StagedProcess::Command(command) => {
+                log::debug!("Connecting to a remote server: {:?}", command.program);
+                LaunchShell {
+                    shell: Shell::WithArguments {
+                        program: command.program,
+                        args: command.args,
+                        title_override,
+                    },
+                    env: command.env,
+                    pty: None,
+                    reservation,
+                }
+            }
+            StagedProcess::Pty(pty) => LaunchShell {
+                shell: Shell::WithArguments {
+                    program: host_shell,
+                    args: Vec::new(),
+                    title_override,
+                },
+                env: HashMap::default(),
+                pty: Some(ExternalPty {
+                    output: pty.output,
+                    input: pty.input,
+                    resize: pty.resize,
+                    exit_code: pty.exit_code,
+                }),
+                reservation,
             },
-            env: command.env,
-            reservation,
         })
     })
 }
@@ -1023,11 +1094,13 @@ mod tests {
         let LaunchShell {
             shell,
             env,
+            pty,
             reservation,
         } = cx
             .update(|cx| create_remote_shell(remote_launch.clone(), &remote_client, cx))
             .await
             .unwrap();
+        assert!(pty.is_none());
         let requests = take_staged_requests(&staged_requests, server_cx);
         let token = requests[0].token.clone();
         assert_eq!(
@@ -1165,7 +1238,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             launch.now_or_never().map(|launch| launch
-                .map(|launch| launch.command.args)
+                .map(|launch| staged_command(&launch).args.clone())
                 .map_err(|error| error.to_string())),
             Some(Err(String::from(
                 "Failed to stage the remote command: connection lost: oneshot canceled"
@@ -1294,7 +1367,7 @@ mod tests {
             .token
             .clone();
         assert_eq!(
-            staged.command.args.last().map(String::as_str),
+            staged_command(&staged).args.last().map(String::as_str),
             Some(initial_token.as_str())
         );
 
@@ -1555,6 +1628,14 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The local command that runs a staged launch, which mock connections build.
+    fn staged_command(launch: &StagedLaunch) -> &remote::CommandTemplate {
+        match &launch.process {
+            StagedProcess::Command(command) => command,
+            StagedProcess::Pty(_) => panic!("mock connections run staged commands locally"),
+        }
     }
 
     fn expected_mock_staged_shell(working_dir: &str, token: &str, title: String) -> Shell {

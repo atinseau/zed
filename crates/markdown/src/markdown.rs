@@ -3783,9 +3783,15 @@ impl Element for MarkdownElement {
         self.markdown
             .update(cx, |markdown, cx| markdown.ensure_parsed(cx));
 
-        let reserved_height = self
-            .culling_scroll_handle()
-            .and_then(|_| self.markdown.read(cx).root_block_layout.borrow().height);
+        let reserved_height = self.culling_scroll_handle().and_then(|_| {
+            let markdown = self.markdown.read(cx);
+            // An autoscroll is clamped to the scroll range, so the scroll container has to
+            // measure the whole document in this frame rather than the reserved height.
+            if markdown.autoscroll_request.is_some() {
+                return None;
+            }
+            markdown.root_block_layout.borrow().height
+        });
         if let Some(reserved_height) = reserved_height {
             let mut style = gpui::Style::default();
             style.size.height = reserved_height.into();
@@ -3834,7 +3840,8 @@ impl Element for MarkdownElement {
             layout.previous_block = None;
         }
 
-        let height = if rendered_markdown.deferred {
+        let deferred = rendered_markdown.deferred;
+        let height = if deferred {
             let culling = self.root_block_culling(Some(bounds), cx);
             *rendered_markdown = self.render_markdown(culling, window, cx);
             let size = rendered_markdown.element.layout_as_root(
@@ -3858,13 +3865,15 @@ impl Element for MarkdownElement {
             match layout.height {
                 // Skipping blocks can change the sum of their heights by a rounding error.
                 Some(reserved_height) if (height - reserved_height).abs() < px(0.5) => {}
-                Some(_) => {
+                Some(_) if deferred => {
                     // The scroll container was laid out around the height reserved for
                     // this frame, so it needs another frame to use the new one.
                     layout.height = Some(height);
                     window.request_animation_frame();
                 }
-                None => layout.height = Some(height),
+                // Otherwise request_layout laid the document out, so the scroll container
+                // has already measured its height.
+                Some(_) | None => layout.height = Some(height),
             }
         }
 
@@ -6921,6 +6930,35 @@ mod tests {
             test.assert_max_offset(max_offset);
             test.assert_matches_full_layout(&format!("at step {step}"));
         }
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks_autoscroll_after_reparse(cx: &mut TestAppContext) {
+        // The element reserves the height of the short document it measured.
+        let mut test = CullingTest::new("Short".into(), cx);
+        assert_eq!(test.scroll_handle.max_offset().y, px(0.));
+
+        // A new preview of a long document opens at a link to its end, which scrolls in
+        // the first frame drawn after parsing, before the reserved height is measured again.
+        let source = CullingTest::headings_and_paragraphs();
+        let target = source.find("Paragraph 90").unwrap();
+        test.markdown.update(test.cx, |markdown, cx| {
+            markdown.replace(source, cx);
+            markdown.request_autoscroll_to_source_index(target, cx);
+        });
+        test.cx.run_until_parked();
+        test.redraw();
+
+        assert!(
+            test.scroll_handle.offset().y < px(0.),
+            "the autoscroll should use the scroll height of the new document"
+        );
+        let viewport = test.scroll_handle.bounds();
+        let target_top = test.top_of(target..target + "Paragraph 90".len());
+        assert!(
+            viewport.top() <= target_top && target_top <= viewport.bottom(),
+            "the target at {target_top:?} should be in the viewport {viewport:?}"
+        );
     }
 
     #[gpui::test]

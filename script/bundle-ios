@@ -231,6 +231,9 @@ for remote_server_asset in ${remote_server_assets[@]+"${remote_server_assets[@]}
     echo "Adding remote_server/${remote_server_asset#*:}"
     gzip -c "target/${remote_server_asset%%:*}/${target_dir}/remote-server" \
         > "${app_path}/remote_server/${remote_server_asset#*:}"
+    # Zed compares this digest with the server on the host to skip an unnecessary upload.
+    shasum -a 256 "target/${remote_server_asset%%:*}/${target_dir}/remote-server" | cut -d ' ' -f 1 \
+        > "${app_path}/remote_server/${remote_server_asset#*:}.sha256"
 done
 
 # Expands the variables of crates/zed/resources/ios/zed.entitlements with the values of a provisioning profile.

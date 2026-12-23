@@ -1661,6 +1661,30 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().ends_with(": failure\n"), "{error}");
 
+        // A remote server is only recognized by the digest that is stored next to its source.
+        let installer = RemoteServerInstaller {
+            session: &session,
+            platform: host.platform,
+            shell_kind: host.shell_kind,
+        };
+        std::fs::write(path.join("remote/installed server"), "abc").unwrap();
+        let installed = RelPath::from_unix_str("installed server").unwrap();
+        let missing = RelPath::from_unix_str("missing").unwrap();
+        let source = path.join("server.gz");
+        let digest_path = path.join("server.gz.sha256");
+        assert!(!installer.server_binary_matches(installed, &source).await);
+        std::fs::write(
+            &digest_path,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+        )
+        .unwrap();
+        assert!(installer.server_binary_matches(installed, &source).await);
+        assert!(!installer.server_binary_matches(missing, &source).await);
+        std::fs::write(path.join("remote/installed server"), "abd").unwrap();
+        assert!(!installer.server_binary_matches(installed, &source).await);
+        std::fs::write(&digest_path, "").unwrap();
+        assert!(!installer.server_binary_matches(installed, &source).await);
+
         // A fake remote server that echoes the messages of the proxy, uploaded with SFTP.
         let fake_server = path.join("fake-server");
         std::fs::write(

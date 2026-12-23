@@ -78,6 +78,11 @@ const DEFAULT_IDENTITY_FILES: [&str; 3] = ["id_rsa", "id_ecdsa", "id_ed25519"];
 /// like the `ssh` transport waits for a connection that opens no prompt.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(17);
 
+/// How long to wait for the host to answer an SFTP request. The `sftp` command has no such
+/// limit. The default of `russh-sftp`, 10 seconds, fails uploads that TCP would resume after
+/// a phone changes networks or a VPN changes routes.
+const SFTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// How many times to ask for a password or a passphrase, like `NumberOfPasswordPrompts`.
 const PROMPT_ATTEMPTS: usize = 3;
 
@@ -920,7 +925,11 @@ impl RusshSession {
             .context("opening an SSH channel")?;
         channel.request_subsystem(true, "sftp").await?;
         spawn_on_tokio(&self.runtime, async move {
-            SftpSession::new(channel.into_stream())
+            let config = russh_sftp::client::Config {
+                request_timeout_secs: SFTP_REQUEST_TIMEOUT.as_secs(),
+                ..Default::default()
+            };
+            SftpSession::new_with_config(channel.into_stream(), config)
                 .await
                 .context("starting SFTP")
         })
@@ -1808,6 +1817,79 @@ mod tests {
             "{error}"
         );
         assert!(prompts.is_empty());
+    }
+
+    /// A phone that changes networks, or a VPN that changes routes, stalls the connection for a
+    /// while without closing it.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_upload_survives_stalled_host(cx: &mut TestAppContext) {
+        // Longer than the default request timeout of `russh-sftp`, which is 10 seconds.
+        const STALL: Duration = Duration::from_secs(12);
+        const FILE_SIZE: usize = 64 * 1024 * 1024;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_tokio::init);
+        let sshd = TestSshd::start().unwrap();
+        let path = sshd.path();
+        let local = LocalEnvironment {
+            home_dir: path.join("client"),
+            known_hosts_file: path.join("client/known_hosts"),
+            user: std::env::var("USER").ok(),
+        };
+        let options = SshConnectionOptions {
+            host: "127.0.0.1".into(),
+            port: Some(sshd.port),
+            ..SshConnectionOptions::default()
+        };
+        let destination = Destination::new(&options, &local).unwrap();
+        let mut cx = cx.to_async();
+        let delegate: Arc<dyn RemoteClientDelegate> = TestDelegate::new(["yes", "secret"]);
+        let session = RusshSession::connect(options, &destination, &local, &delegate, &mut cx)
+            .await
+            .unwrap();
+
+        let source = path.join("source");
+        let contents = (0..FILE_SIZE)
+            .map(|index| (index / 1024) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&source, &contents).unwrap();
+
+        // Suspends the SFTP server of this test once the upload has started.
+        let uploaded = path.join("remote/uploaded");
+        let sftp_server = format!("sftp-server -d {}", path.join("remote").display());
+        let stall = std::thread::spawn({
+            let uploaded = uploaded.clone();
+            move || {
+                let signal_sftp_server = |signal: &str| {
+                    let status = smol::block_on(
+                        smol::process::Command::new("/usr/bin/pkill")
+                            .args([signal, "-f", &sftp_server])
+                            .status(),
+                    );
+                    assert!(status.unwrap().success(), "pkill {signal} failed");
+                };
+                let uploaded_size =
+                    || std::fs::metadata(&uploaded).map_or(0, |metadata| metadata.len());
+                for _ in 0..10_000 {
+                    if uploaded_size() > 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                signal_sftp_server("-STOP");
+                let size_when_stalled = uploaded_size();
+                std::thread::sleep(STALL);
+                signal_sftp_server("-CONT");
+                size_when_stalled
+            }
+        });
+
+        let result = session.upload_file(&source, "uploaded").await;
+        let size_when_stalled = stall.join().unwrap();
+        assert!((1..FILE_SIZE as u64).contains(&size_when_stalled));
+        result.unwrap();
+        assert!(std::fs::read(&uploaded).unwrap() == contents);
     }
 
     /// Reads the output of `pty` into `text` until it contains `expected`.

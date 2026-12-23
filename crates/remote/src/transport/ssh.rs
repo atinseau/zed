@@ -1112,6 +1112,14 @@ impl<S: SshSession> RemoteServerInstaller<'_, S> {
         )
         .await?
         {
+            if binary_exists_on_server
+                && self
+                    .server_binary_matches(&dst_path, &remote_server_path)
+                    .await
+            {
+                log::info!("the host already has this remote development server");
+                return Ok(dst_path.into());
+            }
             let tmp_path = paths::remote_server_dir_relative().join(
                 RelPath::from_unix_str(&format!(
                     "download-{}-{}",
@@ -1194,6 +1202,50 @@ impl<S: SshSession> RemoteServerInstaller<'_, S> {
             .await
             .context("extracting server binary")?;
         Ok(dst_path.into())
+    }
+
+    /// Whether the server at `dst_path` on the host is the one that `src_path` contains, whose
+    /// SHA-256 digest `script/bundle-ios` stores next to it. Returns `false` when either digest
+    /// is unavailable, so that the server is uploaded.
+    #[cfg(any(test, debug_assertions, feature = "build-remote-server-binary"))]
+    pub(super) async fn server_binary_matches(&self, dst_path: &RelPath, src_path: &Path) -> bool {
+        if self.platform.os.is_windows() {
+            return false;
+        }
+        let mut digest_path = src_path.as_os_str().to_owned();
+        digest_path.push(".sha256");
+        let Ok(expected) = fs::read_to_string(&digest_path).await else {
+            return false;
+        };
+        match self.server_binary_digest(dst_path).await {
+            Ok(digest) => digest.eq_ignore_ascii_case(expected.trim()),
+            Err(error) => {
+                log::warn!("could not check the remote server on the host: {error:#}");
+                false
+            }
+        }
+    }
+
+    /// The SHA-256 digest of a file on a POSIX host. Linux has `sha256sum`, macOS `shasum`.
+    #[cfg(any(test, debug_assertions, feature = "build-remote-server-binary"))]
+    async fn server_binary_digest(&self, path: &RelPath) -> Result<String> {
+        let shell_kind = ShellKind::Posix;
+        let path = path.display(PathStyle::Unix);
+        let path = shell_kind.try_quote(&path).context("shell quoting")?;
+        let script = format!("sha256sum {path} 2>/dev/null || shasum -a 256 {path}");
+        let args = shell_kind.args_for_shell(false, script);
+        let output = self
+            .session
+            .run_command(self.shell_kind, "sh", &args, false)
+            .await?;
+        // The startup files of the login shell can print lines before the digest.
+        output
+            .lines()
+            .last()
+            .and_then(|line| line.split_whitespace().next())
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(ToOwned::to_owned)
+            .with_context(|| format!("unexpected digest output {output:?}"))
     }
 
     async fn download_binary_on_server(
